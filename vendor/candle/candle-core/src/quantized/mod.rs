@@ -1,6 +1,7 @@
 use crate::{
     backend::BackendStorage, CpuStorage, DType, Device, Result, Shape, Storage, Tensor, D,
 };
+use grid_quants::*;
 use k_quants::*;
 use std::borrow::Cow;
 
@@ -10,6 +11,8 @@ mod dummy_cuda;
 mod dummy_metal;
 pub mod ggml_file;
 pub mod gguf_file;
+pub mod grid_quants;
+mod grid_tables;
 pub mod host_blocks;
 use host_blocks::HostBlocks;
 pub mod imatrix_file;
@@ -145,6 +148,14 @@ impl QStorage {
                 GgmlDType::Nvfp4 => metal::load_quantized(d, as_t_slice::<BlockNvfp4>(&data)),
                 GgmlDType::Iq4Nl => metal::load_quantized(d, as_t_slice::<BlockIq4Nl>(&data)),
                 GgmlDType::Iq4Xs => metal::load_quantized(d, as_t_slice::<BlockIq4Xs>(&data)),
+                GgmlDType::Iq2Xxs => metal::load_quantized(d, as_t_slice::<BlockIq2Xxs>(&data)),
+                GgmlDType::Iq2Xs => metal::load_quantized(d, as_t_slice::<BlockIq2Xs>(&data)),
+                GgmlDType::Iq2S => metal::load_quantized(d, as_t_slice::<BlockIq2S>(&data)),
+                GgmlDType::Iq3Xxs => metal::load_quantized(d, as_t_slice::<BlockIq3Xxs>(&data)),
+                GgmlDType::Iq3S => metal::load_quantized(d, as_t_slice::<BlockIq3S>(&data)),
+                GgmlDType::Iq1S => metal::load_quantized(d, as_t_slice::<BlockIq1S>(&data)),
+                GgmlDType::Iq1M => metal::load_quantized(d, as_t_slice::<BlockIq1M>(&data)),
+                GgmlDType::Q2_0 => metal::load_quantized(d, as_t_slice::<BlockQ2_0>(&data)),
             },
             Device::Cuda(d) => match dtype {
                 GgmlDType::F32 => cuda::load_quantized(d, as_t_slice::<f32>(&data)),
@@ -166,6 +177,14 @@ impl QStorage {
                 GgmlDType::Nvfp4 => cuda::load_quantized(d, as_t_slice::<BlockNvfp4>(&data)),
                 GgmlDType::Iq4Nl => cuda::load_quantized(d, as_t_slice::<BlockIq4Nl>(&data)),
                 GgmlDType::Iq4Xs => cuda::load_quantized(d, as_t_slice::<BlockIq4Xs>(&data)),
+                GgmlDType::Iq2Xxs => cuda::load_quantized(d, as_t_slice::<BlockIq2Xxs>(&data)),
+                GgmlDType::Iq2Xs => cuda::load_quantized(d, as_t_slice::<BlockIq2Xs>(&data)),
+                GgmlDType::Iq2S => cuda::load_quantized(d, as_t_slice::<BlockIq2S>(&data)),
+                GgmlDType::Iq3Xxs => cuda::load_quantized(d, as_t_slice::<BlockIq3Xxs>(&data)),
+                GgmlDType::Iq3S => cuda::load_quantized(d, as_t_slice::<BlockIq3S>(&data)),
+                GgmlDType::Iq1S => cuda::load_quantized(d, as_t_slice::<BlockIq1S>(&data)),
+                GgmlDType::Iq1M => cuda::load_quantized(d, as_t_slice::<BlockIq1M>(&data)),
+                GgmlDType::Q2_0 => cuda::load_quantized(d, as_t_slice::<BlockQ2_0>(&data)),
             },
         }
     }
@@ -320,6 +339,23 @@ pub enum GgmlDType {
     Iq4Nl,
     /// SwarmLLM patch: GGML type 23, `k_quants::BlockIq4Xs` (#404).
     Iq4Xs,
+    // SwarmLLM patch: the formats below three bits a weight, `grid_quants` (#404).
+    /// GGML type 16, IQ2_XXS.
+    Iq2Xxs,
+    /// GGML type 17, IQ2_XS.
+    Iq2Xs,
+    /// GGML type 22, IQ2_S.
+    Iq2S,
+    /// GGML type 18, IQ3_XXS.
+    Iq3Xxs,
+    /// GGML type 21, IQ3_S.
+    Iq3S,
+    /// GGML type 19, IQ1_S.
+    Iq1S,
+    /// GGML type 29, IQ1_M.
+    Iq1M,
+    /// GGML type 42, Q2_0.
+    Q2_0,
 }
 
 impl GgmlDType {
@@ -347,6 +383,14 @@ impl GgmlDType {
             // ggml.h `GGML_TYPE_IQ4_NL` and `GGML_TYPE_IQ4_XS`.
             20 => Self::Iq4Nl,
             23 => Self::Iq4Xs,
+            16 => Self::Iq2Xxs,
+            17 => Self::Iq2Xs,
+            22 => Self::Iq2S,
+            18 => Self::Iq3Xxs,
+            21 => Self::Iq3S,
+            19 => Self::Iq1S,
+            29 => Self::Iq1M,
+            42 => Self::Q2_0,
             _ => crate::bail!("unknown dtype for tensor {u}"),
         };
         Ok(dtype)
@@ -374,6 +418,14 @@ impl GgmlDType {
             Self::Nvfp4 => 40,
             Self::Iq4Nl => 20,
             Self::Iq4Xs => 23,
+            Self::Iq2Xxs => 16,
+            Self::Iq2Xs => 17,
+            Self::Iq2S => 22,
+            Self::Iq3Xxs => 18,
+            Self::Iq3S => 21,
+            Self::Iq1S => 19,
+            Self::Iq1M => 29,
+            Self::Q2_0 => 42,
         }
     }
 
@@ -399,6 +451,14 @@ impl GgmlDType {
             Self::Nvfp4 => Box::new(vec![BlockNvfp4::zeros(); elem_count / BlockNvfp4::BLCK_SIZE]),
             Self::Iq4Nl => Box::new(vec![BlockIq4Nl::zeros(); elem_count / BlockIq4Nl::BLCK_SIZE]),
             Self::Iq4Xs => Box::new(vec![BlockIq4Xs::zeros(); elem_count / BlockIq4Xs::BLCK_SIZE]),
+            Self::Iq2Xxs => Box::new(vec![BlockIq2Xxs::zeros(); elem_count / BlockIq2Xxs::BLCK_SIZE]),
+            Self::Iq2Xs => Box::new(vec![BlockIq2Xs::zeros(); elem_count / BlockIq2Xs::BLCK_SIZE]),
+            Self::Iq2S => Box::new(vec![BlockIq2S::zeros(); elem_count / BlockIq2S::BLCK_SIZE]),
+            Self::Iq3Xxs => Box::new(vec![BlockIq3Xxs::zeros(); elem_count / BlockIq3Xxs::BLCK_SIZE]),
+            Self::Iq3S => Box::new(vec![BlockIq3S::zeros(); elem_count / BlockIq3S::BLCK_SIZE]),
+            Self::Iq1S => Box::new(vec![BlockIq1S::zeros(); elem_count / BlockIq1S::BLCK_SIZE]),
+            Self::Iq1M => Box::new(vec![BlockIq1M::zeros(); elem_count / BlockIq1M::BLCK_SIZE]),
+            Self::Q2_0 => Box::new(vec![BlockQ2_0::zeros(); elem_count / BlockQ2_0::BLCK_SIZE]),
         }
     }
 
@@ -423,6 +483,14 @@ impl GgmlDType {
             Self::Nvfp4 => Box::new(as_t_slice::<BlockNvfp4>(&data).to_vec()),
             Self::Iq4Nl => Box::new(as_t_slice::<BlockIq4Nl>(&data).to_vec()),
             Self::Iq4Xs => Box::new(as_t_slice::<BlockIq4Xs>(&data).to_vec()),
+            Self::Iq2Xxs => Box::new(as_t_slice::<BlockIq2Xxs>(&data).to_vec()),
+            Self::Iq2Xs => Box::new(as_t_slice::<BlockIq2Xs>(&data).to_vec()),
+            Self::Iq2S => Box::new(as_t_slice::<BlockIq2S>(&data).to_vec()),
+            Self::Iq3Xxs => Box::new(as_t_slice::<BlockIq3Xxs>(&data).to_vec()),
+            Self::Iq3S => Box::new(as_t_slice::<BlockIq3S>(&data).to_vec()),
+            Self::Iq1S => Box::new(as_t_slice::<BlockIq1S>(&data).to_vec()),
+            Self::Iq1M => Box::new(as_t_slice::<BlockIq1M>(&data).to_vec()),
+            Self::Q2_0 => Box::new(as_t_slice::<BlockQ2_0>(&data).to_vec()),
         }
     }
 
@@ -449,6 +517,14 @@ impl GgmlDType {
             Self::Nvfp4 => std::mem::size_of::<BlockNvfp4>(),
             Self::Iq4Nl => std::mem::size_of::<BlockIq4Nl>(),
             Self::Iq4Xs => std::mem::size_of::<BlockIq4Xs>(),
+            Self::Iq2Xxs => std::mem::size_of::<BlockIq2Xxs>(),
+            Self::Iq2Xs => std::mem::size_of::<BlockIq2Xs>(),
+            Self::Iq2S => std::mem::size_of::<BlockIq2S>(),
+            Self::Iq3Xxs => std::mem::size_of::<BlockIq3Xxs>(),
+            Self::Iq3S => std::mem::size_of::<BlockIq3S>(),
+            Self::Iq1S => std::mem::size_of::<BlockIq1S>(),
+            Self::Iq1M => std::mem::size_of::<BlockIq1M>(),
+            Self::Q2_0 => std::mem::size_of::<BlockQ2_0>(),
         }
     }
 
@@ -466,9 +542,17 @@ impl GgmlDType {
             Self::Mxfp4 => k_quants::QK_MXFP4,
             Self::Nvfp4 => k_quants::QK_NVFP4,
             Self::Iq4Nl => k_quants::QK4_NL,
+            Self::Q2_0 => QK2_0,
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K | Self::Iq4Xs => {
                 k_quants::QK_K
             }
+            Self::Iq2Xxs
+            | Self::Iq2Xs
+            | Self::Iq2S
+            | Self::Iq3Xxs
+            | Self::Iq3S
+            | Self::Iq1S
+            | Self::Iq1M => k_quants::QK_K,
         }
     }
 }

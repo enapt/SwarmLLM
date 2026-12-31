@@ -337,7 +337,8 @@ fn a_repo_offers_the_quantisation_its_download_would_take() {
         Some("Q6_K")
     );
     assert_eq!(offered_quant(["config.json"]), None);
-    // Of the files a node could host: the lightest is IQ2_XS, which none can.
+    // A format of one to three bits only where nothing else is offered (#404),
+    // and then the one that keeps the most.
     assert_eq!(
         offered_quant(["m-IQ2_XS.gguf", "m-Q6_K.gguf"]).as_deref(),
         Some("Q6_K")
@@ -346,7 +347,12 @@ fn a_repo_offers_the_quantisation_its_download_would_take() {
         offered_quant(["m-IQ3_XXS.gguf", "Q4_K_M/m-Q4_K_M.gguf"]).as_deref(),
         Some("Q4_K_M")
     );
-    assert_eq!(offered_quant(["m-IQ3_XXS.gguf", "Q4_K_M/m.gguf"]), None);
+    assert_eq!(
+        offered_quant(["m-UD-IQ1_S.gguf", "m-IQ3_XXS.gguf", "m-IQ2_M.gguf"]).as_deref(),
+        Some("IQ3_XXS")
+    );
+    // Of the files a node could host: none can take a TQ1_0.
+    assert_eq!(offered_quant(["m-TQ1_0.gguf", "Q4_K_M/m.gguf"]), None);
 }
 
 /// **The search lists only files that are the model itself** (field report
@@ -480,28 +486,28 @@ fn a_repo_file_is_a_plain_path_to_a_gguf() {
 }
 
 /// **A file no node could host is known by its name** (field report
-/// 2026-11-03): an IQ / TQ quantization (but IQ4_NL and IQ4_XS, read since
-/// #404), a later file of a split upload, a file only its folder names. A
-/// K-quant, Q8_0 and the float files raise nothing — unsloth's dynamic names
+/// 2026-11-03): a TQ quantization or Q1_0, a later file of a split upload, a
+/// file only its folder names. A K-quant, an IQ quantization (all read since
+/// #404), Q8_0 and the float files raise nothing — unsloth's dynamic names
 /// included.
 #[test]
 fn a_file_no_node_could_host_is_known_by_its_name() {
     for (name, why) in [
-        (
-            "Qwen3.8-Flash-Next-IQ2_XS.gguf",
-            Some(CannotHost::UnreadableQuantization),
-        ),
-        ("m-IQ3_M.gguf", Some(CannotHost::UnreadableQuantization)),
-        ("m.IQ2_M.gguf", Some(CannotHost::UnreadableQuantization)),
-        ("m-UD-IQ1_S.gguf", Some(CannotHost::UnreadableQuantization)),
-        // The two IQ types candle reads (#404).
+        // The IQ types candle reads, and the mixes named for them (#404).
+        ("Qwen3.8-Flash-Next-IQ2_XS.gguf", None),
+        ("m-IQ3_M.gguf", None),
+        ("m.IQ2_M.gguf", None),
+        ("m-UD-IQ1_S.gguf", None),
+        ("m-Q2_0.gguf", None),
         ("m-IQ4_NL.gguf", None),
         ("m.IQ4_XS.gguf", None),
         ("m-TQ1_0.gguf", Some(CannotHost::UnreadableQuantization)),
+        ("m-Q1_0.gguf", Some(CannotHost::UnreadableQuantization)),
         (
-            "IQ2_XS/m-IQ2_XS.gguf",
+            "TQ2_0/m-TQ2_0.gguf",
             Some(CannotHost::UnreadableQuantization),
         ),
+        ("IQ2_XS/m-IQ2_XS.gguf", None),
         // In a folder, and in several files named by the first (#404).
         ("UD-Q4_K_XL/m-UD-Q4_K_XL.gguf", None),
         ("m-Q4_K_M-00001-of-00002.gguf", None),
@@ -542,7 +548,8 @@ fn a_file_name_is_refused_for_every_type_the_header_check_refuses() {
     }
     for name in [
         "Q2_K", "Q3_K_M", "Q4_0", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0", "F16", "BF16", "MXFP4",
-        "NVFP4", "IQ4_NL", "IQ4_XS",
+        "NVFP4", "IQ4_NL", "IQ4_XS", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS",
+        "IQ3_S", "Q2_0",
     ] {
         assert!(!quant_is_unreadable(name), "{name}");
         assert_eq!(cannot_host(&format!("m-{name}.gguf")), None, "{name}");
@@ -558,7 +565,7 @@ fn a_fetch_by_repository_takes_the_file_its_quantisation_names() {
     let files = [
         "Qwen3-4B-Q8_0.gguf",
         "Qwen3-4B-Q4_K_M.gguf",
-        "Qwen3-4B-IQ2_XS.gguf",
+        "Qwen3-4B-TQ1_0.gguf",
         "mmproj-Qwen3-4B-f16.gguf",
         "Q5_K_M/Qwen3-4B-Q5_K_M.gguf",
         "BF16/Qwen3-4B.gguf",
@@ -579,7 +586,7 @@ fn a_fetch_by_repository_takes_the_file_its_quantisation_names() {
     );
     // Unreadable, or named by its folder alone: never chosen, and the refusal
     // lists the rest.
-    for quant in ["BF16", "IQ2_XS"] {
+    for quant in ["BF16", "TQ1_0"] {
         let refusal = choose_file(repo, &files, Some(quant)).unwrap_err();
         assert!(refusal.contains(quant), "{refusal}");
         assert!(
@@ -598,6 +605,14 @@ fn a_fetch_by_repository_takes_the_file_its_quantisation_names() {
         choose_file("o/m", &[split[0], "m-Q4_K_M.gguf"], None).as_deref(),
         Ok("m-Q4_K_M.gguf")
     );
+    // A file that says nothing of its quantisation comes before a last resort.
+    for (files, chosen) in [
+        (["m-IQ3_M.gguf", "m.gguf"], "m.gguf"),
+        (["m-IQ3_M.gguf", "m-Q8_0.gguf"], "m-Q8_0.gguf"),
+        (["m-IQ2_M.gguf", "m-IQ3_M.gguf"], "m-IQ3_M.gguf"),
+    ] {
+        assert_eq!(choose_file("o/m", &files, None).as_deref(), Ok(chosen));
+    }
     assert!(choose_file("o/m", &split[1..], None)
         .unwrap_err()
         .contains("can be fetched by this computer"));
@@ -639,7 +654,7 @@ fn a_fetch_by_repository_takes_the_label_the_hub_shows() {
     assert!(choose_file(repo, &["m-Q4_K_XL.gguf"], Some("UD-Q4_K_XL")).is_err());
     let refusal = choose_file(repo, &files, Some("Q8_0")).unwrap_err();
     assert!(
-        refusal.contains("it offers Q4_K_M, UD-Q4_K_XL"),
+        refusal.contains("it offers Q4_K_M, UD-IQ1_S, UD-Q4_K_XL"),
         "{refusal}"
     );
 }

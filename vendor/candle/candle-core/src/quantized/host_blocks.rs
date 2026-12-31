@@ -13,7 +13,7 @@
 //! pinned allocation on a card machine); candle only borrows it, through an
 //! `Arc` every view holds, so the bytes outlive the last view.
 
-use super::{k_quants, GgmlDType, QStorage, QTensor};
+use super::{grid_quants, k_quants, GgmlDType, QStorage, QTensor};
 use crate::Result;
 use std::sync::Arc;
 
@@ -128,6 +128,14 @@ pub fn qtensor_over(
         GgmlDType::Nvfp4 => view::<k_quants::BlockNvfp4>(owner, offset, bytes, dims),
         GgmlDType::Iq4Nl => view::<k_quants::BlockIq4Nl>(owner, offset, bytes, dims),
         GgmlDType::Iq4Xs => view::<k_quants::BlockIq4Xs>(owner, offset, bytes, dims),
+        GgmlDType::Iq2Xxs => view::<grid_quants::BlockIq2Xxs>(owner, offset, bytes, dims),
+        GgmlDType::Iq2Xs => view::<grid_quants::BlockIq2Xs>(owner, offset, bytes, dims),
+        GgmlDType::Iq2S => view::<grid_quants::BlockIq2S>(owner, offset, bytes, dims),
+        GgmlDType::Iq3Xxs => view::<grid_quants::BlockIq3Xxs>(owner, offset, bytes, dims),
+        GgmlDType::Iq3S => view::<grid_quants::BlockIq3S>(owner, offset, bytes, dims),
+        GgmlDType::Iq1S => view::<grid_quants::BlockIq1S>(owner, offset, bytes, dims),
+        GgmlDType::Iq1M => view::<grid_quants::BlockIq1M>(owner, offset, bytes, dims),
+        GgmlDType::Q2_0 => view::<grid_quants::BlockQ2_0>(owner, offset, bytes, dims),
         _ => crate::bail!("host view: {dtype:?} is not a quantized block type"),
     }
 }

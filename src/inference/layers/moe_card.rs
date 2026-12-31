@@ -39,6 +39,14 @@ pub(crate) fn kernel_type(dtype: GgmlDType) -> Option<i32> {
         GgmlDType::Iq4Nl => Some(20),
         GgmlDType::Iq4Xs => Some(21),
         GgmlDType::Nvfp4 => Some(22),
+        GgmlDType::Iq2Xxs => Some(23),
+        GgmlDType::Iq2Xs => Some(24),
+        GgmlDType::Iq2S => Some(25),
+        GgmlDType::Iq3Xxs => Some(26),
+        GgmlDType::Iq3S => Some(27),
+        GgmlDType::Iq1S => Some(28),
+        GgmlDType::Iq1M => Some(29),
+        GgmlDType::Q2_0 => Some(30),
         _ => None,
     }
 }

@@ -150,6 +150,14 @@ fn dequantize_f32(
         // SwarmLLM patch: FUTURE_WORK #404.
         GgmlDType::Iq4Nl => ("dequantize_block_iq4_nl_f32", false, 32, nb),
         GgmlDType::Iq4Xs => ("dequantize_block_iq4_xs_f32", true, 32, nb),
+        GgmlDType::Iq2Xxs => ("dequantize_block_iq2_xxs_f32", true, 32, nb),
+        GgmlDType::Iq2Xs => ("dequantize_block_iq2_xs_f32", true, 32, nb),
+        GgmlDType::Iq2S => ("dequantize_block_iq2_s_f32", true, 32, nb),
+        GgmlDType::Iq3Xxs => ("dequantize_block_iq3_xxs_f32", true, 32, nb),
+        GgmlDType::Iq3S => ("dequantize_block_iq3_s_f32", true, 32, nb),
+        GgmlDType::Iq1S => ("dequantize_block_iq1_s_f32", true, 32, nb),
+        GgmlDType::Iq1M => ("dequantize_block_iq1_m_f32", true, 32, nb),
+        GgmlDType::Q2_0 => ("dequantize_block_q2_0_f32", false, 32, nb),
         GgmlDType::Q2K => ("dequantize_block_q2_K_f32", true, 64, nb),
         GgmlDType::Q3K => ("dequantize_block_q3_K_f32", true, 64, nb),
         GgmlDType::Q4K => ("dequantize_block_q4_K_f32", true, 32, nb),
@@ -214,6 +222,14 @@ fn has_dequantize_kernel(dtype: GgmlDType) -> bool {
             | GgmlDType::Nvfp4
             | GgmlDType::Iq4Nl
             | GgmlDType::Iq4Xs
+            | GgmlDType::Iq2Xxs
+            | GgmlDType::Iq2Xs
+            | GgmlDType::Iq2S
+            | GgmlDType::Iq3Xxs
+            | GgmlDType::Iq3S
+            | GgmlDType::Iq1S
+            | GgmlDType::Iq1M
+            | GgmlDType::Q2_0
     )
 }
 
@@ -314,6 +330,14 @@ fn dequantize_f16_from(
         // SwarmLLM patch: FUTURE_WORK #404.
         GgmlDType::Iq4Nl => ("dequantize_block_iq4_nl_f16", false, 32, nb),
         GgmlDType::Iq4Xs => ("dequantize_block_iq4_xs_f16", true, 32, nb),
+        GgmlDType::Iq2Xxs => ("dequantize_block_iq2_xxs_f16", true, 32, nb),
+        GgmlDType::Iq2Xs => ("dequantize_block_iq2_xs_f16", true, 32, nb),
+        GgmlDType::Iq2S => ("dequantize_block_iq2_s_f16", true, 32, nb),
+        GgmlDType::Iq3Xxs => ("dequantize_block_iq3_xxs_f16", true, 32, nb),
+        GgmlDType::Iq3S => ("dequantize_block_iq3_s_f16", true, 32, nb),
+        GgmlDType::Iq1S => ("dequantize_block_iq1_s_f16", true, 32, nb),
+        GgmlDType::Iq1M => ("dequantize_block_iq1_m_f16", true, 32, nb),
+        GgmlDType::Q2_0 => ("dequantize_block_q2_0_f16", false, 32, nb),
         GgmlDType::Q2K => ("dequantize_block_q2_K_f16", true, 64, nb),
         GgmlDType::Q3K => ("dequantize_block_q3_K_f16", true, 64, nb),
         GgmlDType::Q4K => ("dequantize_block_q4_K_f16", true, 32, nb),
@@ -767,6 +791,14 @@ fn mul_mat_vec_via_q8_1(
         GgmlDType::Nvfp4 => "mul_mat_vec_nvfp4_q8_1_cuda",
         GgmlDType::Iq4Nl => "mul_mat_vec_iq4_nl_q8_1_cuda",
         GgmlDType::Iq4Xs => "mul_mat_vec_iq4_xs_q8_1_cuda",
+        GgmlDType::Iq2Xxs => "mul_mat_vec_iq2_xxs_q8_1_cuda",
+        GgmlDType::Iq2Xs => "mul_mat_vec_iq2_xs_q8_1_cuda",
+        GgmlDType::Iq2S => "mul_mat_vec_iq2_s_q8_1_cuda",
+        GgmlDType::Iq3Xxs => "mul_mat_vec_iq3_xxs_q8_1_cuda",
+        GgmlDType::Iq3S => "mul_mat_vec_iq3_s_q8_1_cuda",
+        GgmlDType::Iq1S => "mul_mat_vec_iq1_s_q8_1_cuda",
+        GgmlDType::Iq1M => "mul_mat_vec_iq1_m_q8_1_cuda",
+        GgmlDType::Q2_0 => "mul_mat_vec_q2_0_q8_1_cuda",
         GgmlDType::Q2K => "mul_mat_vec_q2_K_q8_1_cuda",
         GgmlDType::Q3K => "mul_mat_vec_q3_K_q8_1_cuda",
         GgmlDType::Q4K => "mul_mat_vec_q4_K_q8_1_cuda",
@@ -1086,11 +1118,20 @@ fn mmq_mma_layout(dev: &CudaDevice, dtype: GgmlDType, rows: usize) -> Option<i32
 /// lose at 5, split at 6 and gain from 7. IQ4 files (Llama-3.2-3B, all IQ4_XS,
 /// and Qwen2.5-0.5B, mostly IQ4_NL) tie at 4 and gain from 5, two passes,
 /// 2026-12-27. The other 32-value formats decode as simply as Q8_0 and take
-/// its line, unmeasured.
+/// its line, unmeasured. The formats read through a table (`grid_quants`) cost
+/// more to decode than a k-quant and take its line, unmeasured too; llama.cpp
+/// has no MMQ kernel for IQ1_M.
 fn mmq_fewest_rows_default(dtype: GgmlDType) -> usize {
     match dtype {
         GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q4K | GgmlDType::Q5K | GgmlDType::Q6K => 4,
+        GgmlDType::Iq2Xxs
+        | GgmlDType::Iq2Xs
+        | GgmlDType::Iq2S
+        | GgmlDType::Iq3Xxs
+        | GgmlDType::Iq3S
+        | GgmlDType::Iq1S => 4,
         GgmlDType::Iq4Nl | GgmlDType::Iq4Xs => 5,
+        GgmlDType::Iq1M => 9,
         _ => 7,
     }
 }
@@ -2475,6 +2516,30 @@ impl QCudaStorage {
             GgmlDType::Iq4Xs => {
                 deq::<crate::quantized::BlockIq4Xs>(&buffer, block_len, &mut out)
             }
+            GgmlDType::Iq2Xxs => {
+                deq::<crate::quantized::BlockIq2Xxs>(&buffer, block_len, &mut out)
+            }
+            GgmlDType::Iq2Xs => {
+                deq::<crate::quantized::BlockIq2Xs>(&buffer, block_len, &mut out)
+            }
+            GgmlDType::Iq2S => {
+                deq::<crate::quantized::BlockIq2S>(&buffer, block_len, &mut out)
+            }
+            GgmlDType::Iq3Xxs => {
+                deq::<crate::quantized::BlockIq3Xxs>(&buffer, block_len, &mut out)
+            }
+            GgmlDType::Iq3S => {
+                deq::<crate::quantized::BlockIq3S>(&buffer, block_len, &mut out)
+            }
+            GgmlDType::Iq1S => {
+                deq::<crate::quantized::BlockIq1S>(&buffer, block_len, &mut out)
+            }
+            GgmlDType::Iq1M => {
+                deq::<crate::quantized::BlockIq1M>(&buffer, block_len, &mut out)
+            }
+            GgmlDType::Q2_0 => {
+                deq::<crate::quantized::BlockQ2_0>(&buffer, block_len, &mut out)
+            }
         }
 
         self.device
@@ -2912,13 +2977,24 @@ impl QCudaStorage {
                 },
                 None => None,
             };
-            // SwarmLLM patch: candle's old dp4a MMQ has no MXFP4, NVFP4 or IQ4 kernel,
-            // so where llama.cpp's MMQ did not run (a card without int8 tensor
-            // cores, or `SWARMLLM_QMATMUL_MMQ=dp4a`) such a weight goes through
+            // SwarmLLM patch: candle's old dp4a MMQ has no kernel for the types this
+            // fork added, so where llama.cpp's MMQ did not run (a card without int8
+            // tensor cores, `SWARMLLM_QMATMUL_MMQ=dp4a`, or IQ1_M) such a weight goes through
             // cuBLAS on its card-dequantized f16 copy at any row count.
             let old_mmq_reads_it = !matches!(
                 self.dtype,
-                GgmlDType::Mxfp4 | GgmlDType::Nvfp4 | GgmlDType::Iq4Nl | GgmlDType::Iq4Xs
+                GgmlDType::Mxfp4
+                    | GgmlDType::Nvfp4
+                    | GgmlDType::Iq4Nl
+                    | GgmlDType::Iq4Xs
+                    | GgmlDType::Iq2Xxs
+                    | GgmlDType::Iq2Xs
+                    | GgmlDType::Iq2S
+                    | GgmlDType::Iq3Xxs
+                    | GgmlDType::Iq3S
+                    | GgmlDType::Iq1S
+                    | GgmlDType::Iq1M
+                    | GgmlDType::Q2_0
             );
             if let Some(out) = mma {
                 out

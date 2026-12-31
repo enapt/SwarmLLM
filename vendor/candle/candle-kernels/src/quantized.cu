@@ -3768,6 +3768,101 @@ MUL_MAT_VEC_IQ4(6)
 MUL_MAT_VEC_IQ4(7)
 MUL_MAT_VEC_IQ4(8)
 
+// SwarmLLM patch: the formats below three bits a weight (FUTURE_WORK #404;
+// `grid_quants.cuh`): dequantized eight values a thread, a super-block of 256
+// values — or four Q2_0 blocks of 64 — a CUDA block, and multiplied as every
+// type above is.
+#include "grid_quants.cuh"
+
+template<typename block_t, typename dst_t>
+static __device__ void dequantize_block_grid(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    const int64_t i = blockIdx.x;
+    const int g = threadIdx.x;
+    float values[8];
+    grid_values((const block_t *) vx + i, g, values);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        yy[QK_K*i + 8*g + j] = values[j];
+    }
+}
+
+template<typename dst_t>
+static __device__ void dequantize_block_iq2_xxs(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    dequantize_block_grid<block_iq2_xxs>(vx, yy);
+}
+DEQUANTIZE_K(iq2_xxs)
+template<typename dst_t>
+static __device__ void dequantize_block_iq2_xs(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    dequantize_block_grid<block_iq2_xs>(vx, yy);
+}
+DEQUANTIZE_K(iq2_xs)
+template<typename dst_t>
+static __device__ void dequantize_block_iq2_s(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    dequantize_block_grid<block_iq2_s>(vx, yy);
+}
+DEQUANTIZE_K(iq2_s)
+template<typename dst_t>
+static __device__ void dequantize_block_iq3_xxs(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    dequantize_block_grid<block_iq3_xxs>(vx, yy);
+}
+DEQUANTIZE_K(iq3_xxs)
+template<typename dst_t>
+static __device__ void dequantize_block_iq3_s(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    dequantize_block_grid<block_iq3_s>(vx, yy);
+}
+DEQUANTIZE_K(iq3_s)
+template<typename dst_t>
+static __device__ void dequantize_block_iq1_s(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    dequantize_block_grid<block_iq1_s>(vx, yy);
+}
+DEQUANTIZE_K(iq1_s)
+template<typename dst_t>
+static __device__ void dequantize_block_iq1_m(const void * __restrict__ vx, dst_t * __restrict__ yy) {
+    dequantize_block_grid<block_iq1_m>(vx, yy);
+}
+DEQUANTIZE_K(iq1_m)
+
+template<typename dst_t>
+static __device__ void dequantize_block_q2_0(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
+    const int64_t ib = 4*(int64_t) blockIdx.x + threadIdx.x/8;
+    const int g = threadIdx.x%8;
+    if (2*ib >= nb32) {
+        return;
+    }
+    float values[8];
+    grid_values((const block_q2_0 *) vx + ib, g, values);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        yy[QK2_0*ib + 8*g + j] = values[j];
+    }
+}
+DEQUANTIZE(q2_0)
+
+#define GRID_MUL_MAT_VEC(NCOLS_Y, NAME, QK, QI, VDR) \
+extern "C" __global__ void mul_mat_vec_##NAME##_q8_1_cuda##NCOLS_Y( \
+    const void * vx, const void * vy, float * dst, \
+    const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst) { \
+    mul_mat_vec_q<NCOLS_Y, QK, QI, block_##NAME, VDR, vec_dot_##NAME##_q8_1> \
+        (vx, vy, dst, ncols_x, nrows_x, nrows_y, nrows_dst); \
+}
+#define GRID_CARD_KERNELS(NAME, QK, QI, VDR) \
+    GRID_MUL_MAT_VEC(1, NAME, QK, QI, VDR) \
+    GRID_MUL_MAT_VEC(2, NAME, QK, QI, VDR) \
+    GRID_MUL_MAT_VEC(3, NAME, QK, QI, VDR) \
+    GRID_MUL_MAT_VEC(4, NAME, QK, QI, VDR) \
+    GRID_MUL_MAT_VEC(5, NAME, QK, QI, VDR) \
+    GRID_MUL_MAT_VEC(6, NAME, QK, QI, VDR) \
+    GRID_MUL_MAT_VEC(7, NAME, QK, QI, VDR) \
+    GRID_MUL_MAT_VEC(8, NAME, QK, QI, VDR)
+GRID_CARD_KERNELS(iq2_xxs, QK_K, QI2_XXS, VDR_IQ2_XXS_Q8_1_MMVQ)
+GRID_CARD_KERNELS(iq2_xs, QK_K, QI2_XS, VDR_IQ2_XS_Q8_1_MMVQ)
+GRID_CARD_KERNELS(iq2_s, QK_K, QI2_S, VDR_IQ2_S_Q8_1_MMVQ)
+GRID_CARD_KERNELS(iq3_xxs, QK_K, QI3_XXS, VDR_IQ3_XXS_Q8_1_MMVQ)
+GRID_CARD_KERNELS(iq3_s, QK_K, QI3_S, VDR_IQ3_S_Q8_1_MMVQ)
+GRID_CARD_KERNELS(iq1_s, QK_K, QI1_S, VDR_IQ1_S_Q8_1_MMVQ)
+GRID_CARD_KERNELS(iq1_m, QK_K, QI1_M, VDR_IQ1_M_Q8_1_MMVQ)
+GRID_CARD_KERNELS(q2_0, QK2_0, QI2_0, VDR_Q2_0_Q8_1_MMVQ)
+
 extern "C" __global__ void quantize_q8_1(const float * __restrict__ x, void * __restrict__ vy, const int kx, const int kx_padded) {
     const int ix = blockDim.x*blockIdx.x + threadIdx.x;
 

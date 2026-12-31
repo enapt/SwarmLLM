@@ -21,8 +21,8 @@ pub use probe::{
     probe_gguf_file, probe_public_upload, read_public_range, PartsProbe, ProbeFailure,
 };
 pub use search::{
-    cannot_host, extract_quant_tag, file_for_quant, is_the_model_file, quant_is_unreadable,
-    search_gguf_models, CannotHost, FileChoice,
+    cannot_host, extract_quant_tag, file_for_quant, is_a_last_resort, is_the_model_file,
+    quant_is_unreadable, search_gguf_models, CannotHost, FileChoice,
 };
 pub use shards::{download_shard, parse_retry_after, DownloadedPart};
 pub use watcher::{
@@ -179,7 +179,9 @@ pub fn is_embedding_repo(pipeline_tag: Option<&str>, tags: &[String]) -> bool {
 /// The quantisation a download of a repo offering `filenames` would take,
 /// by the search's rule (`api::admin_hf::search`): Q4_K_M, else a Q4, else —
 /// with no sizes to compare — the lightest offered (`capacity_plan::
-/// bits_per_weight`), of the files this node could host ([`cannot_host`]).
+/// bits_per_weight`), of the files this node could host ([`cannot_host`]); a
+/// format of one to three bits only where nothing else is, and then the
+/// heaviest ([`is_a_last_resort`]).
 /// A projector file is not a quantisation of the model ([`is_the_model_file`]). The
 /// trending list estimated every repo as Q4_K_M, so a repo offering only Q8_0
 /// read 337 MB there and 609.5 MB in the search (field report 2026-10-15).
@@ -190,19 +192,22 @@ pub fn offered_quant<'a>(filenames: impl IntoIterator<Item = &'a str>) -> Option
         .filter(|f| cannot_host(f).is_none())
         .filter_map(extract_quant_tag)
         .collect();
-    let lightest = || {
-        quants
-            .iter()
-            .filter_map(|q| crate::daemon::state::capacity_plan::bits_per_weight(q).map(|b| (b, q)))
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, q)| q.clone())
+    let weighed = |last_resort: bool| {
+        let of = move |q: &&String| is_a_last_resort(q) == last_resort;
+        quants.iter().filter(of).filter_map(|q| {
+            crate::daemon::state::capacity_plan::bits_per_weight(q).map(|b| (b, q.clone()))
+        })
     };
+    let lightest = || weighed(false).min_by(|a, b| a.0.total_cmp(&b.0));
+    let heaviest_of_the_rest = || weighed(true).max_by(|a, b| a.0.total_cmp(&b.0));
     quants
         .iter()
         .find(|q| *q == "Q4_K_M")
         .or_else(|| quants.iter().find(|q| q.starts_with("Q4")))
         .cloned()
-        .or_else(lightest)
+        .or_else(|| Some(lightest()?.1))
+        .or_else(|| quants.iter().find(|q| !is_a_last_resort(q)).cloned())
+        .or_else(|| Some(heaviest_of_the_rest()?.1))
         .or_else(|| quants.first().cloned())
 }
 

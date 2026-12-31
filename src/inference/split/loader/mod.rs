@@ -4543,6 +4543,25 @@ impl SplitModel {
             "Loaded split model segment"
         );
 
+        let low_bit_on_the_processor = {
+            let on_the_processor = |(at, layer): (usize, &LayerVariant)| {
+                let file_layer = layer.file_layer().unwrap_or(layer_start + at);
+                let whole = if placement.is_hybrid(segment_layer_count) {
+                    placement.device_for(file_layer).is_cpu()
+                } else {
+                    device.is_cpu()
+                };
+                let held = whole || layer.experts_on_the_processor();
+                held.then_some(file_layer)
+            };
+            let there: std::collections::HashSet<usize> = layers
+                .iter()
+                .enumerate()
+                .filter_map(on_the_processor)
+                .collect();
+            super::hybrid::mostly_low_bit(ct, |layer| there.contains(&layer))
+        };
+
         Ok(Self {
             tok_embeddings,
             per_layer_inputs,
@@ -4598,6 +4617,7 @@ impl SplitModel {
             figures,
             suppressed_logits,
             reads_best: None,
+            low_bit_on_the_processor,
             shared_passes: 0,
             shared_requests: 0,
             shared_rows: 0,
@@ -5527,9 +5547,11 @@ mod expert_stack_tests {
                     let got = on_card.forward(&on).unwrap();
                     let on_mmq = candle_core::quantized::cuda::expert_mmq_products() > products;
                     // #771: past a captured step's rows, a check's as a prompt's.
+                    // A layer holding IQ1_M, which has no MMQ kernel, stays with
+                    // the older one.
                     assert_eq!(
                         on_mmq,
-                        tokens > MOE_CARD_ONE_ROW_MAX_TOKENS,
+                        tokens > MOE_CARD_ONE_ROW_MAX_TOKENS && !dtypes.contains(&G::Iq1M),
                         "{dtypes:?}, {tokens} tokens: read by another kernel"
                     );
                     if tokens == A_CHECK {
@@ -5575,6 +5597,13 @@ mod expert_stack_tests {
             // what IQ4_XS and Q3_K files keep as IQ4_NL.
             [G::Iq4Xs, G::Iq4Xs, G::Iq4Nl],
             [G::Iq4Nl, G::Iq4Nl, G::Q5_0],
+            // And of three bits and less, as the smallest uploads mix them.
+            [G::Iq2Xxs, G::Iq2Xxs, G::Iq4Nl],
+            [G::Iq2Xs, G::Iq3Xxs, G::Iq4Nl],
+            [G::Iq2S, G::Iq3S, G::Q4_0],
+            [G::Iq1S, G::Iq1S, G::Q5_0],
+            [G::Iq1S, G::Iq1M, G::Q5_0],
+            [G::Q2_0, G::Q2_0, G::Iq4Nl],
         ] {
             for (tokens, gap, ceiling) in gaps(dtypes) {
                 eprintln!("{dtypes:?} {tokens} tokens: {gap:.2e} off (ceiling {ceiling:.2e})");

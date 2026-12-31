@@ -571,6 +571,9 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     return d * sumi;
 }
 
+// SwarmLLM patch: the formats below three bits a weight (FUTURE_WORK #404).
+#include "../grid_quants.cuh"
+
 #define QR2_K 4
 #define QI2_K (QK_K / (4*QR2_K))
 typedef struct {

@@ -285,7 +285,7 @@ pub async fn hf_search(
                     "family_unsupported"
                 }
             } else if recommended.is_none() {
-                // Every file is one no node could host (an IQ quantization, a
+                // Every file is one no node could host (a TQ quantization, a
                 // split upload, a file in a folder): the row offers nothing
                 // to press, and each variant says why.
                 "cannot_host"
@@ -401,13 +401,14 @@ fn infer_task_tags_from_repo_name(repo_id: &str) -> Vec<String> {
 
 /// The file of a repo the search recommends: Q4_K_M, else the smallest Q4,
 /// else the first — of the files this node could host only
-/// (`huggingface::cannot_host`). The fallback took the first file whatever it
+/// (`huggingface::cannot_host`), and one of one to three bits only where there
+/// is nothing else, the largest then (`huggingface::is_a_last_resort`). The fallback took the first file whatever it
 /// was, and a tester was recommended an IQ2_XS in a repository folder that no
 /// node could take (field report 2026-11-03). `None`: no file can be hosted.
 fn recommended_file(
     files: &[crate::model::huggingface::HfModelResult],
 ) -> Option<&crate::model::huggingface::HfModelResult> {
-    use crate::model::huggingface::{cannot_host, extract_quant_tag};
+    use crate::model::huggingface::{cannot_host, extract_quant_tag, is_a_last_resort};
     let hostable = || files.iter().filter(|f| cannot_host(&f.filename).is_none());
     let tag = |f: &crate::model::huggingface::HfModelResult| extract_quant_tag(&f.filename);
     hostable()
@@ -419,7 +420,8 @@ fn recommended_file(
         })
         // IQ4_XS and IQ4_NL are a Q4's size and quality, read everywhere (#404).
         .or_else(|| hostable().find(|f| tag(f).is_some_and(|q| q.starts_with("IQ4"))))
-        .or_else(|| hostable().next())
+        .or_else(|| hostable().find(|f| !tag(f).is_some_and(|q| is_a_last_resort(&q))))
+        .or_else(|| hostable().max_by_key(|f| f.size_bytes))
 }
 
 /// What a search row offers THIS node: the file to fetch, and whether
@@ -513,9 +515,9 @@ mod tests {
     /// **The search recommends only a file this node could host** (field
     /// report 2026-11-03: an IQ2_XS in a repository folder). Q4_K_M first,
     /// then the smallest Q4, then an IQ4_XS / IQ4_NL (#404), then any hostable
-    /// file; any other IQ quantization, a later file of a split upload or a file only its folder
-    /// names never —
-    /// and a repo of nothing else has no recommendation.
+    /// file, one of one to three bits last; a TQ quantization, a later file of
+    /// a split upload or a file only its folder names never — and a repo of
+    /// nothing else has no recommendation.
     #[test]
     fn the_search_recommends_only_a_file_this_node_could_host() {
         assert_eq!(
@@ -535,7 +537,22 @@ mod tests {
         assert_eq!(
             pick(&[("m-IQ3_M.gguf", 1), ("m-Q3_K_M.gguf", 3)]).as_deref(),
             Some("m-Q3_K_M.gguf"),
+            "a K-quant before a format of three bits and less"
+        );
+        assert_eq!(
+            pick(&[("m-TQ1_0.gguf", 1), ("m-Q3_K_M.gguf", 3)]).as_deref(),
+            Some("m-Q3_K_M.gguf"),
             "the first HOSTABLE file, not the first file"
+        );
+        assert_eq!(
+            pick(&[
+                ("m-IQ1_S.gguf", 1),
+                ("m-UD-IQ3_XXS.gguf", 3),
+                ("m-IQ2_M.gguf", 2)
+            ])
+            .as_deref(),
+            Some("m-UD-IQ3_XXS.gguf"),
+            "of nothing but low-bit files, the one that keeps the most"
         );
         assert_eq!(
             pick(&[
@@ -550,7 +567,7 @@ mod tests {
         assert_eq!(
             pick(&[("m-IQ2_XS.gguf", 1), ("m-IQ4_XS.gguf", 3)]).as_deref(),
             Some("m-IQ4_XS.gguf"),
-            "an IQ4 where nothing else is hostable"
+            "an IQ4 before a format of two bits"
         );
         assert_eq!(
             pick(&[
@@ -565,10 +582,10 @@ mod tests {
         );
         assert_eq!(
             pick(&[
-                ("IQ2_XS/m-IQ2_XS.gguf", 1),
+                ("TQ2_0/m-TQ2_0.gguf", 1),
                 ("Q4_K_M/m.gguf", 2),
                 ("m-Q8_0-00002-of-00002.gguf", 3),
-                ("m-IQ3_XXS.gguf", 4),
+                ("m-Q1_0.gguf", 4),
             ]),
             None
         );

@@ -451,7 +451,7 @@ fn windows_power_line() -> Option<u8> {
 
 /// PTX for `kernels/clock_hold.cu`, compiled by `build.rs`.
 #[cfg(feature = "candle-cuda")]
-const CLOCK_HOLD_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/clock_hold.ptx"));
+pub(crate) const CLOCK_HOLD_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/clock_hold.ptx"));
 
 /// What [`start_piece_on`] did. Only a card build starts or finds a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

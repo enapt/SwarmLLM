@@ -1,6 +1,6 @@
 //! Support for the GGML file format.
 
-use super::{k_quants, GgmlDType, QStorage};
+use super::{grid_quants, k_quants, GgmlDType, QStorage};
 use crate::{Device, Result};
 use byteorder::{LittleEndian, ReadBytesExt};
 use std::collections::HashMap;
@@ -199,6 +199,30 @@ pub fn qtensor_from_ggml(
         GgmlDType::Iq4Xs => {
             from_raw_data::<k_quants::BlockIq4Xs>(raw_data, size_in_bytes, dims, device)
         }
+        GgmlDType::Iq2Xxs => {
+            from_raw_data::<grid_quants::BlockIq2Xxs>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::Iq2Xs => {
+            from_raw_data::<grid_quants::BlockIq2Xs>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::Iq2S => {
+            from_raw_data::<grid_quants::BlockIq2S>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::Iq3Xxs => {
+            from_raw_data::<grid_quants::BlockIq3Xxs>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::Iq3S => {
+            from_raw_data::<grid_quants::BlockIq3S>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::Iq1S => {
+            from_raw_data::<grid_quants::BlockIq1S>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::Iq1M => {
+            from_raw_data::<grid_quants::BlockIq1M>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::Q2_0 => {
+            from_raw_data::<grid_quants::BlockQ2_0>(raw_data, size_in_bytes, dims, device)
+        }
         _ => crate::bail!("quantized type {ggml_dtype:?} is not supported yet"),
     }
 }
@@ -280,6 +304,14 @@ fn qtensor_read_untold<R: std::io::Read>(
         GgmlDType::Nvfp4 => read_blocks::<BlockNvfp4, R>(reader, size, dims, device),
         GgmlDType::Iq4Nl => read_blocks::<BlockIq4Nl, R>(reader, size, dims, device),
         GgmlDType::Iq4Xs => read_blocks::<BlockIq4Xs, R>(reader, size, dims, device),
+        GgmlDType::Iq2Xxs => read_blocks::<grid_quants::BlockIq2Xxs, R>(reader, size, dims, device),
+        GgmlDType::Iq2Xs => read_blocks::<grid_quants::BlockIq2Xs, R>(reader, size, dims, device),
+        GgmlDType::Iq2S => read_blocks::<grid_quants::BlockIq2S, R>(reader, size, dims, device),
+        GgmlDType::Iq3Xxs => read_blocks::<grid_quants::BlockIq3Xxs, R>(reader, size, dims, device),
+        GgmlDType::Iq3S => read_blocks::<grid_quants::BlockIq3S, R>(reader, size, dims, device),
+        GgmlDType::Iq1S => read_blocks::<grid_quants::BlockIq1S, R>(reader, size, dims, device),
+        GgmlDType::Iq1M => read_blocks::<grid_quants::BlockIq1M, R>(reader, size, dims, device),
+        GgmlDType::Q2_0 => read_blocks::<grid_quants::BlockQ2_0, R>(reader, size, dims, device),
         _ => crate::bail!("quantized type {ggml_dtype:?} is not supported yet"),
     }
 }

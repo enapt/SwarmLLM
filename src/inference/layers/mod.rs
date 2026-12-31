@@ -2602,16 +2602,7 @@ impl LayerOnTheCard {
     /// experts that may stack there ([`MoeFfn::prompt_card`]). Never with an
     /// adapter, whose weights stay where they were loaded.
     pub(crate) fn card_for(layer: &LayerWeights, tokens: usize, adapter: bool) -> Option<&Device> {
-        let card = layer.attention_wq.prompt_card.as_ref()?;
-        let ffn_follows = match &layer.ffn {
-            FfnVariant::Dense(_) => true,
-            FfnVariant::MoE(moe) => moe.prompt_card.is_some(),
-        };
-        (whole_layers_read_prompts_on_the_card()
-            && !adapter
-            && ffn_follows
-            && tokens >= PROMPT_ON_CARD_MIN_TOKENS)
-            .then_some(card)
+        card_for_a_whole_layer(&layer.attention_wq, &layer.ffn, tokens, adapter)
     }
 
     /// `layer` readied on `card` for a chunk of `seq_len` positions from
@@ -2627,17 +2618,8 @@ impl LayerOnTheCard {
         let norm = |n: &RmsNorm| n.sent_to_card(card);
         let some_norm = |n: &Option<RmsNorm>| n.as_ref().map(norm).transpose();
         let some = |t: &Option<Tensor>| t.as_ref().map(|t| sent_to_card(t, card)).transpose();
-        // `apply_rotary_emb` reads rows `index_pos..index_pos + seq_len`.
-        let rows = |t: &Tensor| {
-            sent_to_card(
-                &t.narrow(0, 0, index_pos + seq_len)?.force_contiguous()?,
-                card,
-            )
-        };
-        let ffn = match &layer.ffn {
-            FfnVariant::Dense(mlp) => FfnVariant::Dense(mlp.clone()),
-            FfnVariant::MoE(moe) => FfnVariant::MoE(moe.routed_on(card)?),
-        };
+        let rows = |t: &Tensor| rope_rows_on(t, index_pos + seq_len, card);
+        let ffn = layer.ffn.readied_on(card)?;
         Ok(Self {
             weights: LayerWeights {
                 attention_bq: some(&layer.attention_bq)?,
@@ -2695,6 +2677,138 @@ impl LayerOnTheCard {
             kv_reserve,
             None,
         )
+    }
+}
+
+/// [`LayerOnTheCard::card_for`]'s rule, for a layer of any kind whose first
+/// projection is `first`.
+fn card_for_a_whole_layer<'a>(
+    first: &'a QMatMul,
+    ffn: &FfnVariant,
+    tokens: usize,
+    adapter: bool,
+) -> Option<&'a Device> {
+    let card = first.prompt_card.as_ref()?;
+    let ffn_follows = match ffn {
+        FfnVariant::Dense(_) => true,
+        FfnVariant::MoE(moe) => moe.prompt_card.is_some(),
+    };
+    (whole_layers_read_prompts_on_the_card()
+        && !adapter
+        && ffn_follows
+        && tokens >= PROMPT_ON_CARD_MIN_TOKENS)
+        .then_some(card)
+}
+
+/// The first `positions` rows of a RoPE table on `card`: what a chunk ending
+/// there reads.
+fn rope_rows_on(table: &Tensor, positions: usize, card: &Device) -> CandleResult<Tensor> {
+    sent_to_card(&table.narrow(0, 0, positions)?.force_contiguous()?, card)
+}
+
+/// A cache's history `t`, kept on the processor, on the card (or the processor
+/// standing in for one) that reads it for a prompt chunk. No card kernel reads
+/// 8-bit rows (#606): the cache stays as it is kept, priced and decoded as
+/// such, and what goes up is the half values its rows hold. A processor
+/// standing in reads the rows themselves, as `history_beside_queries` leaves
+/// them: a half cannot hold every 8-bit value times its scale, and the answer
+/// would move.
+fn history_sent_up(t: &Tensor, device: &Device) -> CandleResult<Tensor> {
+    if t.dtype() == DType::U8 && !device.is_cpu() {
+        let half = crate::inference::split::kv_write::values_of(t, DType::F16)?;
+        return sent_to_card(&half, device);
+    }
+    sent_to_card(&t.force_contiguous()?, device)
+}
+
+impl FfnVariant {
+    /// This feed-forward for one prompt chunk on `card`: a dense one's
+    /// projections copy their own weights for the call, a mixture's routing
+    /// goes there now.
+    fn readied_on(&self, card: &Device) -> CandleResult<Self> {
+        Ok(match self {
+            FfnVariant::Dense(mlp) => FfnVariant::Dense(mlp.clone()),
+            FfnVariant::MoE(moe) => FfnVariant::MoE(moe.routed_on(card)?),
+        })
+    }
+}
+
+impl LayerVariant {
+    /// The card a prompt chunk of `tokens` takes this processor-held layer to,
+    /// whole ([`LayerOnTheCard::card_for`] for a dense one). Qwen 3.5's two
+    /// kinds go too (2027-01-01): theirs went projection by projection, three
+    /// round trips a layer with the delta rule on the processor between them,
+    /// and six of a 27B's 64 layers took as long as the 58 the card held.
+    ///
+    /// Not a layer that mixes streams, reads the table of word groups or
+    /// chooses the positions it reads (Qwen4's), nor a tree's rows, whose
+    /// state is kept as a flow keeps it.
+    pub(crate) fn card_for_a_prompt(&self, tokens: usize, adapter: bool) -> Option<&Device> {
+        let (first, ffn, plain) = match self {
+            Self::Dense(w) => return LayerOnTheCard::card_for(w, tokens, adapter),
+            Self::DeepSeek { .. } | Self::Inkling2(_) => return None,
+            Self::Qwen35Attn { weights, ffn, .. } => {
+                (&weights.wq_gate, ffn, weights.index.is_none())
+            }
+            Self::Qwen35Ssm {
+                weights,
+                words,
+                ffn,
+                ..
+            } => (&weights.wqkv, ffn, words.is_none()),
+        };
+        card_for_a_whole_layer(first, ffn, tokens, adapter)
+            .filter(|_| plain && !self.mixes_streams() && !tree_visibility_in_scope())
+    }
+
+    /// This Qwen 3.5 layer readied on `card` for a prompt chunk ending at
+    /// `positions` — what [`LayerOnTheCard::of`] is to a dense one: the small
+    /// tensors copied over, the projections left to copy their own.
+    pub(crate) fn readied_on(&self, card: &Device, positions: usize) -> CandleResult<Self> {
+        let up = |t: &Tensor| sent_to_card(t, card);
+        let input = |n: &LayerInput| match n.as_norm() {
+            Some(norm) => norm.sent_to_card(card).map(LayerInput::from),
+            None => candle_core::bail!("a layer that mixes streams stays where it is"),
+        };
+        match self {
+            Self::Qwen35Attn {
+                weights,
+                ffn,
+                attention_norm,
+                post_attention_norm,
+            } => Ok(Self::Qwen35Attn {
+                weights: Qwen35AttnWeights {
+                    q_norm: weights.q_norm.sent_to_card(card)?,
+                    k_norm: weights.k_norm.sent_to_card(card)?,
+                    cos: rope_rows_on(&weights.cos, positions, card)?,
+                    sin: rope_rows_on(&weights.sin, positions, card)?,
+                    ..weights.clone()
+                },
+                ffn: ffn.readied_on(card)?,
+                attention_norm: input(attention_norm)?,
+                post_attention_norm: input(post_attention_norm)?,
+            }),
+            Self::Qwen35Ssm {
+                weights,
+                words: None,
+                ffn,
+                attention_norm,
+                post_attention_norm,
+            } => Ok(Self::Qwen35Ssm {
+                weights: DeltaNetWeights {
+                    dt_bias: up(&weights.dt_bias)?,
+                    a: up(&weights.a)?,
+                    conv1d: up(&weights.conv1d)?,
+                    ssm_norm: weights.ssm_norm.sent_to_card(card)?,
+                    ..weights.clone()
+                },
+                words: None,
+                ffn: ffn.readied_on(card)?,
+                attention_norm: input(attention_norm)?,
+                post_attention_norm: input(post_attention_norm)?,
+            }),
+            _ => candle_core::bail!("a layer of another kind"),
+        }
     }
 }
 
@@ -5022,6 +5136,50 @@ impl SsmState {
 
     pub(crate) fn current(&self) -> &SsmSlot {
         &self.current
+    }
+
+    /// What one step of a prompt chunk reads of this state, on `card`: a
+    /// processor-held layer's, whose chunk runs there
+    /// ([`LayerVariant::card_for_a_prompt`]). This one is not touched, so a
+    /// step the card refuses is run again from it; [`Self::bring_home`] takes
+    /// what the step left.
+    pub(crate) fn lent_to(&self, card: &Device) -> CandleResult<Self> {
+        if self.flow.is_some() || self.branched {
+            candle_core::bail!("a recurrent state with a tree's rows in it stays where it is");
+        }
+        let mut once = MoveOnce::new(|t: &Tensor| sent_to_card(&own_storage(t.clone())?, card));
+        Ok(Self::new(self.current.moved(&mut once)?, self.at))
+    }
+
+    /// Puts what a step from position `from` made of the state lent to it
+    /// ([`Self::lent_to`]; a step from 0 starts its own) in `slot`, on `home`.
+    /// The state the step read is there already, and is what a rewind of the
+    /// step comes back to. Every copy is made before `slot` changes.
+    pub(crate) fn bring_home(
+        slot: &mut Option<Self>,
+        stepped: Self,
+        from: usize,
+        home: &Device,
+    ) -> CandleResult<()> {
+        let mut once = MoveOnce::to(home);
+        let current = stepped.current.moved(&mut once)?;
+        let rows = stepped.rows.as_ref().map(|r| r.moved(&mut once));
+        let rows = rows.transpose()?;
+        let (previous, kept) = match slot.as_ref().filter(|_| from > 0) {
+            Some(read) => (Some(read.current.clone()), read.kept.clone()),
+            None => {
+                let read = stepped.previous.as_ref().map(|s| s.moved(&mut once));
+                (read.transpose()?, None)
+            }
+        };
+        *slot = Some(Self {
+            current,
+            previous,
+            rows,
+            kept,
+            ..stepped
+        });
+        Ok(())
     }
 
     /// Keeps the state as it stands, so [`Self::rewind_to`] can come back to
@@ -9339,21 +9497,8 @@ impl LayerWeights {
                 let held_from = kv_cache.as_ref().map_or(0, LayerKv::held_from);
                 let (k, v, _, window_left, key_origin) =
                     self.keys_in_window(seq_len, k, v, None, held_from)?;
-                // No card kernel reads 8-bit rows (#606): the cache stays as
-                // it is kept here, priced and decoded as such, and what goes
-                // up is the half values its rows hold. A processor standing in
-                // for the card reads the rows themselves, as
-                // `history_beside_queries` leaves them: a half cannot hold
-                // every 8-bit value times its scale, and the answer would
-                // move.
-                let up = |t: &Tensor| -> CandleResult<Tensor> {
-                    if t.dtype() == DType::U8 && !device.is_cpu() {
-                        let half = crate::inference::split::kv_write::values_of(t, DType::F16)?;
-                        return sent_to_card(&half, device);
-                    }
-                    sent_to_card(&t.force_contiguous()?, device)
-                };
-                (up(&k)?, up(&v)?, None, window_left, key_origin)
+                let (k, v) = (history_sent_up(&k, device)?, history_sent_up(&v, device)?);
+                (k, v, None, window_left, key_origin)
             }
         };
 
@@ -9510,6 +9655,8 @@ pub(crate) mod moe_card;
 pub(crate) mod prompt_card_hold;
 mod qwen35;
 pub(crate) use key_index::{IndexShape, KeyIndex};
+#[cfg(all(test, feature = "candle-cuda"))]
+pub(crate) use qwen35::DELTA_RULE_PTX;
 pub(crate) use qwen35::{
     rows_in_order, GroupedValueHeads, InputProjections, KernelOrder, ValueHeadOrder,
 };
@@ -12894,12 +13041,27 @@ mod card_quantized_products {
             // The same three for IQ4 (#404).
             GgmlDType::Iq4Nl,
             GgmlDType::Iq4Xs,
+            // And the formats of three bits and less; IQ1_M has no MMQ.
+            GgmlDType::Iq2Xxs,
+            GgmlDType::Iq2Xs,
+            GgmlDType::Iq2S,
+            GgmlDType::Iq3Xxs,
+            GgmlDType::Iq3S,
+            GgmlDType::Iq1S,
+            GgmlDType::Iq1M,
+            GgmlDType::Q2_0,
         ];
         for dtype in types {
             let every_width: &[usize] = &[5, 8, 9, 16, 33, 64, 300];
             let (fewest, least_bytes) = candle_core::quantized::cuda::mmq_few_rows_line(dtype);
             let few: &[usize] = &[2, 3, 4, 6, 7, 8];
-            for (n, widths) in [(256usize, every_width), (200, every_width), (16384, few)] {
+            // IQ1_S keeps 16,384 rows of 512 in 1.6 MB, under the size line.
+            let large = if least_bytes > 16_384 * k * dtype.type_size() / dtype.block_size() {
+                32_768
+            } else {
+                16_384
+            };
+            for (n, widths) in [(256usize, every_width), (200, every_width), (large, few)] {
                 let w = Tensor::from_vec(values(n * k), (n, k), &card).unwrap();
                 let q = QTensor::quantize(&w, dtype).unwrap();
                 let bytes = q.storage_size_in_bytes();
@@ -12925,8 +13087,9 @@ mod card_quantized_products {
                     // 2-8 rows of a Q8_0 weight and 4-24 of a large k-quant one
                     // go to the tensor-core row kernels first.
                     let tc_wanted = candle_core::quantized::cuda::rows_tc_takes(dtype, rows, n, k);
-                    let mmq_wanted =
-                        !tc_wanted && (rows > 8 || (rows >= fewest.max(2) && bytes >= least_bytes));
+                    let mmq_wanted = !tc_wanted
+                        && dtype != GgmlDType::Iq1M
+                        && (rows > 8 || (rows >= fewest.max(2) && bytes >= least_bytes));
                     assert_eq!(
                         (fired, tc_fired),
                         (mmq_wanted, tc_wanted),
@@ -12955,11 +13118,11 @@ mod card_quantized_products {
         }
     }
 
-    /// The card reads an IQ4_NL, IQ4_XS, MXFP4 or NVFP4 weight as the processor does,
+    /// The card reads every weight type this fork added as the processor does,
     /// bit for bit, in f32 and rounded to f16 (#404): every product test here
     /// takes the card's own dequantized weight as the truth, so a nibble, a
     /// table entry or a run's scale read wrongly in BOTH would pass them. The
-    /// processor's are llama.cpp's bits (`inference::iq4_tests`). Each block has
+    /// processor's are llama.cpp's bits (`inference::{iq4,nvfp4,grid}_tests`). Each block has
     /// its own size, so that a neighbour's scale shows.
     #[test]
     fn the_card_dequantizes_iq4_and_fp4_as_the_processor_does() {
@@ -12985,6 +13148,14 @@ mod card_quantized_products {
             GgmlDType::Iq4Xs,
             GgmlDType::Mxfp4,
             GgmlDType::Nvfp4,
+            GgmlDType::Iq2Xxs,
+            GgmlDType::Iq2Xs,
+            GgmlDType::Iq2S,
+            GgmlDType::Iq3Xxs,
+            GgmlDType::Iq3S,
+            GgmlDType::Iq1S,
+            GgmlDType::Iq1M,
+            GgmlDType::Q2_0,
         ] {
             let on = |device: &Device| {
                 let w = Tensor::from_vec(w.clone(), (n, k), device).unwrap();

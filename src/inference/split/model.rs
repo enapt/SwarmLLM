@@ -251,6 +251,9 @@ pub struct SplitModel {
     /// How many of each row's highest scores the caller of the forward under
     /// way reads, where it reads no others ([`Self::reading_the_best`]).
     pub(super) reads_best: Option<usize>,
+    /// Are most of the weight bytes its processor holds in a format read through
+    /// a table ([`super::hybrid::mostly_low_bit`]; [`Self::a_step_may_use_every_core`])?
+    pub(super) low_bit_on_the_processor: bool,
     /// Passes several requests shared (`forward_batch`), the requests in them and
     /// the rows they read: whether a computer serving several people shares its
     /// passes shows nowhere else (`docs/FUTURE_WORK.md`: 0 of 156 on a live
@@ -720,12 +723,13 @@ impl SplitModel {
     /// Has this segment's plain decode step settled on its processor width
     /// (`cpu_pools::decode_width_settled` at [`Self::cpu_layer_count`])? A
     /// speculating loop steps plainly until it has (gotcha #984). The owner's
-    /// step of a segment whose processor work is only experts in RAM settles a
-    /// calibration of its own (#399), so whose request it is is REQUIRED.
+    /// step of a segment that may use every core
+    /// ([`Self::a_step_may_use_every_core`]) settles a calibration of its own
+    /// (#399), so whose request it is is REQUIRED.
     pub(crate) fn decode_width_settled(&self, for_the_owner: bool) -> bool {
         crate::inference::cpu_pools::decode_width_settled(
             self.cpu_layer_count(),
-            for_the_owner && self.processor_works_only_on_experts(),
+            for_the_owner && self.a_step_may_use_every_core(),
         )
     }
 
@@ -773,13 +777,26 @@ impl SplitModel {
     /// on the card, kept in the machine's memory (#138 (3), llama.cpp's
     /// `--n-cpu-moe`) — no layer itself on the processor? The decode step of
     /// such a forward is calibrated up to the owner's width for the owner's
-    /// requests (`cpu_pools::in_phase_pool`'s `experts_in_ram`, #399): its
+    /// requests ([`Self::a_step_may_use_every_core`], #399): its
     /// step reads experts scattered across RAM, not one dense layer after
     /// another, and llama.cpp decodes it on every physical core.
     pub(super) fn processor_works_only_on_experts(&self) -> bool {
         !self.device.is_cpu()
             && !self.layer_devices.iter().any(|d| d.is_cpu())
             && self.layers.iter().any(|l| l.experts_on_the_processor())
+    }
+
+    /// May the owner's decode step of this segment go as wide as every physical
+    /// core (`cpu_pools::in_phase_pool`'s `every_core`), if that proves faster?
+    ///
+    /// Where its processor work is only experts in RAM, and where its weights
+    /// there are mostly of the formats of three bits and less: a thread of a
+    /// Ryzen 7 5800H multiplies those at 3-4.5 GB/s against Q4_K's 22, so four
+    /// leave most of the memory's speed unused. The last 12 of a 27B IQ2_XXS's 64
+    /// layers took 590, 337, 265 and 222 ms a step at one to four threads
+    /// (2027-01-01) and were held to four, the contribution's width.
+    pub(super) fn a_step_may_use_every_core(&self) -> bool {
+        self.low_bit_on_the_processor || self.processor_works_only_on_experts()
     }
 
     /// How many layers THIS forward runs on the processor: [`Self::cpu_layer_count`]
@@ -1699,7 +1716,9 @@ impl SplitModel {
                 LayerVariant::Dense(lw) => {
                     Some(lw.cache_layout_on(self.layer_devices.get(i).unwrap_or(&self.device)))
                 }
-                LayerVariant::Inkling2(run) => Some(run.cache_layout_on(&self.device)),
+                LayerVariant::Inkling2(run) => {
+                    Some(run.cache_layout_on(self.layer_devices.get(i).unwrap_or(&self.device)))
+                }
                 _ => None,
             })
             .collect()

@@ -107,6 +107,11 @@ pub fn apply_quant_auto_action(state: &SharedState) -> usize {
         let Some(recommended) = fam.known_variants.get(rec_idx) else {
             continue;
         };
+        // A person may take a format of one to three bits; nothing moves a
+        // computer to one by itself, least of all as "a better quality".
+        if crate::model::huggingface::is_a_last_resort(recommended.quantization.label()) {
+            continue;
+        }
         let rec_model_id = crate::types::ModelId(recommended.model_id.clone());
         // Skip when we already host shards of the recommended variant.
         if hosts_any_shard(state, &rec_model_id, &local_node_id) {
@@ -549,6 +554,7 @@ mod tests {
             "llama-3.1-8b-instruct-q4-k-m"
         ));
         assert!(same("gpt-oss-20b-mxfp4", "gpt-oss-20b-q4-k-m"));
+        assert!(same("inkling-2-mini-nvfp4", "inkling-2-mini-q2-0"));
         // Another size, another tune, another family: never.
         assert!(!same(
             "qwen2.5-7b-instruct-q4-k-m",
@@ -789,6 +795,56 @@ mod tests {
         // recommends the smallest. Either way recommended_index must
         // be Some.
         assert!(fam.recommended_index.is_some());
+    }
+
+    /// A computer holding a part of a model is moved to the build that suits it
+    /// — here, with no memory figures, the smallest — but never to one of one
+    /// to three bits, which only a person takes.
+    #[test]
+    fn nothing_moves_a_computer_to_a_last_resort_by_itself() {
+        use crate::types::{ModelArchitecture, ModelId, ModelManifest, NodeId, ShardId, ShardInfo};
+        for (other, moved) in [("q3-k-m", 1), ("iq2-xxs", 0), ("q2-0", 0)] {
+            let state = crate::daemon::state::pictures::tests::test_state();
+            let held = ModelId("some-70b-q4-k-m".into());
+            for (id, bytes) in [
+                (held.clone(), 40_000_000_000),
+                (ModelId(format!("some-70b-{other}")), 20_000_000_000),
+            ] {
+                state.model_registry.register_manifest(ModelManifest {
+                    id,
+                    name: "Some 70B".into(),
+                    architecture: ModelArchitecture::Llama,
+                    num_layers: 80,
+                    num_params_billions: 70.0,
+                    quantization: Quantization::Q4KM,
+                    total_size_bytes: bytes,
+                    shard_count: 1,
+                    shards: vec![ShardInfo {
+                        index: 0,
+                        layer_range: (0, 80),
+                        size_bytes: bytes,
+                        hash: [0u8; 32],
+                        tensors: vec![],
+                    }],
+                    tokenizer_hash: [0u8; 32],
+                    manifest_hash: [0u8; 32],
+                    publisher: NodeId([0u8; 32]),
+                    publish_date: chrono::Utc::now(),
+                    license: "MIT".into(),
+                    mmproj: None,
+                    context_length: None,
+                    header: None,
+                });
+            }
+            let part = ShardId {
+                model_id: held,
+                index: 0,
+            };
+            let here = state.identity.node_id().clone();
+            state.model_registry.record_shard_holder(part, here);
+            refresh_quant_recommendations(&state);
+            assert_eq!(apply_quant_auto_action(&state), moved, "{other}");
+        }
     }
 
     /// The parser fix in v0.3.27 was correct but read the wrong field: quant

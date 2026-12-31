@@ -311,6 +311,32 @@ impl RunPlace {
     }
 }
 
+/// Are most of the weight bytes of the layers `held` names in a format of three
+/// bits and less that is read through a table (IQ1_S to IQ3_S)? The processor's
+/// time on those goes to arithmetic, not to the memory
+/// (`SplitModel::a_step_may_use_every_core`).
+pub(crate) fn mostly_low_bit(
+    ct: &candle_core::quantized::gguf_file::Content,
+    held: impl Fn(usize) -> bool,
+) -> bool {
+    use candle_core::quantized::GgmlDType::{Iq1M, Iq1S, Iq2S, Iq2Xs, Iq2Xxs, Iq3S, Iq3Xxs};
+    let (mut low, mut all) = (0u64, 0u64);
+    for (name, info) in &ct.tensor_infos {
+        if !matches!(super::segment_tensor(name), super::SegmentTensor::Layer(at) if held(at)) {
+            continue;
+        }
+        let bytes = super::tensor_byte_size(info);
+        all += bytes;
+        if matches!(
+            info.ggml_dtype,
+            Iq1S | Iq1M | Iq2Xxs | Iq2Xs | Iq2S | Iq3Xxs | Iq3S
+        ) {
+            low += bytes;
+        }
+    }
+    low * 2 > all
+}
+
 /// [`RunPlace`] of the segment `[layer_start, layer_end)` off its header —
 /// the ONE reading for the pool (`process_pool::LayerBytes::run_place`) and
 /// the loader.
@@ -883,6 +909,44 @@ impl LayerPlacement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The owner's step may use every core where most of what the processor
+    /// holds is read through a table, by bytes and in the layers it holds alone.
+    #[test]
+    fn low_bit_weights_are_told_by_the_bytes_the_processor_holds() {
+        use candle_core::quantized::gguf_file::{Content, TensorInfo, VersionedMagic};
+        use candle_core::quantized::GgmlDType::{self, Iq2Xxs, Iq3S, Q4K, Q6K};
+        let tensors = |held: &[(&str, GgmlDType, usize)]| Content {
+            magic: VersionedMagic::GgufV3,
+            metadata: Default::default(),
+            tensor_infos: held
+                .iter()
+                .map(|&(name, ggml_dtype, rows)| {
+                    let shape = (rows, 256).into();
+                    let info = TensorInfo {
+                        ggml_dtype,
+                        shape,
+                        offset: 0,
+                    };
+                    (name.to_string(), info)
+                })
+                .collect(),
+            tensor_data_offset: 0,
+        };
+        let ct = tensors(&[
+            ("token_embd.weight", Q4K, 9000),
+            ("blk.0.ffn_down.weight", Q4K, 100),
+            ("blk.0.attn_q.weight", Iq2Xxs, 100),
+            ("blk.1.ffn_down.weight", Iq2Xxs, 100),
+            ("blk.1.attn_q.weight", Iq3S, 100),
+            ("blk.1.attn_v.weight", Q6K, 20),
+            ("output.weight", Q6K, 9000),
+        ]);
+        // 144 bytes of Q4_K to 66 of IQ2_XXS a row.
+        assert!(!mostly_low_bit(&ct, |layer| layer == 0));
+        assert!(mostly_low_bit(&ct, |layer| layer == 1));
+        assert!(!mostly_low_bit(&ct, |_| false), "a model whole on the card");
+    }
     use crate::inference::split::kv_budget::kv_bytes_per_token;
     use crate::inference::split::kv_cache::KvStorage;
 

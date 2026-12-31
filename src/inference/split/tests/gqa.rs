@@ -298,6 +298,7 @@ fn qwen2_forward_with_biases() {
         figures: Default::default(),
         suppressed_logits: None,
         reads_best: None,
+        low_bit_on_the_processor: false,
         shared_passes: 0,
         shared_requests: 0,
         shared_rows: 0,

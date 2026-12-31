@@ -121,6 +121,38 @@ impl QMetalStorage {
                 let vec: Vec<crate::quantized::BlockIq4Xs> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockIq4Xs::to_float(&vec, &mut out);
             }
+            GgmlDType::Iq2Xxs => {
+                let vec: Vec<crate::quantized::BlockIq2Xxs> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIq2Xxs::to_float(&vec, &mut out);
+            }
+            GgmlDType::Iq2Xs => {
+                let vec: Vec<crate::quantized::BlockIq2Xs> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIq2Xs::to_float(&vec, &mut out);
+            }
+            GgmlDType::Iq2S => {
+                let vec: Vec<crate::quantized::BlockIq2S> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIq2S::to_float(&vec, &mut out);
+            }
+            GgmlDType::Iq3Xxs => {
+                let vec: Vec<crate::quantized::BlockIq3Xxs> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIq3Xxs::to_float(&vec, &mut out);
+            }
+            GgmlDType::Iq3S => {
+                let vec: Vec<crate::quantized::BlockIq3S> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIq3S::to_float(&vec, &mut out);
+            }
+            GgmlDType::Iq1S => {
+                let vec: Vec<crate::quantized::BlockIq1S> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIq1S::to_float(&vec, &mut out);
+            }
+            GgmlDType::Iq1M => {
+                let vec: Vec<crate::quantized::BlockIq1M> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIq1M::to_float(&vec, &mut out);
+            }
+            GgmlDType::Q2_0 => {
+                let vec: Vec<crate::quantized::BlockQ2_0> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockQ2_0::to_float(&vec, &mut out);
+            }
         }
 
         let buffer = self.device.new_buffer_with_data(&out)?;
@@ -386,12 +418,23 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
 }
 
 /// SwarmLLM patch: whether a Metal kernel reads `dtype` — every type but the
-/// ones this fork added (MXFP4, NVFP4, IQ4_NL, IQ4_XS), which only the processor and
+/// ones this fork added (MXFP4, NVFP4, IQ4_NL, IQ4_XS, those of `grid_quants`), which only the processor and
 /// the CUDA build read. Both `fwd` and `fwd_mv` ask it first.
 fn has_metal_kernel(dtype: GgmlDType) -> bool {
     !matches!(
         dtype,
-        GgmlDType::Mxfp4 | GgmlDType::Nvfp4 | GgmlDType::Iq4Nl | GgmlDType::Iq4Xs
+        GgmlDType::Mxfp4
+            | GgmlDType::Nvfp4
+            | GgmlDType::Iq4Nl
+            | GgmlDType::Iq4Xs
+            | GgmlDType::Iq2Xxs
+            | GgmlDType::Iq2Xs
+            | GgmlDType::Iq2S
+            | GgmlDType::Iq3Xxs
+            | GgmlDType::Iq3S
+            | GgmlDType::Iq1S
+            | GgmlDType::Iq1M
+            | GgmlDType::Q2_0
     )
 }
 
@@ -422,7 +465,18 @@ impl From<GgmlDType> for candle_metal_kernels::GgmlDType {
             GgmlDType::BF16 => candle_metal_kernels::GgmlDType::F16,
             // SwarmLLM patch: `fwd` and `fwd_mv`, the only callers, refuse these
             // first (`has_metal_kernel`).
-            GgmlDType::Mxfp4 | GgmlDType::Nvfp4 | GgmlDType::Iq4Nl | GgmlDType::Iq4Xs => {
+            GgmlDType::Mxfp4
+            | GgmlDType::Nvfp4
+            | GgmlDType::Iq4Nl
+            | GgmlDType::Iq4Xs
+            | GgmlDType::Iq2Xxs
+            | GgmlDType::Iq2Xs
+            | GgmlDType::Iq2S
+            | GgmlDType::Iq3Xxs
+            | GgmlDType::Iq3S
+            | GgmlDType::Iq1S
+            | GgmlDType::Iq1M
+            | GgmlDType::Q2_0 => {
                 unreachable!("{value:?} is refused before a Metal kernel is chosen")
             }
         }

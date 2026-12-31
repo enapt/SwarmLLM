@@ -58,8 +58,8 @@ pub fn extract_quant_tag(filename: &str) -> Option<String> {
 /// when it refuses one (#394). `None`: nothing in the name says it cannot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CannotHost {
-    /// An `IQ*` / `TQ*` quantization ([`quant_is_unreadable`]) but IQ4_NL and
-    /// IQ4_XS: candle reads none of the rest, and the header check refuses each.
+    /// A quantization candle does not read ([`quant_is_unreadable`]): the header
+    /// check refuses each.
     UnreadableQuantization,
     /// A later file of an upload in several, or files numbered in another way
     /// than llama.cpp's: such an upload is named by its first
@@ -241,7 +241,15 @@ pub(crate) fn choose_file(
             .map(str::to_string)
     };
     let Some(asked) = quant else {
-        let want = super::offered_quant(names.iter().copied()).ok_or_else(|| {
+        let want = super::offered_quant(names.iter().copied());
+        // A file whose name says no quantisation comes before a last resort, as
+        // in the search (`admin_hf::search::recommended_file`).
+        if want.as_deref().is_none_or(is_a_last_resort) {
+            if let Some(untagged) = by(&|f| extract_quant_tag(f).is_none()) {
+                return Ok(untagged);
+            }
+        }
+        let want = want.ok_or_else(|| {
             if names.is_empty() {
                 format!("{repo_id} has no GGUF model file")
             } else {
@@ -280,22 +288,23 @@ fn hub_quant_label(filename: &str) -> Option<String> {
 }
 
 /// A quantization tag this engine cannot read: a type
-/// `split::UNREADABLE_GGML_TYPES` lists, or any `IQ*` / `TQ*` but the IQ types
-/// candle reads (`split::READABLE_IQ_TYPES`: IQ4_NL, IQ4_XS, #404) — a file
-/// name carries an IQ mix's name (`IQ2_M`, `IQ3_XS`) as often as a type's.
+/// `split::UNREADABLE_GGML_TYPES` lists, or any `TQ*`. Every `IQ*` is read
+/// (#404), a mix's name (`IQ2_M`, `IQ3_XS`) as well as a type's.
 pub fn quant_is_unreadable(tag: &str) -> bool {
     let up = tag.to_ascii_uppercase();
-    if crate::inference::split::READABLE_IQ_TYPES
-        .iter()
-        .any(|&(_, name)| name == up)
-    {
-        return false;
-    }
-    up.starts_with("IQ")
-        || up.starts_with("TQ")
+    up.starts_with("TQ")
         || crate::inference::split::UNREADABLE_GGML_TYPES
             .iter()
             .any(|&(_, name)| name == up)
+}
+
+/// A quantisation taken by default only where a repository offers nothing else:
+/// llama.cpp's formats of one to three bits, read since #404. A person who
+/// names one gets it; the pick made for them was never one while none was
+/// read, and a reply suffers visibly below Q3_K.
+pub fn is_a_last_resort(tag: &str) -> bool {
+    let up = tag.to_ascii_uppercase();
+    up == "Q2_0" || ["IQ1", "IQ2", "IQ3"].iter().any(|low| up.starts_with(low))
 }
 
 /// `name-00001-of-00003.gguf`: digits, `-of-`, digits.

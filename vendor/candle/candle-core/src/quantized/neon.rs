@@ -36,7 +36,7 @@ use core::arch::aarch64::*;
 /// llama.cpp's do between a chip with SDOT and one without.
 #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
 #[inline(always)]
-unsafe fn vdotq_s32(a: int8x16_t, b: int8x16_t) -> int32x4_t {
+pub(crate) unsafe fn vdotq_s32(a: int8x16_t, b: int8x16_t) -> int32x4_t {
     let mut acc = vdupq_n_s32(0);
     core::arch::asm!(
         "sdot {acc:v}.4s, {a:v}.16b, {b:v}.16b",
@@ -59,7 +59,7 @@ unsafe fn vdotq_s32_emulated(a: int8x16_t, b: int8x16_t) -> int32x4_t {
 
 #[cfg(not(all(target_arch = "aarch64", target_feature = "dotprod")))]
 #[inline(always)]
-unsafe fn vdotq_s32(a: int8x16_t, b: int8x16_t) -> int32x4_t {
+pub(crate) unsafe fn vdotq_s32(a: int8x16_t, b: int8x16_t) -> int32x4_t {
     vdotq_s32_emulated(a, b)
 }
 

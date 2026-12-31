@@ -40,7 +40,7 @@ const WIDEST_VOCAB: usize = 1 << 24;
 
 /// PTX for the ranking kernels, compiled from `kernels/tree_rank.cu` by
 /// `build.rs` and loaded through candle's `get_or_load_custom_func`.
-const TREE_RANK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/tree_rank.ptx"));
+pub(crate) const TREE_RANK_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/tree_rank.ptx"));
 
 /// `SWARMLLM_TREE_TOPK=composed` ranks with the composed candle ops, so the
 /// kernel can be A/B'd inside ONE binary. Read once: it sits on every level.

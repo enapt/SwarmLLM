@@ -188,7 +188,10 @@ impl SplitModel {
     /// - a layer reads another layer's cache (`LayerWeights::kv_source`) or the
     ///   model builds per-layer inputs from its tokens (Gemma 4 E2B/E4B) —
     ///   those run only whole (`GgufTensorMeta::runs_only_whole`), so no split
-    ///   names a part of them, and their loader refuses one.
+    ///   names a part of them, and their loader refuses one. Inkling 2 the
+    ///   same: what crosses between two of its layers is every residual stream
+    ///   so far, and a looped layer is three of [`SplitModel`]'s `layers`. A
+    ///   part cut from a loaded copy answered plausible wrong numbers.
     ///
     /// A run starting or ending the model takes this instance's token table
     /// or head as it is: where it has none, a load of the run from the same
@@ -221,12 +224,12 @@ impl SplitModel {
         if !serves_inside((self.layer_start, self.layer_end), (start, end)) {
             return None;
         }
-        if self.per_layer_inputs.is_some()
-            || self
-                .layers
-                .iter()
-                .any(|l| matches!(l, LayerVariant::Dense(w) if w.kv_source.is_some()))
-        {
+        let runs_only_whole = |layer: &LayerVariant| match layer {
+            LayerVariant::Dense(w) => w.kv_source.is_some(),
+            LayerVariant::Inkling2(_) => true,
+            _ => false,
+        };
+        if self.per_layer_inputs.is_some() || self.layers.iter().any(runs_only_whole) {
             return None;
         }
         let starts_model = start == 0;
@@ -332,6 +335,7 @@ impl SplitModel {
             figures: self.figures.clone(),
             // Read by the head, and by the guessers scoring through it.
             reads_best: None,
+            low_bit_on_the_processor: self.low_bit_on_the_processor,
             suppressed_logits: if ends_model || guesses {
                 self.suppressed_logits.clone()
             } else {

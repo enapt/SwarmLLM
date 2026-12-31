@@ -13,6 +13,7 @@ paths:
   - "src/inference/kv_cache.rs"
   - "src/inference/speculative.rs"
   - "src/inference/quant.rs"
+  - "src/inference/grid_tests.rs"
   - "src/inference/model_arch.rs"
   - "src/model/lora.rs"
   - "src/inference/tensor_util.rs"
@@ -68,7 +69,7 @@ Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark
 
 A reply with tools offered (`AfterTheReply::for_tools`, REQUIRED by `ModelProcessPool::generate`) and the owner typing (`ModelProcessPool::expect_a_prompt`, #699) hold `turn_hold_for` from the worker's next idle turn (`Hold::Turn`); never on battery (`on_mains_power`). A/B `SWARMLLM_CARD_TURN_HOLD_MS=0`.
 
-→ `docs/invariants/inference.md` § "A card between a split's forwards keeps its clocks"
+→ `docs/invariants/inference.md` § "A card between a split's forwards"
 
 ## A processor weight may be repacked (#559)
 
@@ -78,17 +79,23 @@ A head is read in two goes for a caller that names its best: `SplitModel::readin
 
 → `docs/invariants/inference.md` § "A processor weight repacked", § "The output head on the…"
 
+## Weights of three bits and less are one product; a card kernel is loaded alone (#404)
+
+**`grid_quants::Grid::run`** is all a table format adds: from the table into a register, never through memory. The owner's step of such weights may use every core (`SplitModel::a_step_may_use_every_core`). **`cuda_backend::ptx_parts`**: a card's first launch compiles ONE kernel, not its module (guard `every_card_kernel_loads_alone`; A/B `…_CARD_KERNELS=whole`).
+
+→ `docs/invariants/inference.md` § "The formats of three bits and less", § "A card kernel is compiled alone"
+
 ## Several rows on a card go to llama.cpp's int8 tensor-core MMQ (#325)
 
 `dequantize_matmul` sends ≥ 9 rows to llama.cpp's MMQ where `swarm_mmq_available()` (`mmq_few_rows_line(dtype)`: fewer); so do experts (`layers::expert_kernel`, #771; `moe_card::MmqPairs`; A/B `…_MOE_CARD_PROMPT=wmma`). Keep it in `namespace swarm_ggml` (guard `the_vendored_mmq_keeps_its_own_namespace`); nothing may reach llama.cpp's `CUDA_CHECK` / `GGML_ASSERT`. A/B `…_QMATMUL_MMQ=dp4a`; `mmq_mma_products()` / `expert_mmq_products()` prove it. Operand checks: at least, never exactly (#821). Few rows of large k-quants: `mul_mat_via_rows_tc` (`rows_tc_takes`). MMQ's library keeps its 8.6 machine code (`MMQ_ALSO_FOR_CONSUMER_AMPERE`); no 12.x.
 
-→ `docs/invariants/inference.md` § "A card multiplies several rows with llama.cpp's int8 tensor-core MMQ"
+→ `docs/invariants/inference.md` § "A card multiplies several rows"
 
 ## A prompt pass on the card multiplies quantized weights on the tensor cores
 
 At ≥ 64 rows `mul_mat_via_f16_cublas`, its f16 weight made ≤ 64 MB at a time (A/B `SWARMLLM_F16_WEIGHT_BLOCK_MB=0`); `prefill_pacer::prompt_chunk_ceiling` is the one chunk answer. f16 accumulation except `accumulates_outputs_in_f32` weights (`GGML_PREC_F32`). A/B `SWARMLLM_QMATMUL_CUBLAS=0`.
 
-→ `docs/invariants/inference.md` § "A prompt pass on the card multiplies quantized weights on the tensor cores"
+→ `docs/invariants/inference.md` § "A prompt pass on the card multiplies"
 
 ## Every prompt pass is cut at the chunk ceiling — a lone request's too (#456)
 
@@ -106,13 +113,13 @@ A prompt pass with no chunk of its own goes through **`SplitModel::forward_promp
 
 Run `examples/flash_reference_check.rs` at every head width before claiming a new one (guard `every_vendored_flash_block_is_a_whole_number_of_warps_tall`).
 
-→ `docs/invariants/inference.md` § "The flash kernel is checked at every head width it is handed"
+→ `docs/invariants/inference.md` § "The flash kernel is checked"
 
 ## A decoded token's attention on a card is ONE kernel, and never keeps the mirror in step
 
 **`decode_attn::gqa_decode_attention_cuda`** answers a one-position attention (A/B `SWARMLLM_DECODE_ATTN=standard`). Chunk by cache length and head layout, never the card (`decode_attn::chunk_for`); the staged merge is the serial one bit for bit (`the_staged_merge_is_the_serial_one_bit_for_bit`).
 
-→ `docs/invariants/inference.md` § "A decoded token's attention on a card is one kernel"
+→ `docs/invariants/inference.md` § "A decoded token's attention on a card"
 
 ## How a layer keeps its KV cache — `layers::kv_storage` is the one answer
 
@@ -142,13 +149,13 @@ Never re-derive a decision from `q_len == 1`; ask **`layers::flash_handles_offse
 
 **`inference::attn_rows`** computes a row for both processor kernels, `key_origin` REQUIRED. A faster kernel joins `the_vector_kernels_are_the_portable_arithmetic_exactly`. The matmul paths and every card are NOT invariant. Six-row tiles, eight on 512 bits (`fast_math::wide_registers`). A/B `SWARMLLM_FLOAT_AVX512=0`.
 
-→ `docs/invariants/inference.md` § "A row's attention on the processor does not depend on the forward it is in"
+→ `docs/invariants/inference.md` § "A row's attention on the processor"
 
 ## A test comparing bits between forwards of different WIDTHS makes every matmul on its path exact
 
 On ARM `gemm` multiplies one row and several differently: make every matmul it reaches order-free (`qwen35::tests::weights_of`).
 
-→ `docs/invariants/inference.md` § "A test across forward widths is exact only where every matmul is"
+→ `docs/invariants/inference.md` § "A test across forward widths"
 
 ## Local speculative decoding — `inference::model_worker::ngram_spec_eligible`
 
@@ -164,7 +171,7 @@ The one answer to "may this request be speculated?" (admission AND the loop); a 
 
 **`GgufTokenizerMeta::end_of_generation_ids_from_vocab`** finds turn-ending tokens by name; every EOS-resolving path merges it (`eos_tokens_with_arch_fallback`). `<|end|>` is conditional (`chat_template::extract_stop_strings` agrees).
 
-→ `docs/invariants/inference.md` § "A model's turn-ender is found in its vocabulary, not taken from its declared EOS"
+→ `docs/invariants/inference.md` § "A model's turn-ender"
 
 ## Partial RoPE has one implementation, and it answers with a tensor the KV cache can write
 
@@ -182,7 +189,7 @@ Shard-0 tensors a later-layer node needs are ONE list, **`GgufTensorMeta::sideca
 
 `SsmState` keeps its last step's inputs, ≤ `MOST_ROWS_KEPT` positions; a truncate into it replays them, a wider one is refused; a recurrent GUESSER keeps one a call (`keep_to_come_back`). Ask first: **`pipeline::checks_can_be_taken_back`**.
 
-→ `docs/invariants/inference.md` § "A recurrent state is taken back into its last check by replaying the rows it kept"
+→ `docs/invariants/inference.md` § "A recurrent state is taken back"
 
 ## A whole model guesses where the n-gram has nothing: its own head, a block drafter, a sibling (#425, #428, #541)
 
@@ -206,7 +213,7 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 **`split::token_table_in_system_memory`** is the one answer for the loader, `segment_weight_bytes` and `ModelWeights::segment`; a captured step is handed rows made before the capture (`Prepared::Embedded`). A/B `SWARMLLM_TOKEN_TABLE=card`.
 
-→ `docs/invariants/inference.md` § "A split's first segment keeps its token table in system memory"
+→ `docs/invariants/inference.md` § "A split's first segment keeps its token table"
 
 ## A model that cannot write replies is refused off its header
 
@@ -228,13 +235,13 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 **`lora::QkRowOrder`** is the one answer to the q/k row order an adapter meets (REQUIRED); **`lora::check_fits`** refuses what the executor would silently skip. Verify: `score_against_reference.py --lora`, B not zero.
 
-→ `docs/invariants/inference.md` § "An adapter meets the model in the model's row order"
+→ `docs/invariants/inference.md` § "An adapter meets the model"
 
 ## A special token is what the vocabulary says it is, and a prompt gets ONE BOS
 
 **`tokenizer::matched_whole`** is the one rule for what both encoders match whole; one splitter, `tokenizer::split_at_special_tokens`, in one pass; BOS by `gguf_meta::add_bos_by_llama_cpp_rules`. Check: `tokenizer_agrees_with_llama_cpp`.
 
-→ `docs/invariants/inference.md` § "A special token is what the vocabulary says it is — and a prompt gets ONE BOS"
+→ `docs/invariants/inference.md` § "A special token is what"
 
 ## An image sits at its marker, and its rows are counted as positions (#115 (2a))
 
@@ -252,7 +259,7 @@ Every surface writes **`vision::MEDIA_MARKER`**; **`vision::splice_image_rows`**
 
 **`vision::load_from_mmproj_gguf`** reads what `clip.cpp` reads; LLaVA's: `examples/llava_reader_reference.py`. A picture meets **`SharedState::picture_support`** before planning (#709); the ASKER writes a peer's rows' header (`vision::wire_payload`).
 
-→ `docs/invariants/inference.md` § "LLaVA's image reader is checked against exact arithmetic"
+→ `docs/invariants/inference.md` § "LLaVA's image reader"
 
 ## A vocabulary piece becomes token ids in exactly one place
 
@@ -280,13 +287,13 @@ A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight t
 
 **`hybrid::processor_run`** is the one answer to which layers stay on the processor; every reader asks it. The skipped run is covered by `split::RunStandIn`, learned from COMMITTED positions only. A/B `SWARMLLM_PROCESSOR_RUN_FIRST=0`.
 
-→ `docs/invariants/inference.md` § "A whole model's processor-held layers sit early in the middle, so the card can guess"
+→ `docs/invariants/inference.md` § "A whole model's processor-held layers sit early"
 
 ## A chain that starts and finishes here guesses through a stand-in for its far run (#366 (4))
 
 **`ngram_only_spec::FarRunGuesses::for_plan`** is the one answer. The worker learns `RunStandIn::for_far_run` from what it holds, never the far layers' weights, nothing new on the wire; a request learning one is never batched. A/B `SWARMLLM_FAR_RUN_GUESSES=0`.
 
-→ `docs/invariants/inference.md` § "A chain that starts and finishes here guesses through a stand-in for its far run"
+→ `docs/invariants/inference.md` § "A chain that starts and finishes here guesses"
 
 ## One prefix-cache snapshot is sized by bytes, and keeps the opening
 
@@ -298,7 +305,7 @@ A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight t
 
 **`PrefixCache::save_point`** answers where a prompt pass saves: the end, or `RECURRENT_SAVE_BEFORE_END` short for recurrent layers (`save_prompt_opening`), and a first turn's opening (`opening_stop`; A/B `…_OPENING_SAVE=0`). Never narrowed, announced, exported, serialized. A split saves in its pass (`split_save_point`, `ChainMatch::for_model`; A/B `…_SPLIT_RECURRENT_SAVE=0`).
 
-→ `docs/invariants/inference.md` § "Qwen 3.5's prompt is saved short of its end, and restored whole"
+→ `docs/invariants/inference.md` § "Qwen 3.5's prompt is saved short"
 
 ## Single-source-of-truth helpers
 
@@ -307,4 +314,4 @@ A forward of ≥ `PROMPT_ON_CARD_MIN_TOKENS` copies each processor-held weight t
 - `layers::new_kv_cache`, `LayerKv`, `SeqCache`: no rollback copy. `sampling::argmax` + `tree_rank::greedy_picks` (guard `no_reply_is_picked_by_candles_argmax`); `cancel::unless_cancelled`.
 - `SplitModel::embed_tokens` (guard `every_token_lookup_goes_through_embed_tokens`), `SplitModel::logits_from`; `shard_layout::part_serves_layers` (guard `no_production_code_judges_a_models_end_by_part_number`).
 
-→ `docs/invariants/inference.md` § "Single-source-of-truth helpers — Inference kernels, caches and the tokenizer"
+→ `docs/invariants/inference.md` § "Single-source-of-truth helpers"

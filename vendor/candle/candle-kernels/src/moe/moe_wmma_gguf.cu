@@ -39,6 +39,20 @@ constexpr int N_BLK = WARPS_N * WMMA_N; // 32
 // Helper for ceiling division
 #define CEILDIV(A, B) (((A) + (B)-1) / (B))
 
+// SwarmLLM patch: one block of a `grid_quants.cuh` format, eight values a lane.
+template<typename T, typename block_t, int qk>
+__forceinline__ __device__ void dequantize_grid_warp(T* dequant_out, const uint8_t* quant_in) {
+    const int g = threadIdx.x;
+    if (g < qk / 8) {
+        float values[8];
+        grid_values((const block_t*)quant_in, g, values);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            dequant_out[8 * g + j] = T(values[j]);
+        }
+    }
+}
+
 // --- GGUF Dequantization Function (Warp-level) ---
 /**
  * @brief Dequantizes a single GGUF block using one warp (32 threads).
@@ -196,6 +210,16 @@ __forceinline__ __device__ void dequantize_block_warp(
             }
             break;
         }
+        // SwarmLLM patch: the formats of `grid_quants.cuh` (FUTURE_WORK #404); 32
+        // lanes, eight values each.
+        case 23: dequantize_grid_warp<T, block_iq2_xxs, QK_K>(dequant_out, quant_in); break;
+        case 24: dequantize_grid_warp<T, block_iq2_xs, QK_K>(dequant_out, quant_in); break;
+        case 25: dequantize_grid_warp<T, block_iq2_s, QK_K>(dequant_out, quant_in); break;
+        case 26: dequantize_grid_warp<T, block_iq3_xxs, QK_K>(dequant_out, quant_in); break;
+        case 27: dequantize_grid_warp<T, block_iq3_s, QK_K>(dequant_out, quant_in); break;
+        case 28: dequantize_grid_warp<T, block_iq1_s, QK_K>(dequant_out, quant_in); break;
+        case 29: dequantize_grid_warp<T, block_iq1_m, QK_K>(dequant_out, quant_in); break;
+        case 30: dequantize_grid_warp<T, block_q2_0, QK2_0>(dequant_out, quant_in); break;
         default:
             break;
     }
@@ -485,6 +509,22 @@ __global__ void moe_gemm_gguf_prefill_kernel(
         LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK_K, block_iq4_xs);\
     } else if (gguf_type == 22) {\
         LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK_NVFP4, block_nvfp4);\
+    } else if (gguf_type == 23) {\
+        LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK_K, block_iq2_xxs);\
+    } else if (gguf_type == 24) {\
+        LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK_K, block_iq2_xs);\
+    } else if (gguf_type == 25) {\
+        LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK_K, block_iq2_s);\
+    } else if (gguf_type == 26) {\
+        LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK_K, block_iq3_xxs);\
+    } else if (gguf_type == 27) {\
+        LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK_K, block_iq3_s);\
+    } else if (gguf_type == 28) {\
+        LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK_K, block_iq1_s);\
+    } else if (gguf_type == 29) {\
+        LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK_K, block_iq1_m);\
+    } else if (gguf_type == 30) {\
+        LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK2_0, block_q2_0);\
     }
 
 
@@ -554,6 +594,24 @@ extern "C" void moe_gemm_gguf_prefill(
     } else if (gguf_type == 22) {//NVFP4: 22,
         block_size_bytes = sizeof(block_nvfp4);
         qk = QK_NVFP4;
+    // SwarmLLM patch: the formats of `grid_quants.cuh` (FUTURE_WORK #404).
+    } else if (gguf_type == 23) {//IQ2_XXS: 23,
+        block_size_bytes = sizeof(block_iq2_xxs);
+    } else if (gguf_type == 24) {//IQ2_XS: 24,
+        block_size_bytes = sizeof(block_iq2_xs);
+    } else if (gguf_type == 25) {//IQ2_S: 25,
+        block_size_bytes = sizeof(block_iq2_s);
+    } else if (gguf_type == 26) {//IQ3_XXS: 26,
+        block_size_bytes = sizeof(block_iq3_xxs);
+    } else if (gguf_type == 27) {//IQ3_S: 27,
+        block_size_bytes = sizeof(block_iq3_s);
+    } else if (gguf_type == 28) {//IQ1_S: 28,
+        block_size_bytes = sizeof(block_iq1_s);
+    } else if (gguf_type == 29) {//IQ1_M: 29,
+        block_size_bytes = sizeof(block_iq1_m);
+    } else if (gguf_type == 30) {//Q2_0: 30,
+        block_size_bytes = sizeof(block_q2_0);
+        qk = QK2_0;
     }
 
     // 1. A tile: [M_BLK, qk] (dequantized)

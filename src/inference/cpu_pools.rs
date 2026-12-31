@@ -1360,7 +1360,8 @@ fn env_prove_enabled() -> bool {
 }
 
 /// How wide the OWNER's decode step may go when the forward's processor work
-/// is only routed experts kept in RAM (#399): the owner's prompt width — every
+/// is only routed experts kept in RAM (#399), or weights of three bits and less
+/// (`SplitModel::a_step_may_use_every_core`): the owner's prompt width — every
 /// physical core, or an explicit `max_cpu_threads` ([`owner_prefill_threads`])
 /// — never past the physical cores and never narrower than the contribution's.
 /// `SWARMLLM_OWNER_DECODE=contribution` keeps it at the contribution's width,
@@ -1587,7 +1588,7 @@ fn beside_a_step(owner: usize, offered: usize, physical: usize) -> (usize, usize
 /// 28.8 → 41.6 tok/s at 6,911 tokens on a Ryzen 7 5800H). Dense decode is
 /// left alone: it is bandwidth-bound and its calibrated optimum sits at or
 /// below the cap; a step whose processor work is experts kept in RAM is
-/// calibrated up to the owner's width (`experts_in_ram` below). It is REQUIRED
+/// calibrated up to the owner's width (`every_core` below). It is REQUIRED
 /// so no caller can forget whose request it is.
 ///
 /// `cpu_layers` is how many of the forward's layers run on the processor. It is
@@ -1597,16 +1598,16 @@ fn beside_a_step(owner: usize, offered: usize, physical: usize) -> (usize, usize
 /// would mislead the calibration for a forward that does. See
 /// [`Calibrations`] for the case that made this a parameter.
 ///
-/// `experts_in_ram` says the forward's processor work is only the routed
-/// experts of card-held layers (`SplitModel::processor_works_only_on_experts`).
-/// The owner's one-token step of such a forward is calibrated up to every
+/// `every_core` says the forward's processor work is not bound by the memory's
+/// speed (`SplitModel::a_step_may_use_every_core`: only the routed experts of
+/// card-held layers, or weights of three bits and less). The owner's one-token step of such a forward is calibrated up to every
 /// physical core ([`owner_decode_threads`], #399) — the one decode the owner's
 /// width reaches.
 pub(crate) fn in_phase_pool<R: Send>(
     seq_len: usize,
     cpu_layers: usize,
     for_the_owner: bool,
-    experts_in_ram: bool,
+    every_core: bool,
     f: impl FnOnce() -> R + Send,
 ) -> R {
     let f = with_the_callers_scope(for_the_owner, f);
@@ -1635,7 +1636,7 @@ pub(crate) fn in_phase_pool<R: Send>(
     if seq_len > DECODE_SHAPED_MAX_TOKENS || cpu_layers == 0 {
         return f();
     }
-    let Some(calib) = calibration_for(cpu_layers, for_the_owner && experts_in_ram) else {
+    let Some(calib) = calibration_for(cpu_layers, for_the_owner && every_core) else {
         // Pinned width, or nothing to choose between: the original path.
         return match decode_width() {
             Some(threads) => on_settled_width(threads, cpu_layers, seq_len, f),

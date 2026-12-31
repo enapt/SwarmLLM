@@ -104,19 +104,22 @@ pub(super) fn vocabulary_of(path: &Path) -> Result<Vec<String>, SwarmError> {
 ///
 /// The case that needs it: a file whose tensors use a quantization type this
 /// engine does not implement. candle refuses it as `unknown dtype for tensor
-/// 18`, which says nothing to someone who picked `IQ3_XXS` off a model page —
-/// and the popular MoE uploads (Qwen3-30B-A3B's smallest builds) are exactly
-/// the `IQ*` family. Every other failure is passed through as it was.
+/// 34`, which says nothing to someone who picked `TQ1_0` off a model page.
+/// Every other failure is passed through as it was.
 pub fn explain_gguf_parse_error(e: &candle_core::Error) -> String {
     let text = e.to_string();
-    let Some(code) = text
-        .split("unknown dtype for tensor ")
-        .nth(1)
-        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|n| n.parse::<u32>().ok())
-    else {
-        return text;
-    };
+    unreadable_type(&text).map_or(text, unreadable_weights)
+}
+
+/// The ggml type a header's parse stopped at because candle cannot read it.
+fn unreadable_type(error: &str) -> Option<u32> {
+    let rest = error.split("unknown dtype for tensor ").nth(1)?;
+    let number = rest.split(|c: char| !c.is_ascii_digit()).next()?;
+    number.parse().ok()
+}
+
+/// What to say of a file whose weights are in ggml type `code`.
+fn unreadable_weights(code: u32) -> String {
     let name = UNREADABLE_GGML_TYPES
         .iter()
         .find(|&&(id, _)| id == code)
@@ -129,34 +132,12 @@ pub fn explain_gguf_parse_error(e: &candle_core::Error) -> String {
 }
 
 /// The ggml types people meet that candle cannot read (`ggml.h`, `enum
-/// ggml_type`: every `IQ*` but [`READABLE_IQ_TYPES`], every `TQ*`, and
-/// llama.cpp master's Q1_0 and Q2_0 — the vendored
-/// `GgmlDType::from_u32` reads 0-15, 20, 23, 30, 39 and 40), by number and name —
+/// ggml_type`: every `TQ*` and llama.cpp master's Q1_0 — the vendored
+/// `GgmlDType::from_u32` reads the rest), by number and name —
 /// what [`explain_gguf_parse_error`] names a refused file's type with, and
 /// what `model::huggingface::quant_is_unreadable` reads, so a file name is
 /// judged by the same list a header is refused by.
-pub const UNREADABLE_GGML_TYPES: &[(u32, &str)] = &[
-    (16, "IQ2_XXS"),
-    (17, "IQ2_XS"),
-    (18, "IQ3_XXS"),
-    (19, "IQ1_S"),
-    (21, "IQ3_S"),
-    (22, "IQ2_S"),
-    (29, "IQ1_M"),
-    (34, "TQ1_0"),
-    (35, "TQ2_0"),
-    (41, "Q1_0"),
-    (42, "Q2_0"),
-];
-
-/// The `IQ*` types the vendored candle reads (#404): IQ4_NL — what llama.cpp
-/// stores a row too narrow for a Q2_K / Q3_K / IQ4_XS file's K-quant in, so
-/// those files carry it — and IQ4_XS, a common pick for a large model. Both
-/// are llama.cpp's bits on the processor (`BlockIq4Nl`, `BlockIq4Xs`) and on a
-/// card (the vendored `quantized.cu`, `ggml_mmq`, `moe/`). A file
-/// NAMED for one is hostable (`model::huggingface::quant_is_unreadable`); the
-/// other `IQ*` names stay refused, as a mix's name (`IQ3_M`) means its types.
-pub const READABLE_IQ_TYPES: &[(u32, &str)] = &[(20, "IQ4_NL"), (23, "IQ4_XS")];
+pub const UNREADABLE_GGML_TYPES: &[(u32, &str)] = &[(34, "TQ1_0"), (35, "TQ2_0"), (41, "Q1_0")];
 
 /// The words [`explain_gguf_parse_error`] says a file's quantization with, and
 /// that `model::huggingface::probe_failure` recognises it by — one constant,
@@ -197,8 +178,13 @@ const GGUF_HEADER_READ_BUFFER_BYTES: usize = 1 << 20;
 /// keeps the one figure geometry reads from them. Anything that needs the
 /// vocabulary itself parses the file with [`read_gguf_header`].
 /// `SWARMLLM_HEADER_CACHE=0` parses on every read, as before.
+///
+/// A header whose weights candle cannot read is remembered too, by the type it
+/// stopped at ([`Self::unreadable_weights`]): the file will not change, and
+/// everyone who asks of its model would parse it again.
 pub struct HeaderCache {
     entries: dashmap::DashMap<std::path::PathBuf, KeptHeader>,
+    unreadable: dashmap::DashMap<std::path::PathBuf, (HeaderStamp, u32)>,
     enabled: bool,
     /// A racy parse is kept against its content's digest (`true`), or not
     /// kept at all (`false`, the A/B arm).
@@ -300,10 +286,41 @@ impl HeaderCache {
     pub fn with_caching(enabled: bool) -> Self {
         Self {
             entries: dashmap::DashMap::new(),
+            unreadable: dashmap::DashMap::new(),
             enabled,
             checks_racy_content: true,
             parses: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The ggml type of the header at `path` that this build cannot read, where
+    /// that is why it does not parse. Whoever parts of the model are offered to
+    /// asks (`SharedState::refused_model`): a node that took them would announce
+    /// them, be asked for its share of a reply, and fail as it loaded them.
+    pub fn unreadable_weights(&self, path: &Path) -> Option<u32> {
+        let meta = std::fs::metadata(path).ok()?;
+        let stamp = HeaderStamp {
+            len: meta.len(),
+            modified: meta.modified().ok()?,
+        };
+        let known = self.unreadable.get(path).map(|kept| *kept);
+        if let Some((_, code)) = known.filter(|(kept, _)| *kept == stamp) {
+            return Some(code);
+        }
+        // A header that parses is kept for whoever asks next. One that does not
+        // is read again for candle's own words: `read` has put them in a
+        // person's (`explain_gguf_parse_error`).
+        if self.read(path).is_ok() {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let mut file = std::io::BufReader::with_capacity(GGUF_HEADER_READ_BUFFER_BYTES, file);
+        let code = unreadable_type(&gguf_file::Content::read(&mut file).err()?.to_string())?;
+        // As a kept parse: a stamp that may still hide a second write is not.
+        if self.enabled && stamp.settled() {
+            self.unreadable.insert(path.to_path_buf(), (stamp, code));
+        }
+        Some(code)
     }
 
     /// The header at `path`: the kept parse while the file's stamp is the one
@@ -1357,6 +1374,9 @@ pub enum ModelRefusal {
     /// repeats a word for as long as it is allowed to (field report
     /// 2026-10-15: Qwen3-Embedding-0.6B, 30 s of "IP address").
     EmbeddingModel,
+    /// Weights in a ggml type candle does not read
+    /// ([`HeaderCache::unreadable_weights`]).
+    UnreadableWeights(u32),
 }
 
 impl ModelRefusal {
@@ -1373,6 +1393,7 @@ impl ModelRefusal {
                  tools and cannot write replies. Choose a chat model instead."
                     .into(),
             ),
+            Self::UnreadableWeights(code) => SwarmError::Validation(unreadable_weights(code)),
         }
     }
 
@@ -1381,6 +1402,7 @@ impl ModelRefusal {
         match self {
             Self::Architecture(_) => "unsupported_architecture",
             Self::EmbeddingModel => "embedding_model",
+            Self::UnreadableWeights(_) => "unreadable_weights",
         }
     }
 }
@@ -2481,13 +2503,13 @@ pub fn ensure_gguf_header(model_dir: &Path) -> Result<(), SwarmError> {
 mod gguf_parse_error_tests {
     use super::explain_gguf_parse_error;
 
-    /// An `IQ*` file is named for what it is and what to pick instead; the
+    /// A `TQ*` file is named for what it is and what to pick instead; the
     /// number alone told a reader nothing.
     #[test]
     fn an_unreadable_quantization_is_named_with_the_way_out() {
-        let e = candle_core::Error::Msg("unknown dtype for tensor 18".into());
+        let e = candle_core::Error::Msg("unknown dtype for tensor 34".into());
         let msg = explain_gguf_parse_error(&e);
-        assert!(msg.contains("IQ3_XXS") && msg.contains("Q4_K_M"), "{msg}");
+        assert!(msg.contains("TQ1_0") && msg.contains("Q4_K_M"), "{msg}");
     }
 
     /// Any other failure is left exactly as candle said it.
@@ -3819,6 +3841,73 @@ mod header_cache_tests {
             .unwrap()
             .set_modified(SystemTime::now() - age)
             .unwrap();
+    }
+
+    /// A header whose one tensor is stored in ggml type `code`, dated an hour ago.
+    fn stored_as(path: &Path, code: u32) {
+        let tensor =
+            candle_core::Tensor::zeros((8, 32), candle_core::DType::F32, &candle_core::Device::Cpu);
+        let tensor = candle_core::quantized::QTensor::quantize(
+            &tensor.unwrap(),
+            candle_core::quantized::GgmlDType::F32,
+        );
+        let arch = Value::String("llama".into());
+        let mut buf = std::io::Cursor::new(Vec::new());
+        gguf_file::write(
+            &mut buf,
+            &[("general.architecture", &arch)],
+            &[("odd.weight", &tensor.unwrap())],
+        )
+        .unwrap();
+        let mut bytes = buf.into_inner();
+        // After the name: how many dimensions, the two of them, then the type.
+        let name = b"odd.weight";
+        let at = bytes.windows(name.len()).position(|w| w == name).unwrap();
+        let at = at + name.len() + 4 + 2 * 8;
+        assert_eq!(
+            bytes[at..at + 4],
+            0u32.to_le_bytes(),
+            "the type is not here"
+        );
+        bytes[at..at + 4].copy_from_slice(&code.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - AN_HOUR).unwrap();
+    }
+
+    /// The type a header stops at is told, remembered while the file is the
+    /// same, and asked again once it is another; a header that parses has none.
+    #[test]
+    fn the_type_a_header_cannot_be_read_for_is_told_and_remembered() {
+        let path = header_at("unreadable", 2, AN_HOUR);
+        let cache = HeaderCache::with_caching(true);
+        assert_eq!(cache.unreadable_weights(&path), None);
+        assert_eq!(cache.parses(), 1, "a header that parses is parsed once");
+        for &(code, _) in UNREADABLE_GGML_TYPES {
+            stored_as(&path, code);
+            assert_eq!(cache.unreadable_weights(&path), Some(code));
+            assert_eq!(cache.unreadable.get(&path).unwrap().1, code);
+            assert_eq!(cache.unreadable_weights(&path), Some(code));
+        }
+        rewrite(&path, 3, AN_HOUR / 2);
+        assert_eq!(cache.unreadable_weights(&path), None);
+        cleanup(&path);
+        assert_eq!(cache.unreadable_weights(&path), None, "no file");
+    }
+
+    /// Such a model is refused by the node, which so fetches no parts of it.
+    #[test]
+    fn a_model_whose_weights_cannot_be_read_is_refused() {
+        let state = crate::daemon::state::pictures::tests::test_state();
+        let id = crate::types::ModelId("ternary".into());
+        let dir = state.model_dir(&id.0);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(state.refused_model(&id).is_none(), "no header, not known");
+        stored_as(&dir.join(crate::model::shard::HEADER_FILENAME), 34);
+        let refusal = state.refused_model(&id).expect("refused");
+        assert_eq!(refusal, ModelRefusal::UnreadableWeights(34));
+        let said = refusal.into_error().to_string();
+        assert!(said.contains("TQ1_0"), "{said}");
     }
 
     fn layers(header: &CachedHeader) -> u32 {

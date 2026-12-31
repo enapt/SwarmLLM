@@ -135,6 +135,32 @@ impl Purpose {
 type Kept = dashmap::DashMap<Purpose, (Instant, Arc<Vec<HfModelResult>>)>;
 static KEPT: std::sync::LazyLock<Kept> = std::sync::LazyLock::new(Kept::new);
 
+/// What a repository's files hold for this computer.
+#[derive(Debug, PartialEq, Eq)]
+enum Offers {
+    Ordinary,
+    /// Nothing but formats of one to three bits ([`super::is_a_last_resort`]).
+    LastResorts,
+    Nothing,
+}
+
+fn offers(files: &[HfModelResult]) -> Offers {
+    let last_resort = |f: &HfModelResult| {
+        super::extract_quant_tag(&f.filename).is_some_and(|tag| super::is_a_last_resort(&tag))
+    };
+    let mut hostable = files
+        .iter()
+        .filter(|f| super::cannot_host(&f.filename).is_none())
+        .peekable();
+    if hostable.peek().is_none() {
+        Offers::Nothing
+    } else if hostable.all(last_resort) {
+        Offers::LastResorts
+    } else {
+        Offers::Ordinary
+    }
+}
+
 /// The files of the models people run for `purpose`, as a search returns them.
 /// `held`: the repos (lower-case) this node's models came from, whose upload is
 /// the one shown for its base. An error only where nothing could be read.
@@ -162,19 +188,23 @@ pub(crate) async fn models_for(
     let uploads = bases.into_iter().map(|b| async move {
         // The upload already settled for it first, else in their order.
         let settled = (!b.repo_id.is_empty()).then(|| b.repo_id.clone());
+        // One of nothing but last resorts is shown only where no other upload
+        // has an ordinary file.
+        let mut last_resorts = None;
         for repo_id in settled.into_iter().chain(b.uploads.iter().cloned()) {
             match super::search::files_of_repo(&repo_id).await {
-                Ok(files) if files.iter().any(|f| super::cannot_host(&f.filename).is_none()) => {
-                    return Ok(files);
-                }
-                Ok(_) => {}
+                Ok(files) => match offers(&files) {
+                    Offers::Ordinary => return Ok(files),
+                    Offers::LastResorts => last_resorts = last_resorts.or(Some(files)),
+                    Offers::Nothing => {}
+                },
                 Err(e) => {
                     tracing::debug!(repo = %repo_id, error = %e, "files of a suggested model not read");
                     return Err(e);
                 }
             }
         }
-        Ok(Vec::new())
+        Ok(last_resorts.unwrap_or_default())
     });
     let read: Vec<Result<Vec<HfModelResult>, String>> = futures::stream::iter(uploads)
         .buffered(ASKED_AT_ONCE)
@@ -243,6 +273,36 @@ mod tests {
             "gguf": { "architecture": arch, "total": params },
         }))
         .unwrap()
+    }
+
+    /// An upload of nothing but one to three bits is told from one with an
+    /// ordinary file, which is shown before it.
+    #[test]
+    fn an_upload_of_last_resorts_alone_is_told_apart() {
+        let holds = |names: &[&str]| {
+            let files: Vec<HfModelResult> = names
+                .iter()
+                .map(|name| HfModelResult {
+                    repo_id: "o/m".into(),
+                    filename: name.to_string(),
+                    size_bytes: 1,
+                    downloads: 0,
+                    likes: 0,
+                    embedding: false,
+                    architecture: None,
+                })
+                .collect();
+            offers(&files)
+        };
+        assert_eq!(holds(&["m-IQ1_S.gguf", "m-Q4_K_M.gguf"]), Offers::Ordinary);
+        assert_eq!(holds(&["m-IQ2_M.gguf", "m.gguf"]), Offers::Ordinary);
+        assert_eq!(holds(&["m-IQ1_S.gguf", "m-Q2_0.gguf"]), Offers::LastResorts);
+        assert_eq!(
+            holds(&["m-IQ1_S.gguf", "m-TQ1_0.gguf"]),
+            Offers::LastResorts
+        );
+        assert_eq!(holds(&["m-TQ1_0.gguf"]), Offers::Nothing);
+        assert_eq!(holds(&[]), Offers::Nothing);
     }
 
     fn chosen(purpose: Purpose, repos: Vec<ListedRepo>) -> Vec<String> {

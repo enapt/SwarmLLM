@@ -479,6 +479,7 @@ fn test_llama4_moe_layer_forward() {
         figures: Default::default(),
         suppressed_logits: None,
         reads_best: None,
+        low_bit_on_the_processor: false,
         shared_passes: 0,
         shared_requests: 0,
         shared_rows: 0,
