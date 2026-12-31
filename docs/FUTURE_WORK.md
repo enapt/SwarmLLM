@@ -5054,8 +5054,11 @@ notifier); every other return is the host's own policy, and no published control
 384 returned in 26 s ("stood_still"), then 5,745 wanted, pressed for the first time, 192 returned in 17 s ("no_swap_left"): (2) below is what stops it.
 **Prior art (2026-12-29):** `senpai` squeezes one cgroup and backs off on its pressure; `earlyoom` and `systemd-oomd` end programs at 90 % of swap used; none
 runs a machine short on purpose. Taken: leave memory free, always.
-**Next:** (1) that machine keeps what its host gives gently (320 to 730 MB a time): ask again after a while where it GAVE and stood still, instead of after six
-hours, and add up what came. (2) Even whole, it has ~4.5 GB for a model of 5.4: it should offer the layers that fit.
+**Read there on v0.3.369, 2026-12-31 (field report):** two asks, ten and a half minutes apart, over in 1.1 s each: "swapping", 0 MB back, 5.7 and 5.9 GB held, 1,102 MB
+available of which most was files. TinyLlama (916 MB) refused with 213 to give. **Changed the same day:** an ask that takes what programs use steps back and holds until its host has
+looked, instead of ending; what comes ask by ask adds up; a host that gave is asked again after ten minutes, one asked in vain after 10, 20, 40 minutes, up to six hours.
+In a guest like it 240 MB came back in 36 s where 60 had, and no swap was lost where 366 MB had been, in half a second.
+**Next:** (1) the same machine on the release that has it: `host_asked` in `/api/admin/peers` should read tens of seconds, and its offer grow over an hour. (2) Even whole, it has ~4.5 GB for a model of 5.4: it should offer the layers that fit.
 If its host returns less than 100 MB a second, a 5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part.
 
 #### #794 — A Mac offered memory its owner's programs were using
@@ -5077,7 +5080,9 @@ must share this one figure, never add to it.
 **Now:** a 16 GB M4 with two idle models loaded was asked for Qwen3 8B (5,371 MB needed): both were let go, 3,816 MB read free (3,768 before), refused; the same
 request 2.6 s later was answered. macOS gives a process's memory back a moment after it can be reaped, and `unload_model` waited for a card's memory only. It
 now waits for the machine's too on a Mac, on the same helper (`await_memory_back`). `docs/invariants/memory.md` § "Graphics memory has ONE owner".
-**Next:** the same pair on that Mac: the log line "a stopped model's memory was waited for" with how long it took, and no refusal.
+**Read on that Mac, v0.3.369, 2026-12-31 (field report):** Qwen3.5 4B and Llama 3.2 3B in turn, six replies, three of them straight after the other model's: none refused, none
+empty (v0.3.367: six empty). Each switch is a load from its slow disk (#792): 16-39 s to the first word, 0.5-1.0 s warm.
+**Next:** the same with a model of 5 GB, as first reported (its budget was 2.4-3.6 GB that day, and 8B and 9B were refused as too large, whole).
 **Keep:** a busy model is never let go; the wait only follows an unload. Off: `SWARMLLM_MACHINE_MEMORY_BACK=0`; `=1` turns it on elsewhere.
 
 #### #803 — A computer whose look for an update fails stays behind for hours, and nobody can see why
@@ -5089,6 +5094,8 @@ since: the release page is read after a refusal, and a failed look is made again
 made again within minutes".
 **Seen 2026-12-29, on v0.3.367:** four looks in its first 48 minutes, all `not_reached_then_not_reached`: neither GitHub's API nor its release page took a connection,
 and at once, while its peers were connected. So not the name lookup, not a certificate, not a timeout: that machine's network lets nothing out to GitHub.
+**A likely cause (field report of 2026-12-31, v0.3.369, probably the same machine):** a proxy in front of it asks for a login it was not given, for GitHub and for Hugging Face;
+two fetches from there stalled for 120 s each while one from a peer went on.
 **Next:** only its peers can bring such a computer a release: they name the version already, and a signed file needs no trust in who hands it over. Weigh it once a second
 computer shows the same word. Then how long after a release each computer has it.
 

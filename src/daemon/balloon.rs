@@ -21,7 +21,12 @@
 //! **Asking is taking**: a host returns memory to a guest that uses it. The ask
 //! takes and touches [`STEP_MB`] at a time, never past [`LEFT_FREE_MB`] free,
 //! waits while the balloon shrinks, and stops when it has stood still for
-//! [`STILL_FOR`], or the machine starts to swap or needs the memory itself.
+//! [`STILL_FOR`], or the machine needs the memory itself. What is "available" is
+//! partly files that programs are using: where the machine has to read them
+//! again, or begins to swap, the ask gives a step back, and another for as long
+//! as that goes on, holds the rest and takes only what the host returns. A host
+//! looks every ten seconds or so, and an ask that ended at the first pages out was
+//! over in 1.1 s, unseen (field report, 2026-12-31).
 //! **Never past what is free**: some hosts give only to a guest that has run
 //! out, and v0.3.365 to .367 made such a shortage for them, "bounded" by the free
 //! swap. A swap on a disk went from 441 MB to 0 within one step of 64, and the
@@ -67,6 +72,16 @@ const NEEDED_ELSEWHERE_MB: u64 = 96;
 /// the ask could take no more. Proxmox moves a guest's balloon every 10 s.
 const STILL_FOR: Duration = Duration::from_secs(12);
 
+/// This much more of the machine swapped out, or read again after it was dropped
+/// for want of memory, and the ask is taking what programs use: it steps back.
+/// The second comes first. In a guest of the older page lists the swap then went
+/// from 1,016 MB free to 650 in half a second, past any bound on it.
+const BEGAN_TO_SWAP_MB: u64 = 8;
+const READ_AGAIN_MB: u64 = 32;
+
+/// How long a step back has to show, before the next.
+const SETTLES_IN: Duration = Duration::from_secs(1);
+
 /// More of the machine swapped out than this, and the ask ends.
 const MOST_SWAPPED_MB: u64 = 64;
 
@@ -81,8 +96,8 @@ const AN_ANSWER_MB: u64 = 16;
 const COUNTED_FOR: Duration = Duration::from_secs(6 * 3600);
 
 /// How soon a host that may give more is asked again, where memory is missing:
-/// it gave all it was asked for and a larger model came to be held here, or
-/// the last ask was cut short.
+/// it gave something, or the last ask was cut short. Twice as long after each
+/// ask in a row that brought nothing: every one may push pages out to the swap.
 const ASK_FOR_MORE_AFTER: Duration = Duration::from_secs(600);
 
 /// The machine as an ask reads it, in MB.
@@ -93,6 +108,20 @@ struct Reading {
     /// What the host holds of this machine's memory.
     held_mb: u64,
     swap_free_mb: u64,
+    /// Files dropped for want of memory and read again since the machine started
+    /// (0 where the kernel does not say).
+    read_again_mb: u64,
+}
+
+/// The last step back of an ask: the most it holds from then on beside what the
+/// host returns, and the machine as it was.
+#[derive(Debug, Clone, Copy)]
+struct SteppedBack {
+    most_mb: u64,
+    held_mb: u64,
+    swapped_mb: u64,
+    read_again_mb: u64,
+    at: Duration,
 }
 
 /// What an ask works on: the machine, or a test's.
@@ -100,6 +129,8 @@ trait Guest {
     fn read(&mut self) -> Option<Reading>;
     /// Take and touch `mb` more; false where that failed.
     fn take(&mut self, mb: u64) -> bool;
+    /// Let go of what was taken last.
+    fn give_back(&mut self);
     fn wait(&mut self, how_long: Duration);
     fn elapsed(&self) -> Duration;
     /// Something else needs the machine's memory now.
@@ -113,7 +144,9 @@ enum Ended {
     Enough,
     /// The host stopped giving.
     StoodStill,
-    /// The machine began to swap.
+    /// The same, to an ask that held less than was available: the rest was in use.
+    StoodStillInUse,
+    /// The machine went on swapping.
     Swapping,
     OutOfTime,
     /// Something else needs the machine's last memory.
@@ -131,6 +164,7 @@ impl Ended {
         match self {
             Self::Enough => "enough",
             Self::StoodStill => "stood_still",
+            Self::StoodStillInUse => "stood_still_in_use",
             Self::Swapping => "swapping",
             Self::OutOfTime => "out_of_time",
             Self::NeededElsewhere => "needed_elsewhere",
@@ -169,6 +203,8 @@ fn ask(guest: &mut impl Guest, want_mb: u64, limit: Duration) -> Option<Returned
     let mut total_mb = first.total_mb;
     let mut came_in = Duration::ZERO;
     let mut still = Duration::ZERO;
+    let mut taken_mb = 0;
+    let mut stepped_back: Option<SteppedBack> = None;
     let ended = loop {
         let Some(now) = guest.read() else {
             break Ended::Failed;
@@ -185,9 +221,34 @@ fn ask(guest: &mut impl Guest, want_mb: u64, limit: Duration) -> Option<Returned
         if first.held_mb.saturating_sub(least_held) >= want_mb {
             break Ended::Enough;
         }
-        if first.swap_free_mb.saturating_sub(now.swap_free_mb) > MOST_SWAPPED_MB {
+        let swapped_mb = first.swap_free_mb.saturating_sub(now.swap_free_mb);
+        if swapped_mb > MOST_SWAPPED_MB {
             break Ended::Swapping;
         }
+        let read_again_mb = now.read_again_mb.saturating_sub(first.read_again_mb);
+        let (swapped_then, read_then, settled) = stepped_back.map_or((0, 0, true), |b| {
+            (
+                b.swapped_mb,
+                b.read_again_mb,
+                guest.elapsed() >= b.at + SETTLES_IN,
+            )
+        });
+        let in_use = swapped_mb >= swapped_then + BEGAN_TO_SWAP_MB
+            || read_again_mb >= read_then + READ_AGAIN_MB;
+        if in_use && settled {
+            guest.give_back();
+            taken_mb = u64::saturating_sub(taken_mb, STEP_MB);
+            stepped_back = Some(SteppedBack {
+                most_mb: taken_mb,
+                held_mb: now.held_mb,
+                swapped_mb,
+                read_again_mb,
+                at: guest.elapsed(),
+            });
+        }
+        let may_hold_mb = stepped_back.map_or(u64::MAX, |b| {
+            b.most_mb + b.held_mb.saturating_sub(now.held_mb)
+        });
         if now.available_mb < NEEDED_ELSEWHERE_MB {
             break Ended::NeededElsewhere;
         }
@@ -197,12 +258,16 @@ fn ask(guest: &mut impl Guest, want_mb: u64, limit: Duration) -> Option<Returned
         if guest.interrupted() {
             break Ended::Interrupted;
         }
-        if now.available_mb >= LEFT_FREE_MB + STEP_MB {
+        if now.available_mb >= LEFT_FREE_MB + STEP_MB && taken_mb + STEP_MB <= may_hold_mb {
             if !guest.take(STEP_MB) {
                 break Ended::Failed;
             }
+            taken_mb += STEP_MB;
         } else if still >= STILL_FOR {
-            break Ended::StoodStill;
+            break match stepped_back {
+                None => Ended::StoodStill,
+                Some(_) => Ended::StoodStillInUse,
+            };
         } else {
             guest.wait(LOOK_EVERY);
             still += LOOK_EVERY;
@@ -226,8 +291,10 @@ struct Learned {
     /// down to that: what it holds between the two came back once.
     from_mb: u64,
     down_to_mb: u64,
-    /// Nothing says that this is all it gives.
-    may_give_more: bool,
+    /// How long after this ask the next one may come, and how many in a row
+    /// brought nothing.
+    ask_again_after: Duration,
+    in_vain: u32,
     /// What a GiB of it took.
     ms_per_gib: u32,
     /// The machine's total leaves out what its host holds: a virtio guest's
@@ -241,16 +308,36 @@ impl Learned {
     /// What is known after an ask that `got`, and `before` it. Only a host that
     /// was given the time and stopped ([`Ended::StoodStill`], or out of time)
     /// takes back what an earlier ask showed; an ask answered in full, or cut
-    /// short by this machine's own doings, does not.
+    /// short by this machine's own doings, does not. Nor does one that began
+    /// where the earlier one ended: what came then has not been taken again.
     fn after(before: Option<Self>, got: Returned, now: Instant) -> Self {
-        let may_give_more = !matches!(got.ended, Ended::StoodStill | Ended::OutOfTime);
-        let earlier = before
-            .filter(|b| may_give_more && now.saturating_duration_since(b.asked_at) < COUNTED_FOR);
+        let stopped = matches!(
+            got.ended,
+            Ended::StoodStill | Ended::StoodStillInUse | Ended::OutOfTime
+        );
+        let earlier = before.filter(|b| {
+            let goes_on = got.held_mb < b.down_to_mb + STEP_MB && got.mb >= STEP_MB;
+            (!stopped || goes_on) && now.saturating_duration_since(b.asked_at) < COUNTED_FOR
+        });
+        let in_vain = match got.ended {
+            // Cut short before it could cost or show anything.
+            Ended::Interrupted => before.map_or(0, |b| b.in_vain),
+            _ if got.mb >= STEP_MB => 0,
+            _ => before.map_or(0, |b| b.in_vain).saturating_add(1),
+        };
+        let ask_again_after = match got.ended {
+            // All that was free was held out to it for its time: it has none.
+            Ended::StoodStill | Ended::OutOfTime if got.mb < STEP_MB => COUNTED_FOR,
+            _ => ASK_FOR_MORE_AFTER
+                .saturating_mul(1 << in_vain.saturating_sub(1).min(8))
+                .min(COUNTED_FOR),
+        };
         let ms = got.came_in.as_millis() as u64;
         Self {
             from_mb: earlier.map_or(got.held_mb, |b| b.from_mb.max(got.held_mb)),
             down_to_mb: earlier.map_or(got.left_mb, |b| b.down_to_mb.min(got.left_mb)),
-            may_give_more,
+            ask_again_after,
+            in_vain,
             ms_per_gib: match got.mb {
                 0 => before.map_or(0, |b| b.ms_per_gib),
                 mb => u32::try_from(ms.saturating_mul(1024) / mb).unwrap_or(u32::MAX),
@@ -283,8 +370,7 @@ impl Learned {
 
     /// Is the host to be asked again, where memory is missing?
     fn asked_long_ago(&self, now: Instant) -> bool {
-        let since = now.saturating_duration_since(self.asked_at);
-        since >= COUNTED_FOR || (self.may_give_more && since >= ASK_FOR_MORE_AFTER)
+        now.saturating_duration_since(self.asked_at) >= self.ask_again_after
     }
 }
 
@@ -531,10 +617,8 @@ impl ThisMachine {
 
 impl Drop for ThisMachine {
     fn drop(&mut self) {
-        for map in self.taken.drain(..) {
-            let bytes = map.len() as u64;
-            drop(map);
-            TAKEN.fetch_sub(bytes, Ordering::AcqRel);
+        while !self.taken.is_empty() {
+            self.give_back();
         }
     }
 }
@@ -550,6 +634,9 @@ impl Guest for ThisMachine {
             available_mb: memory.available_bytes >> 20,
             held_mb: held_mb(),
             swap_free_mb: meminfo_mb(&meminfo, "SwapFree")?,
+            read_again_mb: read_again_by(
+                &std::fs::read_to_string("/proc/vmstat").unwrap_or_default(),
+            ),
         })
     }
 
@@ -571,6 +658,14 @@ impl Guest for ThisMachine {
         TAKEN.fetch_add(map.len() as u64, Ordering::AcqRel);
         self.taken.push(map);
         true
+    }
+
+    fn give_back(&mut self) {
+        if let Some(map) = self.taken.pop() {
+            let bytes = map.len() as u64;
+            drop(map);
+            TAKEN.fetch_sub(bytes, Ordering::AcqRel);
+        }
     }
 
     fn wait(&mut self, how_long: Duration) {
@@ -599,6 +694,24 @@ pub(crate) fn held_mb() -> u64 {
     held_by(&read("/proc/meminfo"), || read("/proc/vmstat"))
 }
 
+/// One counter of `/proc/vmstat`; `name` ends in a space.
+fn vmstat_count(vmstat: &str, name: &str) -> Option<u64> {
+    vmstat
+        .lines()
+        .find_map(|l| l.strip_prefix(name)?.trim().parse().ok())
+}
+
+/// MB of files dropped and read again since the machine started, off
+/// `/proc/vmstat` (one figure with anonymous memory's before Linux 5.9).
+fn read_again_by(vmstat: &str) -> u64 {
+    if !pages_are_4k() {
+        return 0;
+    }
+    vmstat_count(vmstat, "workingset_refault_file ")
+        .or_else(|| vmstat_count(vmstat, "workingset_refault "))
+        .map_or(0, |pages| pages * 4 / 1024)
+}
+
 /// [`held_mb`] off the text of the two files.
 fn held_by(meminfo: &str, vmstat: impl FnOnce() -> String) -> u64 {
     if let Some(mb) = meminfo_mb(meminfo, "Balloon") {
@@ -610,11 +723,7 @@ fn held_by(meminfo: &str, vmstat: impl FnOnce() -> String) -> u64 {
         return 0;
     }
     let vmstat = vmstat();
-    let pages = |name: &str| -> Option<u64> {
-        vmstat
-            .lines()
-            .find_map(|l| l.strip_prefix(name)?.trim().parse().ok())
-    };
+    let pages = |name| vmstat_count(&vmstat, name);
     match (pages("balloon_inflate "), pages("balloon_deflate ")) {
         (Some(took), Some(gave)) => took.saturating_sub(gave) * 4 / 1024,
         _ => 0,
@@ -644,14 +753,22 @@ mod tests {
 
     /// A guest whose host returns `per_second` MB a second, `willing` in all,
     /// once the guest has less than `presses_at` MB free.
+    #[derive(Debug)]
     struct Vm {
         free: u64,
         held: u64,
         willing: u64,
         per_second: u64,
         swap_free: u64,
-        /// Swapped out by each step taken.
+        /// Swapped out by each step taken past this much.
         swaps: u64,
+        swaps_past: u64,
+        /// Of what is free, this much is files in use: with less left, 20 MB are
+        /// read again at every look.
+        files_in_use: u64,
+        read_again: u64,
+        /// It looks at its guest only every so often.
+        looks_every: Duration,
         taken: u64,
         least_free: u64,
         /// The total leaves out what the host holds.
@@ -672,6 +789,10 @@ mod tests {
                 per_second: 100,
                 swap_free: 1024,
                 swaps: 0,
+                swaps_past: 0,
+                files_in_use: 0,
+                read_again: 0,
+                looks_every: Duration::ZERO,
                 taken: 0,
                 least_free: 388,
                 total_shrinks: false,
@@ -684,22 +805,36 @@ mod tests {
 
     impl Guest for Vm {
         fn read(&mut self) -> Option<Reading> {
+            if self.free < self.files_in_use {
+                self.read_again += 20;
+            }
             Some(Reading {
                 total_mb: 7997 - self.held * u64::from(self.total_shrinks),
                 available_mb: self.free,
                 held_mb: self.held,
                 swap_free_mb: self.swap_free,
+                read_again_mb: self.read_again,
             })
         }
         fn take(&mut self, mb: u64) -> bool {
             self.free -= mb;
             self.taken += mb;
-            self.swap_free -= self.swaps;
+            if self.taken > self.swaps_past {
+                self.swap_free -= self.swaps;
+            }
             self.least_free = self.least_free.min(self.free);
             true
         }
+        fn give_back(&mut self) {
+            let mb = self.taken.min(STEP_MB);
+            self.free += mb;
+            self.taken -= mb;
+        }
         fn wait(&mut self, how_long: Duration) {
             self.clock += how_long;
+            if self.clock < self.looks_every {
+                return;
+            }
             let back = (self.per_second * how_long.as_millis() as u64 / 1000).min(self.willing);
             self.willing -= back;
             let back = back + u64::from(self.drifts > 0);
@@ -780,13 +915,73 @@ mod tests {
         assert_eq!((got.ended, got.took), (Ended::StoodStill, STILL_FOR));
     }
 
+    /// The field report of 2026-12-31: 1,102 MB available, most of it files, and
+    /// the last of it cost pages in the swap. The ask was over in 1.1 s, before a
+    /// host that looks every ten seconds had seen it.
     #[test]
-    fn an_ask_ends_where_the_machine_swaps_or_the_time_is_up() {
+    fn a_machine_that_begins_to_swap_holds_on_until_its_host_has_looked() {
+        let reported = |willing| {
+            let mut vm = Vm::reported(willing);
+            (vm.free, vm.least_free, vm.held) = (1102, 1102, 5908);
+            (vm.swaps, vm.swaps_past) = (20, 640);
+            vm.looks_every = Duration::from_secs(10);
+            vm
+        };
+        let mut vm = reported(700);
+        let got = ask(&mut vm, 4000, LEARN_LIMIT).unwrap();
+        assert!(got.mb >= 100 && got.took > vm.looks_every, "{got:?}");
+        assert!(1024 - vm.swap_free <= MOST_SWAPPED_MB + 20, "{vm:?}");
+
+        // Nothing came: over after the usual wait, a step given back meanwhile.
+        let mut vm = reported(0);
+        let got = ask(&mut vm, 4000, LEARN_LIMIT).unwrap();
+        assert_eq!((got.ended, got.mb), (Ended::StoodStillInUse, 0));
+        assert_eq!((got.took, vm.taken), (STILL_FOR, 640));
+        assert_eq!(1024 - vm.swap_free, 20, "one step's worth, once");
+    }
+
+    /// The sign before the swap: files in use are dropped and read again. The ask
+    /// goes back until that ends, and holds there for its host to see.
+    #[test]
+    fn an_ask_steps_back_until_the_files_in_use_fit_again() {
+        let guest = |willing| {
+            let mut vm = Vm::reported(willing);
+            (vm.free, vm.least_free, vm.files_in_use) = (1102, 1102, 500);
+            vm.looks_every = Duration::from_secs(10);
+            vm
+        };
+        let mut vm = guest(0);
+        let got = ask(&mut vm, 4000, LEARN_LIMIT).unwrap();
+        assert_eq!((got.ended, got.mb), (Ended::StoodStillInUse, 0));
+        assert!((500..500 + STEP_MB).contains(&vm.free), "{vm:?}");
+        assert!(vm.least_free > 300, "{vm:?}");
+        assert_eq!(vm.swap_free, 1024);
+
+        // What comes is taken, and the files keep theirs.
+        let mut vm = guest(900);
+        let got = ask(&mut vm, 4000, LEARN_LIMIT).unwrap();
+        assert_eq!((got.ended, got.mb), (Ended::StoodStillInUse, 900));
+        assert!(vm.free >= 500, "{vm:?}");
+
+        let vmstat = "workingset_refault_anon 9
+workingset_refault_file 5120
+";
+        assert_eq!(read_again_by(vmstat), if pages_are_4k() { 20 } else { 0 });
+        assert_eq!(read_again_by(""), 0);
+    }
+
+    #[test]
+    fn an_ask_ends_where_the_machine_goes_on_swapping_or_the_time_is_up() {
         let mut vm = Vm::reported(5000);
         vm.swaps = 40;
         let got = ask(&mut vm, 3000, FETCH_LIMIT).unwrap();
         assert_eq!(got.ended, Ended::Swapping);
-        assert_eq!(vm.taken, 2 * STEP_MB);
+        assert!(got.mb >= STEP_MB, "only what came was taken: {got:?}");
+
+        let mut vm = Vm::reported(5000);
+        vm.swaps = MOST_SWAPPED_MB + 1;
+        let got = ask(&mut vm, 3000, FETCH_LIMIT).unwrap();
+        assert_eq!((got.ended, vm.taken), (Ended::Swapping, STEP_MB));
 
         let mut vm = Vm::reported(5000);
         vm.per_second = 20;
@@ -856,6 +1051,44 @@ mod tests {
         assert_eq!(none.returnable_mb(7000, hour), 0);
     }
 
+    /// 320 MB, then 384 more from where that ended: the host has given 704.
+    #[test]
+    fn what_comes_ask_by_ask_adds_up() {
+        let t0 = Instant::now();
+        let later = t0 + ASK_FOR_MORE_AFTER;
+        let first = Learned::after(None, returned(320, 5218, 24, Ended::StoodStill), t0);
+        assert!(first.asked_long_ago(later), "it gave: asked again soon");
+        let got = returned(384, 4834, 26, Ended::StoodStill);
+        let second = Learned::after(Some(first), got, later);
+        assert_eq!(second.returnable_mb(5538, later), 704);
+        // It took it all again, and gives less now: that is the figure.
+        let got = returned(100, 5438, 8, Ended::StoodStill);
+        let third = Learned::after(Some(second), got, later);
+        assert_eq!(third.returnable_mb(5538, later), 100);
+    }
+
+    /// Each ask may push pages out: one that brought nothing is not repeated at
+    /// the same pace. The reported machine lost 216 of 873 MB of swap in 13 min.
+    #[test]
+    fn asks_in_vain_come_further_and_further_apart() {
+        let mut now = Instant::now();
+        let mut known = None;
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            let l = Learned::after(known, returned(0, 5538, 1, Ended::Swapping), now);
+            waits.push(l.ask_again_after.as_secs() / 60);
+            now += l.ask_again_after;
+            assert!(l.asked_long_ago(now));
+            known = Some(l);
+        }
+        assert_eq!(waits, [10, 20, 40, 80, 160, 320, 360]);
+        // Giving way to a request is no failure, and something that came ends it.
+        let cut = Learned::after(known, returned(0, 5538, 0, Ended::Interrupted), now);
+        assert_eq!(cut.in_vain, 7);
+        let got = Learned::after(known, returned(200, 5338, 9, Ended::Swapping), now);
+        assert_eq!((got.in_vain, got.ask_again_after), (0, ASK_FOR_MORE_AFTER));
+    }
+
     /// An ask cut short by this machine's own doings says nothing against the
     /// host: what an earlier one showed stands, and it is asked again soon.
     #[test]
@@ -883,6 +1116,7 @@ mod tests {
             fn take(&mut self, _: u64) -> bool {
                 unreachable!("nothing is taken blindly")
             }
+            fn give_back(&mut self) {}
             fn wait(&mut self, _: Duration) {}
             fn elapsed(&self) -> Duration {
                 Duration::ZERO
@@ -904,7 +1138,7 @@ mod tests {
         assert_eq!(l.returnable_mb(5538, t0), 600);
     }
 
-    /// Asked again after six hours; after ten minutes where it gave all.
+    /// Asked again after six hours; after ten minutes where it gave something.
     #[test]
     fn a_host_is_asked_again_where_it_may_give_more() {
         let t0 = Instant::now();
@@ -913,8 +1147,11 @@ mod tests {
             assert!(!learned(ended).asked_long_ago(t0));
             assert!(learned(ended).asked_long_ago(t0 + ASK_FOR_MORE_AFTER));
         }
-        assert!(!learned(Ended::StoodStill).asked_long_ago(t0 + ASK_FOR_MORE_AFTER));
-        assert!(learned(Ended::StoodStill).asked_long_ago(t0 + COUNTED_FOR));
+        assert!(learned(Ended::StoodStill).asked_long_ago(t0 + ASK_FOR_MORE_AFTER));
+        // One that was held out all there was, and gave nothing, is left alone.
+        let none = Learned::after(None, returned(0, 3000, 12, Ended::StoodStill), t0);
+        assert!(!none.asked_long_ago(t0 + ASK_FOR_MORE_AFTER));
+        assert!(none.asked_long_ago(t0 + COUNTED_FOR));
     }
 
     /// Whether the machine's total leaves the balloon out is seen as it shrinks.

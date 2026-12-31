@@ -938,7 +938,7 @@ pub struct HostAsked {
     pub wanted_mb: u64,
     pub returned_mb: u64,
     pub took_s: u64,
-    /// Why the ask ended: `enough`, `stood_still`, `swapping`, `needed_elsewhere`,
+    /// Why the ask ended: `enough`, `stood_still`, `stood_still_in_use`, `swapping`, `needed_elsewhere`,
     /// `out_of_time`, `interrupted` or `failed`. Text, so that
     /// a later build's new reason does not cost an older one the whole capability.
     pub ended: String,

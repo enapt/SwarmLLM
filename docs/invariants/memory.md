@@ -9065,6 +9065,12 @@ programs first, and the level only "if it isn't at Maximum yet", in 21 languages
 - *Asking is taking, in small steps*: 64 MB at a time, waiting while the balloon shrinks, and never below 192 MB free;
   over after 12 s without movement (a balloon that drifts by less than 16 MB has not moved, `AN_ANSWER_MB`), at 64 MB swapped
   out, below 96 MB free, or after 60 s (180 s when only learning).
+- *What programs use is given back, and the rest is held* (2026-12-31; the section's last part): "available" counts files in use.
+  Where the machine reads files again (`workingset_refault_file`, 32 MB more) or swaps (8 MB more), the ask lets go of a step, of
+  another each second that goes on, and from then on takes only what the host returned. It does not END there: a host looks
+  every ten seconds or so. Test `an_ask_steps_back_until_the_files_in_use_fit_again`.
+- *An ask in vain is not repeated at the same pace*: ten minutes, then twice as long each time, up to six hours; each may push
+  pages out. A host that gave is asked again after ten minutes, and an ask that begins where the last one ended adds to it.
 - *Never past what is free, whatever the swap reads* (2026-12-29; the section's last part has the measurements). Some hosts give
   only to a guest that has run out, and v0.3.365 to v0.3.367 ran it out for them, "as far as the swap takes". The kernel ended
   the node for it in a real guest. A host that gives only then is worth less than the node: its memory is simply not offered.
@@ -9123,6 +9129,26 @@ page will wait. Prior art: `senpai` squeezes one cgroup and backs off on its pre
 `systemd-oomd` END programs at 90 % of swap used, which is where such a shortage goes; Firecracker's notes call `deflate-on-oom` a
 net against crashes, not a way to get memory. None makes a shortage on purpose. ⚠ Test an ask on a disk swap, with GBs available:
 zram and 490 MB hid all of it.
+
+**An ask that ended before its host had looked (2026-12-31).** A field report's machine (v0.3.369, 1,102 MB available, 1,276 cached, 5.9 GB
+held, 151 of 1,024 MB of swap used) asked twice, ten and a half minutes apart; each ask took what was "available" in 1.1 s, pushed more
+than 64 MB out and ended, 0 MB returned. Earlier asks there that lasted 24 to 43 s brought 320 to 730 MB. Its swap went from 873 to 657 MB
+free in 13 minutes.
+
+Two guests filled with files that nobody read did NOT show it: the kernel drops such files and swaps nothing. With a program that goes on
+reading 600 MB of them (4.6 GB guest, 1,200 MB available, 1.8 GB held, a host that gives 60 MB every 10 s, the swap on a disk;
+`balloon_vm/vm.sh`, `BUSY=1`), old and new:
+
+| Page lists | Ask | Lasted | Came back | Swap free, before and least |
+|---|---|---|---|---|
+| today's (`lru_gen`) | old | ~6 s | 60 MB | 1,023 → 869 |
+| today's | new | 36 s, when the guest was stopped | 240 | 1,023 → 988 |
+| the older ones (`LRU=0`) | old | ~8 s | 60 | 1,023 → 650, 366 of it within ~0.6 s |
+| the older ones | new | 36 s, when the guest was stopped | 240 | 1,023 → 1,023 |
+
+No bound on the swap is quick enough for the third row (as in the shortage above): what comes BEFORE it is files dropped and read again,
+which the kernel counts, and which is what `senpai` holds a cgroup at (memory pressure; it backs off, waits six seconds and probes again).
+Hosts are slow: Proxmox looks every 10 s and moves 100 MB at most, oVirt's MOM 5 % of the balloon a step.
 
 Where the balloon is read: `Balloon:` in `/proc/meminfo` (Linux 6.15 and later, every driver), before it
 `balloon_inflate − balloon_deflate` in `/proc/vmstat` (virtio and VMware). Prior art: none asks before a load. Ollama trusts
