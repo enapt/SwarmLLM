@@ -1,0 +1,44 @@
+# How many activation rows should an ARM processor's paired product take a block? The feed-forward's last product (rows of 8,192) gets 16 at
+# today's 192 KB, and unpacks each weight again for every block. One program (built by run 52890882473), a switch, arms in turn. Bench branch only.
+name: ARM rows a block
+on:
+  push:
+    branches: [bench/arm-profile]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  rows:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+        i8mm: [1, 0]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: The machine
+        run: lscpu | grep -E "Model name|^CPU\(s\)|L[123]"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: src
+          sparse-checkout: bench/arm-profile
+      - name: The program and the model
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 52890882473 --repo "$GITHUB_REPOSITORY" --name swarmllm-arm
+          curl -sfL --retry 3 -o m.gguf https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf
+          chmod +x swarmllm
+      - name: 192, 320, 512 and 1,024 KB a block, there and back
+        env:
+          I8MM: ${{ matrix.i8mm }}
+        run: |
+          P=$(python3 -c "print('The harbour town woke slowly while the fishing boats came home and the baker opened the shutters of the small shop on the corner. '*20)")
+          one() {
+            SWARMLLM_QMATMUL_ROW_KB=$1 SWARMLLM_REPACK_I8MM=$I8MM SWARMLLM_PROFILE=1 ./swarmllm -d "$PWD/data" --gpu-layers 0 -m m.gguf test-split --max-tokens 4 --prompt-chunk 512 --prompt "$P" > out.txt 2> prof.txt || { tail -20 prof.txt; exit 1; }
+            echo "== i8mm=$I8MM kb=$1 $(cat out.txt prof.txt | grep -aE '^Prompt: |^Token IDs' | tr '\n' ' ' | cut -c1-260)"
+            python3 src/bench/arm-profile/profile_mean.py prompt < prof.txt | grep matmul
+          }
+          one 192 > /dev/null
+          for kb in 192 320 512 1024 1024 512 320 192; do one $kb; done
