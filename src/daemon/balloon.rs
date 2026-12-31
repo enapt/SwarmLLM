@@ -187,6 +187,8 @@ struct Returned {
     came_in: Duration,
     /// How much the machine's total grew by meanwhile.
     total_grew_mb: u64,
+    /// What the ask still held as it ended, for the host to see.
+    showed_mb: u64,
     ended: Ended,
 }
 
@@ -280,6 +282,7 @@ fn ask(guest: &mut impl Guest, want_mb: u64, limit: Duration) -> Option<Returned
         took: guest.elapsed(),
         came_in,
         total_grew_mb: total_mb.saturating_sub(first.total_mb),
+        showed_mb: taken_mb,
         ended,
     })
 }
@@ -308,13 +311,16 @@ impl Learned {
     /// What is known after an ask that `got`, and `before` it. Only a host that
     /// was given the time and stopped ([`Ended::StoodStill`], or out of time)
     /// takes back what an earlier ask showed; an ask answered in full, or cut
-    /// short by this machine's own doings, does not. Nor does one that began
-    /// where the earlier one ended: what came then has not been taken again.
+    /// short by this machine's own doings, does not, nor one whose memory was all
+    /// in use: it had given everything back, and its host saw no need. Nor does
+    /// one that began where the earlier one ended: what came then has not been
+    /// taken again.
     fn after(before: Option<Self>, got: Returned, now: Instant) -> Self {
-        let stopped = matches!(
-            got.ended,
-            Ended::StoodStill | Ended::StoodStillInUse | Ended::OutOfTime
-        );
+        let stopped = match got.ended {
+            Ended::StoodStill | Ended::OutOfTime => true,
+            Ended::StoodStillInUse => got.showed_mb >= STEP_MB,
+            _ => false,
+        };
         let earlier = before.filter(|b| {
             let goes_on = got.held_mb < b.down_to_mb + STEP_MB && got.mb >= STEP_MB;
             (!stopped || goes_on) && now.saturating_duration_since(b.asked_at) < COUNTED_FOR
@@ -1012,6 +1018,7 @@ workingset_refault_file 5120
             took: Duration::from_secs(secs),
             came_in: Duration::from_secs(secs),
             total_grew_mb: 0,
+            showed_mb: STEP_MB,
             ended,
         }
     }
@@ -1126,6 +1133,30 @@ workingset_refault_file 5120
             }
         }
         assert_eq!(ask(&mut Unreadable, 3000, FETCH_LIMIT), None);
+    }
+
+    /// Files in use all over the machine: the ask gives back all it took, so the
+    /// host sees no need and gives nothing. That is no refusal; one that saw a step
+    /// held out to it for its time, and gave nothing, did refuse.
+    #[test]
+    fn an_ask_left_with_nothing_takes_nothing_back() {
+        let t0 = Instant::now();
+        let shown = Learned::after(None, returned(3000, 2908, 30, Ended::StoodStill), t0);
+        let ask_again = |files_in_use| {
+            let mut vm = Vm::reported(0);
+            (vm.free, vm.least_free, vm.held) = (1102, 1102, 5908);
+            vm.files_in_use = files_in_use;
+            let got = ask(&mut vm, 4000, LEARN_LIMIT).unwrap();
+            assert_eq!((got.ended, got.mb), (Ended::StoodStillInUse, 0));
+            assert_eq!(got.showed_mb, vm.taken);
+            (got.showed_mb, Learned::after(Some(shown), got, t0))
+        };
+        let (held, after) = ask_again(1200);
+        assert_eq!((held, after.returnable_mb(5908, t0)), (0, 3000));
+        assert_eq!(after.ask_again_after, ASK_FOR_MORE_AFTER);
+        let (held, after) = ask_again(500);
+        assert!(held >= STEP_MB);
+        assert_eq!(after.returnable_mb(5908, t0), 0);
     }
 
     /// A host that moves 100 MB in ten seconds gives a load 600 in the minute it

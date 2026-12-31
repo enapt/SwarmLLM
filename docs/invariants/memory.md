@@ -9068,7 +9068,8 @@ programs first, and the level only "if it isn't at Maximum yet", in 21 languages
 - *What programs use is given back, and the rest is held* (2026-12-31; the section's last part): "available" counts files in use.
   Where the machine reads files again (`workingset_refault_file`, 32 MB more) or swaps (8 MB more), the ask lets go of a step, of
   another each second that goes on, and from then on takes only what the host returned. It does not END there: a host looks
-  every ten seconds or so. Test `an_ask_steps_back_until_the_files_in_use_fit_again`.
+  every ten seconds or so. Test `an_ask_steps_back_until_the_files_in_use_fit_again`. An ask that gave ALL of it back showed the
+  host no need: what an earlier one brought stands (`Returned::showed_mb`, `an_ask_left_with_nothing_takes_nothing_back`).
 - *An ask in vain is not repeated at the same pace*: ten minutes, then twice as long each time, up to six hours; each may push
   pages out. A host that gave is asked again after ten minutes, and an ask that begins where the last one ended adds to it.
 - *Never past what is free, whatever the swap reads* (2026-12-29; the section's last part has the measurements). Some hosts give
