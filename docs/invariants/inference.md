@@ -4557,6 +4557,17 @@ llama.cpp's op offload (`ggml_backend_sched` "1.off"): a forward of ≥ `PROMPT_
 
 ### A split's processor-held layers read a prompt whole on the card (2026-10-13, #138 (1c))
 
+**Qwen 3.5 and 3.8 since 2027-01-01.** (1c) took `LayerVariant::Dense` alone: a Qwen 3.5 layer partly on the processor had its products
+read on the card and its recurrence, norms and attention on the processor between them. `executor::qwen35_layer_on_the_card` now readies the
+layer on the card (`LayerVariant::readied_on`: small tensors copied, projections copying their own weights as (1b) does). An attention
+layer's cache stays home, as a dense layer's. A recurrent layer's state is LENT: `SsmState::lent_to` copies it up, the chunk steps the
+copy, and `SsmState::bring_home` puts the result in place of the old one only when the whole layer has answered — so a chunk the card
+refused is read again on the processor from a state nothing has touched, where a cache would be cut back.
+Measured (Qwen3.8-27B UD-IQ2_XXS, 58 of 64 layers on an 8 GB card, 1,828 tokens, one binary): 6.01-6.48 s before, 3.83-4.61 after, 1.6x;
+the attention cache and the states cross once a chunk, the weights as before.
+A/B `SWARMLLM_PROMPT_CARD_LAYERS=0`. Tests `a_recurrent_models_prompt_read_whole_on_the_card_gives_the_processors_answer`,
+`a_chunk_the_card_refused_left_the_recurrent_state_alone`; on a card `a_recurrent_models_prompt_goes_to_the_card_whole_and_comes_home`.
+
 **What it replaced.** After (1b) every processor-held projection crossed to the
 card alone: its activation up, its product back, and attention, RoPE, the norms
 and the activation ran on the processor between them. llama.cpp's scheduler
@@ -10553,12 +10564,30 @@ each row's sums and updates are the one-row update's in its order, so the two ar
 is kept in registers, so a row that starts again from it reads no memory. Measured (nsys graph nodes, 0.8B 8-row
 captured levels): `delta_rule_flow_stored_f32_d128` 33.7 → 23.7 µs a layer; mean level, three runs an arm
 alternating, 0.8B 7.95 → 7.83 ms, 2B 12.44 → 12.15, 9B (8-row flowing forward) 27.62 → 27.30
-(`~/swarmllm-gate/deep/fr/drrows_1124/`). Prior art: llama.cpp's `gated_delta_net.cu` is one row a warp with no
-chunked kernel yet ("TODO: Add chunked kernel"); a wave's tail is the wave-quantization effect the Stream-K paper
+(`~/swarmllm-gate/deep/fr/drrows_1124/`). Prior art: llama.cpp's `gated_delta_net.cu` is one row a warp (its
+chunked kernel came later: the next section); a wave's tail is the wave-quantization effect the Stream-K paper
 (arXiv 2301.03598) sizes its grid against. What remains is the chain itself: ~2.4 µs an update.
 Scope `card_delta_rule_covers`: equal key and value widths of 64 or 128 (every
 Qwen 3.5 size has 128). Against llama.cpp master on the card (0.8B F32, 200 tokens, 8 decoded): worst cosine
 0.999999, median 1.000000, top-1 200/200 — the same as the composition on the card.
+
+### A prompt's rows sixteen at a time (2027-01-01)
+
+A prompt's update is a chain only from row to row: sixteen rows' keys and values applied together are matrix products (WY form), which the
+tensor cores of an RTX 20 card or newer multiply far faster than a warp walks a state row. llama.cpp built it as
+`gated-delta-net-mma.cu` (#29353, read at `0bc838c7`): each factor as a bf16 value and its bf16 residual, so the products keep near-f32
+precision. We carry the device half of that file unchanged (`ggml_mmq/src/ggml-cuda/gated-delta-net-mma.{cuh,cu.inc}`) behind one entry of
+ours (`ggml_mmq/gdn_entry.cu`, `swarm_gdn_chunks`); `qwen35::delta_rule_reads_prompts_in_chunks` is the gate: a plain chain of 64 rows or
+more with nothing kept a row, on a card generation llama.cpp runs it on. A decode step, a tree and a draft keep the per-row kernel.
+Measured on an RTX 3070 Laptop, one binary, switch on and off (2027-01-01, `~/swarmllm-gate/n0101/night3.sh`): Qwen3.5-4B Q4_K_M whole on
+the card reads 1,786 tokens in 0.63 s against 0.70-0.71 (2,835 against 2,515-2,551 tok/s); Qwen3.8-27B UD-IQ2_XXS, 61 of its 64 layers on
+the card, 1,828 tokens in 3.32-3.38 s against 3.55-3.56. A trace of the older kernel had it at 1.87 ms a layer for 512 rows where llama.cpp's
+took 0.85. Against llama.cpp on the card (the 4B, 504 tokens at once and 8 steps, `gdn_scores.sh`): median cosine 0.999570 and 499 of 512
+first choices, the per-row kernel's 0.999580 and 500.
+A/B `SWARMLLM_DELTA_RULE_CHUNKS=0`. Card test `a_prompts_delta_rule_in_chunks_is_the_row_by_row_kernels`.
+
+**A new kernel file was left out of an incremental build** and found missing only by the linker: `candle-kernels/build.rs` named the files
+it knew. It now names the folder, which cargo scans.
 
 **Same numbers, not the same bits.** The sums run in another order.
 `one_pass_delta_rule_matches_token_by_token` bounds it (1e-5 against the
@@ -14814,6 +14843,20 @@ guess head beside a tied first segment), so it stays on the card.
   makes the rows before it and hands them in (`Prepared::Embedded`), as Gemma 4's per-layer inputs are
   (#295). Test `a_first_segment_with_its_table_at_home_answers_as_with_it_on_the_card`: bit for bit
   against the table on the card, every step after the recording captured.
+
+### A whole model on both devices keeps it there too (2027-01-01)
+
+A model the card has no room for, placed on the card and the processor both (`CardSplit::Layers`), kept its table on the card as a model
+that fits does. The reason given for a whole model — a drafter's card-side picks read back every step — does not hold there: each step
+already waits on the processor's layers. `token_table_in_system_memory` is told `on_both_devices`, and answers for the loader (from
+`--gpu-layers`, the pool's word), its card count, and the pool: `SegmentWeights::table_off_a_split` names the table's bytes, which
+`card_split` gives to layers (`with_the_table_at_home`), `card_share_of_split_mb` leaves off the card's charge and `machine_charge` puts
+on the machine's (`beside_card_mb`). A tied model's table is its output head and stays. A split that keeps every layer on the card with
+experts in RAM (`CardSplit::ExpertsInRam`) names no layer count, so its table stays on the card, as before.
+Measured on Qwen3.8-27B UD-IQ2_XXS (a 313 MB table, layers of 94 MB) on an 8 GB card, one binary, `=whole` against the default
+(`~/swarmllm-gate/n0101/write27.sh`): 58 layers of 64 on the card became 61; six questions wrote at 13.5, 14.7, 14.5, 15.4, 14.3 and 31.5
+tok/s before and 17.1, 18.7, 18.5, 17.5, 18.3 and 56.9 after; 1,828 tokens were read in 3.61 s before and 3.35 after.
+A/B `SWARMLLM_TOKEN_TABLE=whole`. Test `a_whole_model_on_both_devices_keeps_its_token_table_off_the_card`.
 
 ## A split's next guesses are made where it ends (2026-12-24, FUTURE_WORK #745, #751)
 

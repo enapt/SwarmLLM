@@ -2667,7 +2667,10 @@ projections — is wake-ups, not bandwidth: compare it with this switch before a
 four. One op per layer since 2026-10-11 (processor and card);
 `SWARMLLM_DELTA_RULE=steps` is the token-by-token composition it replaced, ~10
 ops per token per layer — not bit-identical, so judge both against llama.cpp
-(FUTURE_WORK #228 (3)).
+(FUTURE_WORK #228 (3)). On a card a prompt of 64 rows or more is read sixteen rows at a time on the tensor cores;
+`SWARMLLM_DELTA_RULE_CHUNKS=0` gives it the per-row kernel. `SWARMLLM_CARD_KERNELS=whole` loads a card kernel's whole
+module at its first launch, as before 2027-01-01 (a kernel alone since: the first launch on a new install compiles only
+what the model uses).
 Its convolution, SiLU and L2 norm show as `delta-net conv + silu + l2 norm`, its input
 projections and output as `delta-net in` / `delta-net gated norm + out projection`
 (2026-12-10); `SWARMLLM_SSM_CONV=composed` gives a processor step candle's

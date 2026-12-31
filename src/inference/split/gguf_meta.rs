@@ -990,27 +990,52 @@ pub struct KeptOffTheCard {
 /// Prior art: llama.cpp keeps its input layer on the processor always — "there
 /// is very little benefit to offloading the input layer, so always keep it on
 /// the CPU" (`llama_model::load_tensors`, `dev_input = cpu`). A whole model
-/// here keeps it on the card all the same: a drafter feeds its own card-side
-/// picks back in, and reading each back would put a wait in every step.
+/// that FITS the card keeps it there all the same: a drafter feeds its own
+/// card-side picks back in, and reading each back would put a wait in every
+/// step.
+///
+/// `on_both_devices`: the segment was placed on the card and the processor
+/// both (`--gpu-layers`, [`super::RangePlacement::gpu_layers`]), for want of
+/// room on the card. Then a whole model's goes too (2027-01-01): every step
+/// waits on the processor's layers already, and the room is layers — the 27B
+/// at two bits kept 313 MB of table on an 8 GB card whose processor held six
+/// layers of 94.
 ///
 /// The ONE answer for the loader, which places the table, its own count of a
 /// card's weights (`segment_weight_bytes`) and the pool's
-/// (`process_pool::ModelWeights::segment`). A/B `SWARMLLM_TOKEN_TABLE=card`.
-pub(crate) fn token_table_in_system_memory(is_first: bool, is_last: bool, tied: bool) -> bool {
-    static CARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let on_card =
-        *CARD.get_or_init(|| std::env::var("SWARMLLM_TOKEN_TABLE").as_deref() == Ok("card"));
-    table_home_is_the_machine(is_first, is_last, tied, on_card)
-}
-
-/// [`token_table_in_system_memory`] with its switch handed in, for tests.
-pub(crate) fn table_home_is_the_machine(
+/// (`process_pool::ModelWeights::segment`). A/B `SWARMLLM_TOKEN_TABLE=card`;
+/// `=whole` keeps only a whole model's on the card.
+pub(crate) fn token_table_in_system_memory(
     is_first: bool,
     is_last: bool,
     tied: bool,
+    on_both_devices: bool,
+) -> bool {
+    static KEPT_ON_THE_CARD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let kept = KEPT_ON_THE_CARD.get_or_init(|| std::env::var("SWARMLLM_TOKEN_TABLE").ok());
+    let (every, whole) = match kept.as_deref() {
+        Some("card") => (true, true),
+        Some("whole") => (false, true),
+        _ => (false, false),
+    };
+    table_home_is_the_machine(
+        is_first,
+        is_last && (whole || !on_both_devices),
+        tied,
+        every,
+    )
+}
+
+/// [`token_table_in_system_memory`] with its switch handed in, for tests.
+/// `whole_on_the_card`: the segment ends the model too, and no part of it is
+/// the processor's.
+pub(crate) fn table_home_is_the_machine(
+    is_first: bool,
+    whole_on_the_card: bool,
+    tied: bool,
     switched_to_the_card: bool,
 ) -> bool {
-    is_first && !is_last && !tied && !switched_to_the_card
+    is_first && !whole_on_the_card && !tied && !switched_to_the_card
 }
 
 /// Which segment of a model loads a GGUF tensor ([`segment_tensor`]).

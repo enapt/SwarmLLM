@@ -948,8 +948,9 @@ was estimated 5,685 MB of a 6,507 MB budget and the 0.8B drafter fell to the pro
 
 **Prior art**: llama.cpp keeps its input layer on the processor always — "there is very little benefit
 to offloading the input layer, so always keep it on the CPU" (`llama_model::load_tensors`,
-`dev_input = cpu`; `~/llama.cpp-ref/src/llama-model.cpp:1600`). We take it for a split's first segment
-only: a whole model's drafter feeds its card-side picks back in, and reading each back would put a wait
+`dev_input = cpu`; `~/llama.cpp-ref/src/llama-model.cpp:1600`). We take it for a split's first segment,
+and since 2027-01-01 for a whole model placed on the card and the processor both; one that fits the card
+keeps it there: its drafter feeds its card-side picks back in, and reading each back would put a wait
 in every step.
 
 **Built (11-27)**: `split::token_table_in_system_memory(is_first, is_last, tied)` — a first segment not

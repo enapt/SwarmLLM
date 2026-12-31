@@ -4948,6 +4948,9 @@ pub(crate) struct SegmentWeights {
     /// Of which the ends' tables, on the segment's main device
     /// (`VramFootprintInputs::head_bytes`).
     pub head: u64,
+    /// Of `head`, the token table a card/processor split of the segment keeps
+    /// in the machine's memory instead (`split::token_table_in_system_memory`).
+    pub table_off_a_split: u64,
 }
 
 /// What layers `[start, end)` load of a model whose tensor table is `tensors`
@@ -5079,8 +5082,15 @@ impl ModelWeights {
         let output_head = if is_last { self.output_head } else { 0 };
         // A split's first segment keeps its table in the machine's memory
         // (#507): still loaded, no longer the device's.
-        let table_at_home =
-            crate::inference::split::token_table_in_system_memory(is_first, is_last, self.tied);
+        let kept_home = |on_both_devices| {
+            crate::inference::split::token_table_in_system_memory(
+                is_first,
+                is_last,
+                self.tied,
+                on_both_devices,
+            )
+        };
+        let table_at_home = kept_home(false);
         let (host_resident, beside_embedding) = if is_first {
             (
                 self.host_resident
@@ -5100,6 +5110,11 @@ impl ModelWeights {
                 .saturating_add(head),
             host_resident,
             head,
+            table_off_a_split: if !table_at_home && kept_home(true) {
+                token_table
+            } else {
+                0
+            },
         }
     }
 }
@@ -5567,6 +5582,21 @@ fn split_for_card(
     (n > 0).then_some((n, layers))
 }
 
+/// `inputs` with `table` of its tables' bytes in the machine's memory, where a
+/// split of a whole model over both devices keeps its token table
+/// ([`LayerBytes::token_table`]).
+fn with_the_table_at_home(
+    inputs: &crate::model::auto_manage::vram::VramFootprintInputs,
+    table: u64,
+) -> crate::model::auto_manage::vram::VramFootprintInputs {
+    let table = table.min(inputs.head_bytes);
+    crate::model::auto_manage::vram::VramFootprintInputs {
+        host_resident_bytes: inputs.host_resident_bytes.saturating_add(table),
+        head_bytes: inputs.head_bytes - table,
+        ..*inputs
+    }
+}
+
 /// Card layers of a split of `layers` that leave free what its worker takes once
 /// it is placed (`short`, #831) and its flows' room (`flows`, #530), `plan`
 /// giving the layers beside so much of each. Both where that is worth the layers
@@ -5638,6 +5668,11 @@ pub(crate) struct LayerBytes {
     /// machine could keep all of (`split_geometry`): the layers that may keep
     /// a bank. Every layer until that is asked.
     pub machine_keeps_experts_of: usize,
+    /// The token table, counted among the segment's tables on the card, that a
+    /// split of its layers over both devices keeps in the machine's memory
+    /// ([`SegmentWeights::table_off_a_split`]): room for layers
+    /// ([`with_the_table_at_home`]). 0 where it stays, or is there already.
+    pub token_table: u64,
     /// What the guesser the worker will attach beside these layers takes on
     /// their device, the figure it weighs there: Gemma 4's helper beside the
     /// layers it reads (`split::helper_charged_in`), of a part as of the whole
@@ -5826,6 +5861,7 @@ fn geometry_off_the_header(
             total: layer_weight_bytes.saturating_add(host_resident),
             host_resident,
             head: 0,
+            table_off_a_split: 0,
         }
     });
     let (segment_weight_bytes, host_resident_bytes, head_bytes) =
@@ -5904,6 +5940,7 @@ fn geometry_off_the_header(
         layers: LayerBytes {
             weights: layer_weights,
             machine_keeps_experts_of: expert_bytes.len(),
+            token_table: weights.table_off_a_split,
             drafter: 0,
             experts: expert_bytes,
             banks,
@@ -6463,8 +6500,10 @@ fn card_split(
             bank: None,
         });
     }
+    let of_both = with_the_table_at_home(inputs, layers.token_table);
     let on_card = |card| {
-        split_for_card(inputs, &layers.weights, card, layers.run_place).map(|(on_card, _)| on_card)
+        split_for_card(&of_both, &layers.weights, card, layers.run_place)
+            .map(|(on_card, _)| on_card)
     };
     let alone = total.saturating_sub(on_card(card)?);
     let beside = guesser
@@ -7858,7 +7897,8 @@ impl ModelProcessPool {
             .saturating_sub(self.vram_committed_mb());
         let share = match split {
             CardSplit::Layers { on_card, .. } => {
-                match split.processor_run(segment, self.run_place_in(model_id, segment)) {
+                let held = match split.processor_run(segment, self.run_place_in(model_id, segment))
+                {
                     // A run inside the segment: everything but it — both ends,
                     // their tables, the process — is the card's.
                     Some(run) if run.1 < segment.1 => {
@@ -7887,7 +7927,9 @@ impl ModelProcessPool {
                         )
                         .saturating_add(self.tables_beyond_card_run_mb(model_id, segment, end))
                     }
-                }
+                };
+                // Counted with the segment's tables above; the machine's.
+                held.saturating_sub(self.table_off_a_split_bytes(model_id, segment) / (1024 * 1024))
             }
             CardSplit::ExpertsInRam { in_ram, bank, .. } => self
                 .estimate_gpu_footprint_mb(model_id, Some(segment), KvCharge::Typical)
@@ -7966,6 +8008,13 @@ impl ModelProcessPool {
             .map_or(0, |i| i.host_resident_bytes.div_ceil(1024 * 1024))
     }
 
+    /// The token table a split of `segment`'s layers over both devices keeps
+    /// in the machine's memory ([`LayerBytes::token_table`]).
+    fn table_off_a_split_bytes(&self, model_id: &ModelId, segment: (u32, u32)) -> u64 {
+        self.segment_geometry(model_id, Some(segment))
+            .map_or(0, |(_, layers)| layers.token_table)
+    }
+
     /// The tables `segment` loads on the card beyond those its card-held run
     /// `(segment.0, end)` is charged already, in MB rounded up: the output head
     /// its processor-held run reaches, which the loader puts on the card with
@@ -8041,7 +8090,14 @@ impl ModelProcessPool {
             beside_card_mb: if charge_ram {
                 0
             } else {
+                let table = match split {
+                    Some(CardSplit::Layers { .. }) => {
+                        self.table_off_a_split_bytes(model_id, segment)
+                    }
+                    _ => 0,
+                };
                 self.host_resident_mb(model_id, Some(segment))
+                    .saturating_add(table.div_ceil(1024 * 1024))
             },
         }
     }
@@ -8615,6 +8671,7 @@ impl ModelProcessPool {
                 LayerBytes {
                     weights,
                     machine_keeps_experts_of: experts.len(),
+                    token_table: 0,
                     drafter: 0,
                     banks,
                     experts,
@@ -26353,6 +26410,11 @@ mod tests {
         assert_eq!(bytes_added_by((0, 4), &[], &untied, 10, false), 430);
         let whole = untied.segment((0, 10), true, true);
         assert_eq!((whole.host_resident, whole.head), (0, 30 + 50));
+        assert_eq!(
+            whole.table_off_a_split, 30,
+            "on both devices, the machine's"
+        );
+        assert_eq!(first.table_off_a_split, 0, "there already");
         tensors.pop();
         let tied = ModelWeights::of(&tensors).expect("layers named");
         let tied_first = tied.segment((0, 4), true, false);
@@ -26361,6 +26423,7 @@ mod tests {
             (0, 30),
             "a tied table stays where the segment runs"
         );
+        assert_eq!(tied.segment((0, 10), true, true).table_off_a_split, 0);
         // The rule itself, its switch handed in.
         use crate::inference::split::table_home_is_the_machine as home;
         assert!(home(true, false, false, false));
@@ -29497,6 +29560,56 @@ mod tests {
         );
     }
 
+    /// **A whole model split over both devices keeps its token table in the
+    /// machine's memory** (2027-01-01): the card gets layers for it, and each
+    /// budget is charged what lands in it. A tied model's table is its output
+    /// head and stays. Read off a header, so the planner, the two charges and
+    /// the loader's own count (`segment_weight_bytes`) weigh one placement.
+    #[test]
+    fn a_whole_model_on_both_devices_keeps_its_token_table_off_the_card() {
+        const MIB: u64 = 1024 * 1024;
+        for tied in [false, true] {
+            let model = ModelId(format!("seventy-b-table-{tied}"));
+            let data_dir = header_only_seventy_b(&format!("table-{tied}"), &model, tied);
+            let p = ModelProcessPool::new(data_dir.clone());
+            p.set_vram_budget_mb(100_000);
+            let (inputs, layers) = p.segment_geometry(&model, None).expect("the header reads");
+            let table = 8192u64 * 64_000 / 256 * 144;
+            assert_eq!(layers.token_table, if tied { 0 } else { table });
+            // The card's room for the tables it keeps and four layers of eight.
+            let four = layers.weights[..4].iter().sum::<u64>()
+                + card_kv_bytes_of_split(&inputs) / 2
+                + (inputs.card_weight_bytes() - layers.weights.iter().sum::<u64>());
+            let card = SplitCard::room(
+                four + 40 * MIB + crate::inference::split::hybrid::FORWARD_BUFFER_RESERVE_BYTES,
+            );
+            let on_card = |layers: &LayerBytes| match card_split(&inputs, layers, card) {
+                Some(split @ CardSplit::Layers { on_card, .. }) => (on_card, split),
+                other => panic!("{other:?}"),
+            };
+            let kept = LayerBytes {
+                token_table: 0,
+                ..layers.clone()
+            };
+            let ((more, split), (fewer, _)) = (on_card(&layers), on_card(&kept));
+            assert_eq!(more > fewer, !tied, "tied {tied}: {more} layers, {fewer}");
+            let segment = (0, 8);
+            let table_mb = layers.token_table / MIB;
+            let whole = p.estimate_gpu_footprint_mb(&model, Some(segment), KvCharge::Typical);
+            let all = CardSplit::Layers {
+                on_card: 8,
+                total: 8,
+            };
+            let charged = p.card_share_of_split_mb(&model, segment, all);
+            assert_eq!(charged, whole - table_mb, "tied {tied}");
+            let machine = p.machine_charge(&model, segment, false, Some(split), KvCharge::Typical);
+            assert_eq!(machine.beside_card_mb, layers.token_table.div_ceil(MIB));
+            let alone = p.machine_charge(&model, segment, false, None, KvCharge::Typical);
+            assert_eq!(alone.beside_card_mb, 0, "a model that fits keeps it there");
+            let _ = std::fs::remove_dir_all(&data_dir);
+        }
+    }
+
     /// **A split keeps the conversation it was placed for** (#831), once its
     /// worker has taken its own: Qwen2.5-14B Q4_K_M on an RTX 3070 (2026-12-30),
     /// a load that read 7,380 MB free, a layer more by the line alone. A question of
@@ -30793,6 +30906,7 @@ mod admission_tests {
             let layers = LayerBytes {
                 weights: alike(&moe),
                 machine_keeps_experts_of: 48,
+                token_table: 0,
                 drafter,
                 banks: vec![None; experts.len()],
                 experts,
@@ -30885,6 +30999,7 @@ mod admission_tests {
         let layers = |banks: Vec<Option<BankShape>>| LayerBytes {
             weights: alike(&moe),
             machine_keeps_experts_of: 48,
+            token_table: 0,
             drafter: 0,
             experts: vec![208 * MIB; 48],
             banks,
@@ -31003,6 +31118,7 @@ mod admission_tests {
         let layers = |experts: &[u64]| LayerBytes {
             weights: alike(&moe),
             machine_keeps_experts_of: experts.len(),
+            token_table: 0,
             drafter: 0,
             experts: experts.to_vec(),
             banks: vec![None; experts.len()],
@@ -31242,6 +31358,7 @@ mod admission_tests {
                 banks: thirty_b_a3b_banks(),
                 drafter: 0,
                 machine_keeps_experts_of,
+                token_table: 0,
                 run_place: crate::inference::split::hybrid::RunPlace::MiddleForGuessing,
             };
             expert_banks_for_card(&moe, &layers, card, None)
