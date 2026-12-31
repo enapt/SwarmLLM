@@ -33,6 +33,19 @@ at 20K attention takes 56% (#179's measurement). Moving only the products leaves
 With attention there too the ceiling at 8,000 tokens is llama.cpp's, roughly 400 on an M4. The products are the first
 step because they need the least that is new; attention is the step that matters to an agent's long prompt.
 
+**Step 1's answer (2026-12-31): the products first.** Where an ARM processor's prompt goes, Llama 3.2 3B Q4_K_M, 4 threads
+of a Neoverse N2, 512 tokens a forward, one binary, arms in turns (branch `bench/arm-profile`, run 52890882473):
+
+| prompt | two rows an instruction: tok/s, products, attention | one: tok/s, products, attention |
+|---|---|---|
+| 555 tokens | 76-82, 89%, 7% | 60, 92%, 5% |
+| 2,115 | 73.7, 77%, 20% | 57.0, 82%, 15% |
+| 8,095 | 46.3, 51%, 47% | 38.4, 59%, 39% |
+
+Above the 40% line at 8K, so the order stands. But with the products free, 8K would read at most twice as fast on such a chip:
+step 7 is worth as much there as step 4. llama.cpp's processor beside: 41 at 555 and 26 at 2,115; its 8K run did not end in
+the job's time.
+
 ## 2. What GitHub's Macs can tell us
 
 We have no Mac. `macos-15` runners are virtual M1s ("Apple Paravirtual device": families Apple5 and Mac2, one memory
@@ -77,7 +90,7 @@ the switch off by default.
 
 | # | Step | Stops if |
 |---|---|---|
-| 1 | Where a prompt's time goes on ARM with the new kernels, 512 and 8K tokens (`SWARMLLM_PROFILE=1`, `prefill_bench`, GitHub's Neoverse N2; then a Mac owner's figures of the released kernels) | products under 40% at 8K: go to attention first |
+| 1 | DONE 2026-12-31 (§ 1): where a prompt's time goes on ARM with the new kernels, 512 and 8K tokens (`SWARMLLM_PROFILE=1`, `prefill_bench`, GitHub's Neoverse N2; then a Mac owner's figures of the released kernels) | products under 40% at 8K: go to attention first |
 | 2 | The module: device, queue, a wait with a limit and its error read; off by default | |
 | 3 | Dequantize for Q4_K and Q6_K, bit-exact test on GitHub's Mac | |
 | 4 | The product, the aligned blocks, the branch | slower than the processor at 512 rows there |

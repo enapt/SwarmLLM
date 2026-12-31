@@ -2166,12 +2166,13 @@ failure to bind is no error), behind a look at everything that judges an address
 ### Speed on one computer
 
 #### #834 — A release waits up to two hours for an Apple Silicon Mac at GitHub, for one file
-`P2` · ci, release · **PARTIAL** (built, a rehearsal and a release owed) — 2026-12-31 · related: #557 · history: held up v0.3.360, .363 and .370 (100 minutes, five tries)
+`P2` · ci, release · **PARTIAL** (built and rehearsed, a release owed) — 2026-12-31 · related: #557 · history: held up v0.3.360, .363 and .370 (100 minutes, five tries)
 
 **Now:** the file is built on `macos-15-intel` (1 of 15 jobs lost there, 39 of 65 on `macos-15`; runner-images #15291), warmed by `cache-warm.yml`
-(45 min cold), and `mac-start.yml` starts that very file on Apple Silicon, named by its hash. `release.py` asks for the start once the file is up; only the publishing waits
-for it. Trial 52882901062: valid signature, started and answered on an M1.
-**Next:** a rehearsal with a warm cache (`release.yml`, `rehearsal: true`), its file started by hand (`mac-start.yml`), the Intel cell's minutes read; then the first release.
+(40-45 min cold), and `mac-start.yml` starts that very file on Apple Silicon, named by its hash. `release.py` asks for the start once the file is up; only the
+publishing waits for it. Trial 52882901062: valid signature, started and answered on an M1. Rehearsal 52896022799 (12-31, warm cache): 24.6 min, less than the
+Intel Mac's own file (28.8), all nine files in 29, and the Mac's started and answered (run 52899797223) under the draft's hash.
+**Next:** the first release cut this way; then close.
 **Keep:** nothing ships unstarted. When GitHub drops the Intel image (fall 2027) or finds its machines, the cell goes back to `macos-15` without `cross`.
 
 #### #833 — A small graphics card's split is placed without the room its worker takes later
@@ -4133,8 +4134,9 @@ in a flow or, since 2026-12-26, in rounds from one state kept a call (`docs/plan
 
 **Now:** a Mac's prompts are read on the processor; writing is as fast there as on its graphics (both wait for the same memory). Measured on
 GitHub's virtual M1 2026-12-28: a Metal product is right and 10x the processor's at 512 rows, 3x slower at one.
-**Next:** `docs/plans/apple_gpu.md`, step 1: where a prompt's time goes on ARM with the two-row kernels of 2026-12-28. Moving the matrix
-products alone is worth an estimated 1.45x at 512 tokens and 1.2x at 8,000 on an M4, attention with them several times.
+**Next:** `docs/plans/apple_gpu.md`, step 2 (the module, off by default). Step 1 answered 12-31 on a Neoverse N2: the matrix products are 89%
+of a 555-token prompt, 77% at 2,115 and 51% at 8,095, attention 7%, 20% and 47%, so the products go first and attention is worth as much for a
+long prompt. The products alone: an estimated 1.45x at 512 tokens and 1.2x at 8,000 on an M4, attention with them several times.
 **Keep:** a Metal failure is silent, so every product is checked and one miss turns it off for good (the plan, § 3); llama.cpp's own Metal
 beside our executor would only change what the dashboard says.
 
