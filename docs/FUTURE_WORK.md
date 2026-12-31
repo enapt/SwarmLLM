@@ -4028,8 +4028,8 @@ trees of guesses (its rows choose what they read by their place in the text); pi
 llama.cpp. Granite 4.2 runs; Qwen3-VL and Qwen2.5-VL run text only. `qwen3next` (Qwen3-Coder-Next 80B-A3B) and
 `glm4moe` (GLM-4.5-Air) have loaders but are refused until a real file's reply is checked against llama.cpp.
 `qwen4exp` (Qwen4, Qwen3.8-Flash-Next) is #788; `glm5-next` is held (no reference to port). `spark2_5` is a family, not a
-mapping. **Muse Glimmer 30B** (`muse-glimmer`) runs since 2026-12-27, its replies llama.cpp's on the real file (`docs/invariants/inference.md` § "Muse Glimmer"). **Inkling 2 Mini** (`inkling2`) has its loader since 2027-01-01 and chooses llama.cpp's words on the real
-file (same document § "Inkling 2"), but is refused until it is fast enough: 6.7 tok/s on an 8 GB card where llama.cpp writes 15-17 (a step is ~10,000 card launches). Other families much downloaded in December 2026 and
+mapping. **Muse Glimmer 30B** (`muse-glimmer`) runs since 2026-12-27, its replies llama.cpp's on the real file (`docs/invariants/inference.md` § "Muse Glimmer"). **Inkling 2 Mini** (`inkling2`) runs since 2027-01-01, whole on one computer: llama.cpp's words on the real
+file and 19 tok/s on an 8 GB card where llama.cpp writes 15-17 (same document § "Inkling 2"). A split of it waits for its residual streams to cross. Other families much downloaded in December 2026 and
 unknown here: DeepSeek-V4.1-Flash, NemoChonk.
 
 **Next:** One REAL qwen3next file's reply against llama.cpp (bartowski Q2_K 28.2 GB or larger, on two cards or swarm

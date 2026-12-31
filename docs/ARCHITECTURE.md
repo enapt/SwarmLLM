@@ -209,7 +209,7 @@ swarmllm/
 │                 linear scaling (#115 (1)); ARCH=gemma4: a shape per layer, V = K on
 │                 global layers, proportional RoPE, output scales (#115 (3)), MOE=1;
 │                 make_tiny_qwen3next_gguf.py / make_tiny_glm4moe_gguf.py /
-│                 make_tiny_gptoss_gguf.py / make_tiny_muse_glimmer_gguf.py / make_tiny_inkling2_gguf.py / make_tiny_qwen4exp_gguf.py / make_tiny_inkling2_gguf.py — random-weight files keeping each family's
+│                 make_tiny_gptoss_gguf.py / make_tiny_muse_glimmer_gguf.py / make_tiny_qwen4exp_gguf.py / make_tiny_inkling2_gguf.py — random-weight files keeping each family's
 │                 real ratios (#390), for the logits probe against llama.cpp master;
 │                 qwen2_exact_reference.py (Qwen2, Qwen2.5-VL text, Llama, Granite) /
 │                 glm4moe_exact_reference.py / gptoss_exact_reference.py — a float64
@@ -264,7 +264,8 @@ swarmllm/
 │                 bit-identical, its gates and q/k's L2 norm one launch each (NOT
 │                 bit-identical); tree_rank.cu — a
 │                 drafter's tree level ranked (log-sum-exp + top 8 a row) in two launches, NOT
-│                 bit-identical; clock_hold.cu — one block spinning 2 ms, so a card between a split's
+│                 bit-identical; inkling.cu — what Inkling 2 computes between its products
+│                 (`layers/inkling2/card.rs`), NOT bit-identical; clock_hold.cu — one block spinning 2 ms, so a card between a split's
 │                 forwards keeps its clocks (`inference::clock_hold`, #487). A NEW kernel goes here, not into
 │                 vendor/candle/candle-kernels — that copy exists for patches to upstream kernels and
 │                 for llama.cpp's MMQ, which is copied verbatim and must stay so)
@@ -3288,7 +3289,7 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
 - Cross-component calls: `App.componentName.method()`. Shared state: `App.state.*`. Utilities: `App.utils.*`.
 
 ### Frontend Features
-- **i18n**: 1620 translation keys (1622 entries per locale incl. `_lang` + `_dir`) across 21 languages (en, es, fr, de, pt, it, nl, ru, zh, ja, ko, ar, tr, pl, sv, th, hi, vi, id, uk, cs). Auto-detects browser language. `I18n.t()` + `data-i18n` DOM attributes. Interpolation via `{variable}` placeholders. Fallback chain: current language → English → raw key. "Continue in English" UX for non-English users who prefer English.
+- **i18n**: 1623 translation keys (1625 entries per locale incl. `_lang` + `_dir`) across 21 languages (en, es, fr, de, pt, it, nl, ru, zh, ja, ko, ar, tr, pl, sv, th, hi, vi, id, uk, cs). Auto-detects browser language. `I18n.t()` + `data-i18n` DOM attributes. Interpolation via `{variable}` placeholders. Fallback chain: current language → English → raw key. "Continue in English" UX for non-English users who prefer English.
 - **Theme**: Light / Dark / System toggle. `[data-theme="light"]` CSS overrides. Persisted in localStorage.
 - **Swarm background**: animated canvas flocking network behind the dashboard (`frontend/js/neural-bg.js`). Up to 90 boids (scaled by viewport area) with connecting links, feeler tendrils, gentle drift and mouse repulsion/glow. State-reactive colouring: blue (idle) → cyan (active inference) → red-orange (unhealthy/disconnected); peer count boosts vibrancy and active requests trigger firing pulses.
   **It is the one thing on the page with an ongoing power cost, so it is bounded at four levels.** It advances at 30 Hz rather than the browser's 60 while the pointer is in play; drops to 10 Hz once the pointer has been still for 4 s, which is the ordinary state of a dashboard left open; drops to 8 Hz whenever `state.active > 0` (this page is usually open on the machine running the node, so the decoration yields to the real work — the slowest applicable rate wins); and stops entirely when the tab is hidden. Users can switch it off in Settings (`App.SWARM_ANIM_KEY`), and it defaults to OFF where the device reports `prefers-reduced-motion: reduce` — a canvas loop is invisible to the CSS media query that honours that everywhere else on the page. Turning it off cancels the frame loop rather than hiding the canvas, since a hidden animation costs what a visible one does.
@@ -3681,7 +3682,7 @@ What the release workflow builds (`.github/workflows/release.yml`), checked 2026
 | Platform | Priority | Release assets | GPU Support |
 |---|---|---|---|
 | Linux x86_64 | P0 | `-linux-x86_64` (+ `-baseline`), `-linux-x86_64-cuda`, both also as `.AppImage` | CUDA, NVIDIA only (`--features cuda`: candle + llama.cpp). No ROCm build exists |
-| macOS aarch64 | P1 | `-macos-aarch64` | **None — inference runs on the processor.** No Metal backend is compiled (`docs/FUTURE_WORK.md` #1) |
+| macOS aarch64 | P1 | `-macos-aarch64` | From the M1 on its graphics read prompts (`inference::apple_graphics`, Metal; on by default, checked against the processor, `docs/plans/apple_gpu.md`); the processor writes the reply |
 | macOS x86_64 | P2 | `-macos-x86_64` (x86-64-v3, no `-baseline`), built on `macos-15-intel`, GitHub's last Intel image (to fall 2027) | None — processor only (FUTURE_WORK #557) |
 | Windows x86_64 | P1 | `-windows-x86_64.exe` (+ `-baseline`), `-windows-x86_64-gpu.exe` | `--features windows-gpu`: Vulkan for llama.cpp's whole-file path (all vendors) + CUDA (candle, NVIDIA) for split inference |
 | Linux aarch64 | — | not built | build from source; CPU only |

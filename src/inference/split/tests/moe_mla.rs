@@ -48,6 +48,11 @@ fn a_family_no_real_file_loads_is_recognised_but_not_offered() {
     assert_eq!(qwen4, ModelArch::Qwen4);
     assert!(qwen4.is_supported());
     assert!(ModelArch::supported_list().contains(&"qwen4exp"));
+    // And Inkling 2, looped or not, its real Mini checked on 2027-01-01.
+    for name in ["inkling2", "inkling2_loop"] {
+        assert_eq!(ModelArch::from_gguf_arch(name), ModelArch::Inkling2);
+        assert!(ModelArch::supported_list().contains(&name));
+    }
     // Qwen 3.5's MoE was refused the same way until checked (#228 (1)); the
     // list must carry it now that the predicate admits it.
     assert!(ModelArch::supported_list().contains(&"qwen35moe"));

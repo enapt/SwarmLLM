@@ -2747,6 +2747,10 @@ mod cuda {
                 crate::inference::layers::DELTA_RULE_PTX,
             ),
             (
+                "a test's glue",
+                crate::inference::layers::inkling2::card::PTX,
+            ),
+            (
                 "a test's cache",
                 crate::inference::split::kv_write::KV_APPEND_PTX,
             ),

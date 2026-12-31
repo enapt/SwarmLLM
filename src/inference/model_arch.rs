@@ -87,8 +87,7 @@ pub enum ModelArch {
     /// `inkling2-loop.cpp`): experts in every layer, each layer reading a mix of
     /// residual blocks, positions told by a learned bias in place of a rotation,
     /// short convolutions behind the keys, the values and both halves' outputs
-    /// (`layers::inkling2`, #390). Runs whole on one computer. Refused until a
-    /// real file's reply is checked ([`Self::is_supported`]).
+    /// (`layers::inkling2`, #390). Runs whole on one computer.
     Inkling2,
     /// Architecture not recognized — falls back to Llama-like behavior
     Unknown(String),
@@ -297,6 +296,11 @@ impl ModelArch {
     /// **Qwen4 passed its own too** (#788, 2026-12-28): the real 35B-A3B at
     /// Q2_K stands as near llama.cpp as llama.cpp does to itself, on a short
     /// text and on one past the 2,048 positions its attention chooses from.
+    ///
+    /// **Inkling 2 passed its own** (2027-01-01): along llama.cpp's greedy
+    /// replies to two prompts the real Mini at Q2_K chose its next word at
+    /// every one of 96 places on the card, 95 on the processor (a tie), and it
+    /// writes there faster than llama.cpp.
     pub fn is_supported(&self) -> bool {
         !matches!(
             self,
@@ -307,10 +311,7 @@ impl ModelArch {
     /// A family whose loader matched llama.cpp on test files only — see
     /// [`Self::is_supported`].
     fn awaits_a_real_check(&self) -> bool {
-        matches!(
-            self,
-            ModelArch::Qwen3Next | ModelArch::Glm4Moe | ModelArch::Inkling2
-        )
+        matches!(self, ModelArch::Qwen3Next | ModelArch::Glm4Moe)
     }
 
     /// Every architecture this build knows by name, `Unknown` aside — what
@@ -393,6 +394,8 @@ impl ModelArch {
             "gpt-oss",
             "muse-glimmer",
             "qwen4exp",
+            "inkling2",
+            "inkling2_loop",
         ]
     }
 

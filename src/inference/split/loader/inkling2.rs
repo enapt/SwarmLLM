@@ -149,6 +149,13 @@ pub(super) fn read_runs<R: Read + Seek>(
             log_alpha: number("attention.log_scale_alpha")?,
             eps,
         };
+        // Not a clip: the card's kernel reads none as "leave them as they are".
+        if !(figures.qk_clip > 0.0 && figures.relative_clip > 0.0) {
+            return Err(SwarmError::Internal(format!(
+                "inkling2: clips of {} and {}",
+                figures.qk_clip, figures.relative_clip
+            )));
+        }
         if shape.n_kv_head == 0 || !n_head.is_multiple_of(shape.n_kv_head) {
             return Err(SwarmError::Internal(format!(
                 "{prefix}: {n_head} query heads over {} of keys and values",

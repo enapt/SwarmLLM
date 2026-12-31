@@ -21,8 +21,8 @@
 //!   weights, each with its own cache.
 //!
 //! On the processor the glue between the products runs over plain rows, on a
-//! card as candle's ops; `the_processors_rows_are_the_composed_ops` holds the
-//! two together.
+//! card as kernels of its own ([`card`]); `the_processors_rows_are_the_composed_ops`
+//! and `the_cards_kernels_are_the_composed_ops` hold both to candle's ops.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -39,6 +39,9 @@ use crate::inference::decode_attn::{axpy, dot, kv_planes};
 use crate::inference::fast_math::{exp_inplace, tanh_inplace};
 use crate::inference::residual_norm::RmsNorm;
 use crate::inference::split::kv_cache::{window_kept, CacheLayout, LayerKv};
+
+#[cfg(feature = "candle-cuda")]
+pub(crate) mod card;
 
 /// What the norm of a residual stream adds under its root, in [`mix`] and
 /// [`Control`] (llama.cpp's `1e-6f` there, whatever the file's epsilon is).
@@ -226,6 +229,12 @@ pub(crate) struct Control {
 
 impl Control {
     fn fold_in(&self, now: &Tensor, message: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "candle-cuda")]
+        if card::takes(now) {
+            let read = self.down.forward(&card::pair(now, message)?)?;
+            let (forget, gain) = (self.forget.forward(&read)?, self.gain.forward(&read)?);
+            return card::fold(now, message, &forget, &gain);
+        }
         let width = now.dim(D::Minus1)?;
         let both = [
             unit_rms(now, width, STREAM_EPS)?,
@@ -356,11 +365,12 @@ impl Run {
         let mut past = Past::begin(
             state,
             step.index_pos,
+            rows,
             (self.kept_channels(width), w.figures.taps),
             now.device(),
         )?;
         carried.follow(now.device())?;
-        let now = carried.begin(&self.place, now)?;
+        let now = carried.begin(&self.place, now)?.contiguous()?;
         let messages = match (&w.messages, &carried.bank) {
             _ if !self.place.reads_messages => None,
             (Some(own), Some((bank, last))) => Some((own, mix(bank, last, &own.asks)?)),
@@ -472,23 +482,34 @@ impl Weights {
                 .map(|past_floor| 1.0 + f.log_alpha * past_floor.max(1.0).ln())
                 .collect();
             let sharper = (self.window.is_none()).then_some(&sharper[..]);
+            #[cfg(feature = "candle-cuda")]
+            let sized = if card::takes(&q) {
+                Some(self.sized_on_the_card([&q, &relative, &k, &v], step.index_pos)?)
+            } else {
+                None
+            };
+            #[cfg(not(feature = "candle-cuda"))]
+            let sized: Option<(Tensor, Tensor, Tensor, Tensor)> = None;
             let heads_first = |x: Tensor| {
                 x.reshape((1, rows, f.n_kv_head, f.head_dim))?
                     .transpose(1, 2)?
                     .contiguous()
             };
-            (
-                clip(&q, f.head_dim, f.qk_clip, Some(&self.q_clip), sharper)?,
-                clip(
-                    &relative,
-                    f.relative,
-                    f.relative_clip,
-                    Some(&self.relative_clip),
-                    sharper,
-                )?,
-                heads_first(clip(&k, f.head_dim, f.qk_clip, None, None)?)?,
-                heads_first(unit_rms(&v, f.head_dim, f.eps)?)?,
-            )
+            match sized {
+                Some(sized) => sized,
+                None => (
+                    clip(&q, f.head_dim, f.qk_clip, Some(&self.q_clip), sharper)?,
+                    clip(
+                        &relative,
+                        f.relative,
+                        f.relative_clip,
+                        Some(&self.relative_clip),
+                        sharper,
+                    )?,
+                    heads_first(clip(&k, f.head_dim, f.qk_clip, None, None)?)?,
+                    heads_first(unit_rms(&v, f.head_dim, f.eps)?)?,
+                ),
+            }
         });
         let storage = self.cache_layout_on(k.device()).storage;
         let (k, v) = timed!(
@@ -506,23 +527,53 @@ impl Weights {
         );
         let y = timed!(
             Stage::AttnCore,
-            self.attend(&q, (&k, &v), &relative, &sinks, step.index_pos)?
+            self.attend(&q, (&k, &v), &relative, &sinks, &gate, step.index_pos)?
         );
         timed!(Stage::AttnOut, {
-            let y = self.output.forward(&gated(&y, &gate)?)?;
+            let y = self.output.forward(&y)?;
             past.convolve(&y, &self.output_conv, None)
         })
     }
 
-    /// Each row's attention over the keys held: `q` `[1, rows, heads ·
-    /// head_dim]`, `k` and `v` `[1, kv heads, held, head_dim]` as the cache
-    /// keeps them, ending at the last row's position.
+    /// The queries, the distance questions, the keys and the values brought to
+    /// size on a card, a launch each: as [`Self::attention`] composes them.
+    #[cfg(feature = "candle-cuda")]
+    fn sized_on_the_card(
+        &self,
+        [q, relative, k, v]: [&Tensor; 4],
+        index_pos: usize,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        use card::{heads, Size};
+        let f = &self.figures;
+        let sharper = (self.window.is_none() && f.log_alpha != 0.0).then_some((
+            index_pos,
+            f.log_floor,
+            f.log_alpha,
+        ));
+        let clipped = |most, weight| Size::Clipped(most, Some(weight), sharper);
+        Ok((
+            heads(q, f.head_dim, clipped(f.qk_clip, &self.q_clip), false)?,
+            heads(
+                relative,
+                f.relative,
+                clipped(f.relative_clip, &self.relative_clip),
+                false,
+            )?,
+            heads(k, f.head_dim, Size::Clipped(f.qk_clip, None, None), true)?,
+            heads(v, f.head_dim, Size::Unit(f.eps), true)?,
+        ))
+    }
+
+    /// Each row's attention over the keys held, gated: `q` and `gate` `[1,
+    /// rows, heads · head_dim]`, `k` and `v` `[1, kv heads, held, head_dim]` as
+    /// the cache keeps them, ending at the last row's position.
     fn attend(
         &self,
         q: &Tensor,
         (k, v): (&Tensor, &Tensor),
         relative: &Tensor,
         sinks: &Tensor,
+        gate: &Tensor,
         index_pos: usize,
     ) -> Result<Tensor> {
         let held = k.dim(2)?;
@@ -536,11 +587,27 @@ impl Weights {
                  still holds"
             );
         }
-        if on_the_processor(q) {
-            self.attend_by_rows(q, (k, v), relative, sinks, index_pos, held_from)
-        } else {
-            self.attend_composed(q, (k, v), relative, sinks, index_pos, held_from)
+        #[cfg(feature = "candle-cuda")]
+        if card::takes(q) {
+            let asked = card::Asked {
+                q,
+                relative,
+                sinks,
+                gate,
+                distances: &self.distances.device,
+                window: self.window,
+                index_pos,
+            };
+            if let Some(y) = card::attend(&asked, (k, v), self.figures.n_head)? {
+                return Ok(y);
+            }
         }
+        let y = if on_the_processor(q) {
+            self.attend_by_rows(q, (k, v), relative, sinks, index_pos, held_from)?
+        } else {
+            self.attend_composed(q, (k, v), relative, sinks, index_pos, held_from)?
+        };
+        gated(&y, gate)
     }
 
     /// [`Self::attend`] on the processor: the one arithmetic every attention
@@ -826,6 +893,9 @@ struct Past<'a> {
     /// The next convolution's first channel.
     channel: usize,
     index_pos: usize,
+    /// Where a card's kernel leaves the next window and these inputs itself.
+    #[cfg(feature = "candle-cuda")]
+    left: Option<card::Left>,
 }
 
 impl<'a> Past<'a> {
@@ -834,6 +904,7 @@ impl<'a> Past<'a> {
     fn begin(
         state: &'a mut Option<SsmState>,
         index_pos: usize,
+        rows: usize,
         (channels, taps): (usize, usize),
         device: &Device,
     ) -> Result<Self> {
@@ -857,8 +928,17 @@ impl<'a> Past<'a> {
             ),
         }
         let held = state.as_ref().expect("set above");
+        let window = held.current().conv_state.contiguous()?;
+        #[cfg(feature = "candle-cuda")]
+        let left = card::takes(&window)
+            .then(|| card::Left::after(&window, rows, Self::keeps(rows)))
+            .transpose()?;
+        #[cfg(not(feature = "candle-cuda"))]
+        let _ = rows;
         Ok(Self {
-            window: held.current().conv_state.clone(),
+            #[cfg(feature = "candle-cuda")]
+            left,
+            window,
             state,
             inputs: Vec::with_capacity(4),
             channel: 0,
@@ -866,9 +946,21 @@ impl<'a> Past<'a> {
         })
     }
 
+    /// Does a step of `rows` keep its inputs for a rewind into it
+    /// (`SsmState::keep_rows`, which one row has no use for)?
+    fn keeps(rows: usize) -> bool {
+        (2..=SsmState::MOST_ROWS_KEPT).contains(&rows)
+    }
+
     /// `x` through the next convolution, over its own part of the window.
     fn convolve(&mut self, x: &Tensor, taps: &Taps, by_row: Option<&Tensor>) -> Result<Tensor> {
         let channels = x.dim(D::Minus1)?;
+        #[cfg(feature = "candle-cuda")]
+        if let Some(left) = &self.left {
+            let first = self.channel;
+            self.channel += channels;
+            return card::convolve(&x.contiguous()?, (&self.window, first), taps, by_row, left);
+        }
         let window = self
             .window
             .narrow(1, self.channel, channels)?
@@ -883,26 +975,36 @@ impl<'a> Past<'a> {
         if channels != self.channel {
             candle_core::bail!("{} of {channels} channels read", self.channel);
         }
-        // A step a rewind may go back into keeps every row, a prompt's last
-        // ones suffice (`SsmState::keep_rows`).
-        let whole = rows <= SsmState::MOST_ROWS_KEPT;
-        let from = if whole { 0 } else { rows.saturating_sub(kept) };
-        let last: Vec<Tensor> = self
-            .inputs
-            .iter()
-            .map(|x| x.narrow(1, from, rows - from))
-            .collect::<Result<_>>()?;
-        let mixed = Tensor::cat(&last, 2)?.contiguous()?; // [1, rows, channels]
-        let held = mixed.dim(1)?;
-        let conv_state = Tensor::cat(&[&self.window, &mixed.transpose(1, 2)?.contiguous()?], 2)?
-            .narrow(2, held, kept)?
-            .contiguous()?;
+        #[cfg(feature = "candle-cuda")]
+        let left = self.left.map(|left| (left.window, left.inputs));
+        #[cfg(not(feature = "candle-cuda"))]
+        let left: Option<(Tensor, Option<Tensor>)> = None;
+        let (conv_state, mixed) = match left {
+            Some(left) => left,
+            None => {
+                // A step a rewind may go back into keeps every row, a prompt's
+                // last ones suffice.
+                let whole = rows <= SsmState::MOST_ROWS_KEPT;
+                let from = if whole { 0 } else { rows.saturating_sub(kept) };
+                let last: Vec<Tensor> = self
+                    .inputs
+                    .iter()
+                    .map(|x| x.narrow(1, from, rows - from))
+                    .collect::<Result<_>>()?;
+                let mixed = Tensor::cat(&last, 2)?.contiguous()?; // [1, rows, channels]
+                let held = mixed.dim(1)?;
+                let next = Tensor::cat(&[&self.window, &mixed.transpose(1, 2)?.contiguous()?], 2)?
+                    .narrow(2, held, kept)?
+                    .contiguous()?;
+                (next, Self::keeps(rows).then_some(mixed))
+            }
+        };
         let state = self.state.as_mut().expect("made as the run began");
         let recurrent_state = state.current().recurrent_state.clone();
         // Never into the buffers the step before read: nothing here is
         // recorded, so no address has to stay.
         state.take_spare();
-        if whole {
+        if let Some(mixed) = mixed {
             let none = mixed.narrow(2, 0, 1)?.contiguous()?;
             let rows = SsmRows {
                 mixed,
@@ -1001,6 +1103,12 @@ fn mix(ended: &[Tensor], now: &Tensor, asks: &Tensor) -> Result<Vec<Tensor>> {
     let (_, rows, _) = now.dims3()?;
     let count = ended.len() + 1;
     let scale = 1.0 / (width as f32).sqrt();
+    #[cfg(feature = "candle-cuda")]
+    if card::takes(now) {
+        if let Some(mixed) = card::mix(ended, now, asks)? {
+            return Ok(mixed);
+        }
+    }
     if !on_the_processor(now) {
         let streams: Vec<&Tensor> = ended.iter().chain([now]).collect();
         let streams = Tensor::stack(&streams, 2)?;
@@ -1134,7 +1242,7 @@ fn on_the_processor(t: &Tensor) -> bool {
     t.device().is_cpu() && !composed_only()
 }
 
-/// The tests' second arm: candle's ops on the processor too.
+/// The tests' second arm: candle's ops, on the processor and on a card.
 fn composed_only() -> bool {
     #[cfg(test)]
     return tests::COMPOSED.with(std::cell::Cell::get);
@@ -1250,7 +1358,7 @@ mod tests {
     }
 
     /// Values with no pattern a wrong index could hide behind.
-    struct Made(u64);
+    struct Made(u64, Device);
 
     impl Made {
         fn values(&mut self, count: usize, size: f32) -> Vec<f32> {
@@ -1268,7 +1376,7 @@ mod tests {
         fn tensor<S: Into<candle_core::Shape>>(&mut self, shape: S, size: f32) -> Tensor {
             let shape = shape.into();
             let values = self.values(shape.elem_count(), size);
-            Tensor::from_vec(values, shape, &Device::Cpu).unwrap()
+            Tensor::from_vec(values, shape, &self.1).unwrap()
         }
 
         fn matrix(&mut self, from: usize, to: usize) -> QMatMul {
@@ -1350,12 +1458,16 @@ mod tests {
 
     /// Eight layers in blocks of two, the middle four run three times.
     fn model(head_dim: usize) -> Vec<Run> {
+        model_on(head_dim, &Device::Cpu)
+    }
+
+    fn model_on(head_dim: usize, device: &Device) -> Vec<Run> {
         let round = Loop {
             start: 2,
             end: 6,
             count: 3,
         };
-        let mut made = Made(41);
+        let mut made = Made(41, device.clone());
         let layers: Vec<_> = (0..8)
             .map(|layer| made.layer(figures(head_dim), layer, (2..6).contains(&layer)))
             .collect();
@@ -1467,15 +1579,43 @@ mod tests {
     #[test]
     fn the_processors_rows_are_the_composed_ops() {
         for (head_dim, most) in KEPT {
-            let apart = composed_ops_apart_from_rows(&model(head_dim));
+            let apart = composed_ops_apart(&model(head_dim), &Device::Cpu, &A_CONVERSATION);
             assert!(apart < most, "heads of {head_dim}: {apart} apart");
         }
     }
 
-    fn composed_ops_apart_from_rows(model: &[Run]) -> f32 {
-        let rows = 61;
-        let x = Made(7).tensor((1, rows, WIDTH), 1.0);
-        let cuts = [0, 40, 41, 42, 47, rows];
+    /// **A card's kernels are the composed ops too**, for the same prompt,
+    /// words and check, and a rewind into a check finds the rows they kept. Then
+    /// past a kernel's block of 256 threads: more keys held than that, wider
+    /// keys, and a conversation past what the cache holds, whose oldest keys
+    /// are gone.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn the_cards_kernels_are_the_composed_ops() {
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("SKIPPED: no card");
+            return;
+        };
+        for (head_dim, most) in KEPT.into_iter().chain([(160, 2e-3)]) {
+            let model = model_on(head_dim, &card);
+            let apart = composed_ops_apart(&model, &card, &A_CONVERSATION);
+            let long = [0, 330, 331, 505, 506, 511, 517, 518, 560];
+            let long = composed_ops_apart(&model, &card, &long);
+            let pieces = pieces_apart_from_the_whole(&model, &card);
+            eprintln!("heads of {head_dim}: {apart:e}, {long:e} apart, {pieces:e} in pieces");
+            assert!(apart < most, "heads of {head_dim}: {apart} apart");
+            assert!(long < most, "heads of {head_dim}: {long} apart, long");
+            assert!(pieces < most, "heads of {head_dim}: {pieces} in pieces");
+        }
+    }
+
+    /// Where a prompt, a few words, a check and the rest of it begin and end.
+    const A_CONVERSATION: [usize; 6] = [0, 40, 41, 42, 47, 61];
+
+    fn composed_ops_apart(model: &[Run], device: &Device, cuts: &[usize]) -> f32 {
+        let rows = cuts[cuts.len() - 1];
+        let x = Made(7, device.clone()).tensor((1, rows, WIDTH), 1.0);
         let whole = whole(model, &x);
         let mut kept = [Kept::new(model.len()), Kept::new(model.len())];
         let mut most = 0f32;
@@ -1498,14 +1638,14 @@ mod tests {
     #[test]
     fn a_row_answers_alike_whatever_forward_it_is_in() {
         for (head_dim, most) in KEPT {
-            let apart = pieces_apart_from_the_whole(&model(head_dim));
+            let apart = pieces_apart_from_the_whole(&model(head_dim), &Device::Cpu);
             assert!(apart < most, "heads of {head_dim}: {apart} apart");
         }
     }
 
-    fn pieces_apart_from_the_whole(model: &[Run]) -> f32 {
+    fn pieces_apart_from_the_whole(model: &[Run], device: &Device) -> f32 {
         let rows = 33;
-        let x = Made(9).tensor((1, rows, WIDTH), 1.0);
+        let x = Made(9, device.clone()).tensor((1, rows, WIDTH), 1.0);
         let whole = whole(model, &x);
         let mut kept = Kept::new(model.len());
         let mut most = 0f32;
@@ -1538,7 +1678,7 @@ mod tests {
         let (head_dim, most) = KEPT[0];
         let model = model(head_dim);
         let (from, rows) = (attn_rows::CHUNK - 11, attn_rows::CHUNK + 9);
-        let x = Made(11).tensor((1, rows, WIDTH), 1.0);
+        let x = Made(11, Device::Cpu).tensor((1, rows, WIDTH), 1.0);
         let mut kept = Kept::new(model.len());
         for (at, (read, answer)) in whole(&model, &x).iter().enumerate() {
             kept.run(&model, at, &mut read.part(0, from), 0);
