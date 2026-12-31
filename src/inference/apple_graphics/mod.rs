@@ -48,6 +48,10 @@ const ASKED: &str = "SWARMLLM_APPLE_GRAPHICS";
 /// The fewest rows ever sent there: below a tile of them no chip gains.
 const FEWEST_ROWS: usize = 32;
 
+/// Measurement only: leave the graphics open and unasked, and count what they did.
+pub static LEFT_ASIDE: AtomicBool = AtomicBool::new(false);
+pub static DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Why the graphics did not answer. Each is a reason to do the product on the
 /// processor, and to ask them no more.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -237,7 +241,7 @@ impl<M: Multiplier> Graphics<M> {
         ws: &[&QMatMul],
         here: impl FnOnce() -> CandleResult<Vec<Tensor>>,
     ) -> CandleResult<Vec<Tensor>> {
-        if self.off.load(Ordering::Relaxed) {
+        if self.off.load(Ordering::Relaxed) || LEFT_ASIDE.load(Ordering::Relaxed) {
             return here();
         }
         let Some((weights, kind, rows)) = self.asked(xs, ws) else {
@@ -261,6 +265,7 @@ impl<M: Multiplier> Graphics<M> {
         match self.there(xs, &weights, rows) {
             Ok((out, took)) => {
                 note(GRAPHICS, took);
+                DONE.fetch_add(1, Ordering::Relaxed);
                 Ok(out)
             }
             Err(Asked::Tensor(e)) => Err(e),
