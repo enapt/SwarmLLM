@@ -1,0 +1,78 @@
+# Whole prompts on GitHub's Macs: read by the processor (0), with the graphics doing its products (products) and its attention
+# besides (both). docs/plans/apple_gpu.md. On the bench branch only.
+name: Mac graphics whole prompts
+on:
+  push:
+    branches: [bench/mac-whole]
+permissions:
+  contents: read
+  actions: read
+env:
+  CARGO_TERM_COLOR: always # part of the cache's key, as in release.yml
+  RUSTFLAGS: ""
+jobs:
+  build:
+    # As release.yml builds the Mac's file, over that job's cache of the dependencies, which it only reads: the space for
+    # caches is full, and a new one would push out a release's.
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: "1.101.0" # = rust-toolchain.toml
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-aarch64-apple-darwin--gpuarch4
+          save-if: false
+      - run: cargo build --locked --release --target aarch64-apple-darwin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program
+          path: target/aarch64-apple-darwin/release/swarmllm
+          retention-days: 3
+  chip:
+    # the kernels' own tests, beside the build
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: "1.101.0" # = rust-toolchain.toml
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: macos-15-v3
+          cache-bin: false
+          save-if: false
+      - run: cargo test --locked --lib -- apple_graphics prefill_attn --nocapture
+  prompts:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { model: Llama-3.2-3B-Instruct, repeat: 50, order: "0 products both" }
+          - { model: Llama-3.2-3B-Instruct, repeat: 50, order: "both products 0" }
+          - { model: Llama-3.2-3B-Instruct, repeat: 170, order: "both 0 products" }
+          - { model: gemma-2-2b-it, repeat: 80, order: "0 both products" }
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n program && chmod +x swarmllm
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: sysctl -n machdep.cpu.brand_string hw.physicalcpu hw.memsize
+      - run: curl -sfL --retry 3 -o m.gguf "https://huggingface.co/bartowski/${{ matrix.model }}-GGUF/resolve/main/${{ matrix.model }}-Q4_K_M.gguf"
+      - name: Read it each way
+        run: |
+          P=$(python3 -c "print(' '.join(f'On day {i} the harbour town woke slowly while {i*7} fishing boats came home and the baker sold {i*3} loaves.' for i in range(${{ matrix.repeat }})) + ' Write a long story about this town.')")
+          for way in ${{ matrix.order }}; do
+            case $way in 0) G=0; A=1;; products) G=any; A=0;; both) G=any; A=1;; esac
+            echo "== $way"
+            SWARMLLM_APPLE_GRAPHICS=$G SWARMLLM_APPLE_ATTENTION=$A ./swarmllm -d "$PWD/data" --gpu-layers 0 -m m.gguf test-split --prompt-chunk 512 --max-tokens 24 --prompt "$P" > out.txt 2> err.txt || { tail -20 out.txt err.txt; exit 1; }
+            grep -aE '^(Prompt:|Generated:|Decode)|tok/s|tokens a second' out.txt | cut -c1-260
+            grep -ahE 'raphics' out.txt err.txt | cut -c1-200 | head -4 || true
+          done

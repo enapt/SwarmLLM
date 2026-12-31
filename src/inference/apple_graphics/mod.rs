@@ -36,6 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+pub(crate) mod attention;
 #[cfg(target_os = "macos")]
 mod metal;
 
@@ -218,6 +219,8 @@ pub(crate) struct Graphics<M: Multiplier> {
     chip: Mutex<M>,
     off: AtomicBool,
     times: Mutex<HashMap<AKind, Times>>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    attention: attention::Attention,
 }
 
 impl<M: Multiplier> Graphics<M> {
@@ -226,6 +229,7 @@ impl<M: Multiplier> Graphics<M> {
             chip: Mutex::new(chip),
             off: AtomicBool::new(false),
             times: Mutex::default(),
+            attention: attention::Attention::default(),
         }
     }
 
@@ -475,6 +479,30 @@ pub(crate) fn products(
     match OURS.get() {
         Some(Some(graphics)) => graphics.products(xs, ws, here),
         _ => here(),
+    }
+}
+
+/// Are this Mac's graphics open to this process? Asked before a question is put together for [`attention`].
+#[cfg(target_os = "macos")]
+pub(crate) fn open_here() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // `SWARMLLM_APPLE_ATTENTION=0` leaves the graphics the products alone, for A/B inside one binary.
+    matches!(OURS.get(), Some(Some(_)))
+        && *ON.get_or_init(|| std::env::var("SWARMLLM_APPLE_ATTENTION").as_deref() != Ok("0"))
+}
+
+/// A prompt chunk's attention, where this Mac's graphics are open, faster at it and right.
+#[cfg(target_os = "macos")]
+pub(crate) fn attention(asked: &attention::Asked<'_>) -> Option<Vec<f32>> {
+    let graphics = OURS.get()?.as_ref()?;
+    graphics.attention.there(&graphics.chip, asked)
+}
+
+/// The processor did what [`attention`] left to it, in `took`.
+#[cfg(target_os = "macos")]
+pub(crate) fn attention_took_here(asked: &attention::Asked<'_>, took: Duration) {
+    if let Some(Some(graphics)) = OURS.get() {
+        graphics.attention.by_the_processor(asked, took);
     }
 }
 

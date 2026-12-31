@@ -224,6 +224,37 @@ pub fn gqa_prefill_attention_cpu(
         return Ok(None);
     };
 
+    // On a Mac that was asked to, a prompt chunk's attention is its graphics' where they are faster at it, checked as it
+    // comes back (`inference::apple_graphics`); this kernel's own time is what they are held against.
+    #[cfg(target_os = "macos")]
+    let of_the_graphics = (b == 1 && crate::inference::apple_graphics::open_here())
+        .then(|| {
+            crate::inference::apple_graphics::attention::Asked::of(
+                &qv,
+                [n_head, n_kv_head, q_len, s_len, d],
+                &kp,
+                &vp,
+                &seen,
+                mask_of,
+                scale,
+                softcap,
+                sinks,
+            )
+        })
+        .flatten();
+    #[cfg(target_os = "macos")]
+    if let Some(asked) = &of_the_graphics {
+        if let Some(out) = crate::inference::apple_graphics::attention(asked) {
+            return Ok(Some(Tensor::from_vec(
+                out,
+                (b, n_head, q_len, d),
+                &Device::Cpu,
+            )?));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let began = std::time::Instant::now();
+
     // A layer's sinks (gpt-oss): one per query head — group g's row
     // `rep * q_len + i` is head `g * n_rep + rep` — folded in after the keys
     // (`attn_rows::fold_sink`).
@@ -377,6 +408,10 @@ pub fn gqa_prefill_attention_cpu(
             }
             finish(t, &mut acc, o);
         });
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(asked) = &of_the_graphics {
+        crate::inference::apple_graphics::attention_took_here(asked, began.elapsed());
     }
 
     Ok(Some(Tensor::from_vec(

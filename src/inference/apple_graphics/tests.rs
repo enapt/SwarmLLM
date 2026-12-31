@@ -410,3 +410,287 @@ fn a_macs_graphics_multiply_right() {
         "the graphics did not do their turns"
     );
 }
+
+// ---- a prompt's attention (`attention.rs`). Prior art: ggml-metal's `kernel_flash_attn_ext`, which checks no answer.
+
+use super::attention::{Asked as Question, Attends, Attention};
+use crate::inference::attn_rows;
+use crate::inference::decode_attn::{kv_planes, q8_cache_of};
+
+/// What a chip answers wrongly about a chunk's attention.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Slip {
+    Nothing,
+    /// One threadgroup, 32 rows of one head, never written: the mark of it is still there.
+    AThreadgroupLeftOut,
+    /// One threadgroup keeps an earlier chunk's answer, plausible numbers all.
+    AThreadgroupsOldAnswer,
+    /// The keys and values read one position further on.
+    AKeyShifted,
+    /// The last tile of keys left out.
+    TheLastKeysLeftOut,
+    /// One row of one head wrong.
+    ARow,
+    NotANumber,
+    Infinite,
+    SaidSo,
+    NoEnd,
+}
+
+struct FakeAttention {
+    slip: Slip,
+    kept: Vec<f32>,
+    asked: usize,
+}
+
+/// Row `row` of head `head` in 64-bit arithmetic, over the keys `seen` moved on by `shift`.
+fn exact_row(
+    a: &Question<'_>,
+    head: usize,
+    row: usize,
+    seen: std::ops::Range<usize>,
+    shift: usize,
+) -> Vec<f32> {
+    let bytes = attn_rows::q8_row_len(a.d);
+    let values = |plane: &[u8], apart: usize, key: usize| {
+        let at = head / a.a_group * apart + ((key + shift) % a.keys) * bytes;
+        let mut out = vec![0f32; a.d];
+        attn_rows::q8_row_values(&plane[at..at + bytes], &mut out);
+        out
+    };
+    let q = &a.q[(head * a.rows + row) * a.d..][..a.d];
+    let scores: Vec<f64> = seen
+        .clone()
+        .map(|j| {
+            let k = values(a.k, a.k_head, j);
+            let s: f64 = q.iter().zip(&k).map(|(q, k)| *q as f64 * *k as f64).sum();
+            let s = s * a.scale as f64;
+            a.cap.map_or(s, |c| c as f64 * (s / c as f64).tanh())
+        })
+        .collect();
+    let mut out = vec![0f64; a.d];
+    let mut whole = a.sinks.map_or(0.0, |s| (s[head] as f64).exp());
+    for (j, s) in seen.zip(&scores) {
+        whole += s.exp();
+        for (o, v) in out.iter_mut().zip(values(a.v, a.v_head, j)) {
+            *o += s.exp() * v as f64;
+        }
+    }
+    let whole = if scores.is_empty() { 1.0 } else { whole };
+    out.iter().map(|o| (o / whole) as f32).collect()
+}
+
+impl Attends for FakeAttention {
+    fn attends(&self, d: usize) -> bool {
+        d == 64
+    }
+
+    fn attend(&mut self, a: &Question<'_>, limit: Duration) -> Result<Vec<&[f32]>, Fault> {
+        self.asked += 1;
+        match self.slip {
+            Slip::SaidSo => return Err(Fault::Failed("Caused GPU Hang Error".into())),
+            Slip::NoEnd => return Err(Fault::TooLong(limit)),
+            _ => {}
+        }
+        self.kept.clear();
+        for head in 0..a.heads {
+            for row in 0..a.rows {
+                let mut seen = a.seen[row].clone();
+                if self.slip == Slip::TheLastKeysLeftOut {
+                    seen.end = seen.end.min(a.keys / 32 * 32);
+                    seen.start = seen.start.min(seen.end);
+                }
+                let shift = usize::from(self.slip == Slip::AKeyShifted);
+                let mut out = exact_row(a, head, row, seen, shift);
+                let in_the_group = head == 4 && row / 32 == 1;
+                match self.slip {
+                    Slip::AThreadgroupLeftOut if in_the_group => out[row % a.d] = f32::NAN,
+                    Slip::AThreadgroupsOldAnswer if in_the_group => out.fill(0.25),
+                    Slip::ARow if in_the_group && row == 50 => out.fill(0.25),
+                    Slip::NotANumber if head == 1 && row == 7 => out[5] = f32::NAN,
+                    Slip::Infinite if head == 1 && row == 7 => out[5] = f32::INFINITY,
+                    _ => {}
+                }
+                self.kept.extend(out);
+            }
+        }
+        Ok(self.kept.chunks_exact(a.rows * a.d).collect())
+    }
+}
+
+/// A chunk of 70 rows after 20 cached keys, 6 heads over 2, in a cache with room before and behind.
+struct Chunk {
+    q: Vec<f32>,
+    k: Tensor,
+    v: Tensor,
+    seen: Vec<std::ops::Range<usize>>,
+    sinks: Vec<f32>,
+    d: usize,
+}
+
+const CHUNK: [usize; 4] = [6, 2, 70, 90];
+
+fn chunk(d: usize) -> Chunk {
+    let [heads, kv_heads, rows, keys] = CHUNK;
+    let numbers_of = |shape: (usize, usize, usize, usize), size: f32, seed| {
+        let mut r = numbers(seed);
+        let n = shape.0 * shape.1 * shape.2 * shape.3;
+        let x: Vec<f32> = (0..n).map(|_| r() * size).collect();
+        Tensor::from_vec(x, shape, &Device::Cpu).unwrap()
+    };
+    let cache = |size, seed| {
+        let all = numbers_of((1, kv_heads, keys + 13, d), size, seed);
+        q8_cache_of(&all)
+            .unwrap()
+            .unwrap()
+            .narrow(2, 4, keys)
+            .unwrap()
+    };
+    let q = numbers_of((1, heads, rows, d), 2.0, 3)
+        .flatten_all()
+        .unwrap();
+    let mut seen: Vec<_> = (0..rows).map(|i| 0..keys - rows + i + 1).collect();
+    seen[2] = 0..0;
+    seen[40] = 30..61;
+    Chunk {
+        q: q.to_vec1().unwrap(),
+        k: cache(3.0, 4),
+        v: cache(1.0, 5),
+        seen,
+        sinks: (0..heads).map(|h| h as f32 - 2.0).collect(),
+        d,
+    }
+}
+
+/// `f` with the question `c` is, as `prefill_attn` puts it.
+fn asking<R>(c: &Chunk, cap: Option<f32>, sinks: bool, f: impl FnOnce(&Question<'_>) -> R) -> R {
+    let [heads, kv_heads, rows, keys] = CHUNK;
+    let ((ks, kl), (vs, vl)) = (c.k.storage_and_layout(), c.v.storage_and_layout());
+    let (k, v) = (kv_planes(&ks, kl).unwrap(), kv_planes(&vs, vl).unwrap());
+    let scale = 1.0 / (c.d as f32).sqrt();
+    let sinks = sinks.then_some(&c.sinks[..]);
+    let shape = [heads, kv_heads, rows, keys, c.d];
+    f(&Question::of(&c.q, shape, &k, &v, &c.seen, |_| None, scale, cap, sinks).unwrap())
+}
+
+fn fake(slip: Slip) -> Mutex<FakeAttention> {
+    Mutex::new(FakeAttention {
+        slip,
+        kept: Vec::new(),
+        asked: 0,
+    })
+}
+
+/// A right answer is taken as it is, whatever the layer's shape adds: a cap, sinks, rows that see a part or nothing.
+#[test]
+fn a_right_attention_is_taken() {
+    let c = chunk(64);
+    for (cap, sinks) in [(None, false), (Some(5.0), false), (None, true)] {
+        asking(&c, cap, sinks, |a| {
+            let (chip, g) = (fake(Slip::Nothing), Attention::default());
+            let out = g.there(&chip, a).expect("a right answer was refused");
+            assert_eq!(out, lock(&chip).kept, "not the chip's answer");
+            assert_eq!(g.there(&chip, a), None, "and then the processor's turn");
+            assert_eq!(lock(&chip).asked, 1);
+        });
+    }
+}
+
+/// **Every fault is seen, and the chip is not asked again.** All of them at the first answer but a single wrong row,
+/// which is met within as many answers as a threadgroup has rows.
+#[test]
+fn a_wrong_attention_is_left_to_the_processor_and_the_graphics_alone() {
+    let c = chunk(64);
+    for slip in [
+        Slip::AThreadgroupLeftOut,
+        Slip::AThreadgroupsOldAnswer,
+        Slip::AKeyShifted,
+        Slip::TheLastKeysLeftOut,
+        Slip::NotANumber,
+        Slip::Infinite,
+        Slip::SaidSo,
+        Slip::NoEnd,
+        Slip::ARow,
+    ] {
+        asking(&c, None, false, |a| {
+            let (chip, g) = (fake(slip), Attention::default());
+            let most = if slip == Slip::ARow { 32 } else { 1 };
+            let mut taken = 0;
+            while g.there(&chip, a).is_some() {
+                taken += 1;
+                assert!(taken < most, "{slip:?}: {taken} wrong answers were taken");
+                // The processor's turn, and slower, so that the chip is asked next.
+                g.by_the_processor(a, Duration::from_secs(9));
+            }
+            let asked = lock(&chip).asked;
+            assert_eq!(asked, taken + 1, "{slip:?}: the last one was refused");
+            g.by_the_processor(a, Duration::from_secs(9));
+            assert_eq!(g.there(&chip, a), None, "{slip:?}");
+            assert_eq!(lock(&chip).asked, asked, "{slip:?}: asked again");
+        });
+    }
+}
+
+/// What the kernel cannot read is no question: a cache in floats, a mask with a hole, a word's few rows.
+#[test]
+fn what_the_kernel_cannot_read_is_not_asked() {
+    let c = chunk(64);
+    let [heads, kv_heads, rows, keys] = CHUNK;
+    let floats = Tensor::zeros(
+        (1, kv_heads, keys, 64),
+        candle_core::DType::F32,
+        &Device::Cpu,
+    )
+    .unwrap();
+    let ((ks, kl), (fs, fl)) = (c.k.storage_and_layout(), floats.storage_and_layout());
+    let (k, f) = (kv_planes(&ks, kl).unwrap(), kv_planes(&fs, fl).unwrap());
+    let mut mask = vec![0f32; keys];
+    let shape = [heads, kv_heads, rows, keys, 64];
+    let of = |k, mask: &[f32]| {
+        Question::of(&c.q, shape, k, k, &c.seen, |_| Some(mask), 0.1, None, None).is_some()
+    };
+    assert!(of(&k, &mask));
+    assert!(!of(&f, &mask), "a cache in floats");
+    mask[11] = f32::NEG_INFINITY;
+    assert!(!of(&k, &mask), "a hole in what a row sees");
+    let few = [heads, kv_heads, 31, keys, 64];
+    let q = &c.q[..heads * 31 * 64];
+    assert!(Question::of(q, few, &k, &k, &c.seen[..31], |_| None, 0.1, None, None).is_none());
+    // A width of head there is no kernel for.
+    let wide = chunk(32);
+    asking(&wide, None, false, |a| {
+        let (chip, g) = (fake(Slip::Nothing), Attention::default());
+        assert_eq!(g.there(&chip, a), None);
+        assert_eq!(lock(&chip).asked, 0);
+    });
+}
+
+/// The chip itself, every width of head it has a kernel for, against 64-bit arithmetic: every row.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macs_graphics_attend_right() {
+    for d in [64, 96, 128, 256] {
+        let c = chunk(d);
+        for (cap, sinks) in [(None, false), (Some(5.0), false), (None, true)] {
+            let chip = match metal::Metal::new(true) {
+                Ok(chip) => Mutex::new(chip),
+                Err(fault) => return eprintln!("skipped: {fault}"),
+            };
+            asking(&c, cap, sinks, |a| {
+                let g = Attention::default();
+                let out = g.there(&chip, a).expect("the chip's answer was refused");
+                for (at, got) in out.chunks_exact(d).enumerate() {
+                    let (head, row) = (at / a.rows, at % a.rows);
+                    let want = exact_row(a, head, row, a.seen[row].clone(), 0);
+                    let size = want.iter().map(|v| v * v).sum::<f32>().sqrt();
+                    let off = got.iter().zip(&want).map(|(a, b)| (a - b).powi(2));
+                    let off = off.sum::<f32>().sqrt();
+                    assert!(
+                        off <= 1e-3 * size + 1e-9,
+                        "{d} wide, head {head}, row {row}: off by {off} of {size}"
+                    );
+                }
+            });
+        }
+    }
+}
