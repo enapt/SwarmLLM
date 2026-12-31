@@ -1101,6 +1101,122 @@ fn mmq_mma_layout(dev: &CudaDevice, dtype: GgmlDType, rows: usize) -> Option<i32
     Some(layout)
 }
 
+/// One step of Qwen 3.5's gated delta rule, as [`delta_rule_in_chunks`] takes
+/// it: heads 128 wide, everything contiguous but `v`.
+pub struct DeltaRuleStep<'a> {
+    /// `[seqs, tokens, 2 · key_heads, 128]`: q's heads, then k's.
+    pub qk: &'a CudaView<'a, f32>,
+    /// Element (s, t, h, j) at `s · v_strides[0] + t · v_strides[1] +
+    /// h · v_strides[2] + j`.
+    pub v: &'a CudaView<'a, f32>,
+    pub v_strides: [usize; 3],
+    /// `[2, seqs, tokens, value_heads]`: the log-decay, then beta.
+    pub gates: &'a CudaView<'a, f32>,
+    /// `[seqs, value_heads, 128, 128]`, a row a value dimension.
+    pub state: &'a CudaView<'a, f32>,
+    /// The new state, written; other memory than `state`.
+    pub state_out: &'a CudaView<'a, f32>,
+    /// `[seqs, tokens, value_heads, 128]`, written.
+    pub dst: &'a CudaSlice<f32>,
+    pub key_heads: usize,
+    pub value_heads: usize,
+    pub tokens: usize,
+    pub seqs: usize,
+    pub scale: f32,
+}
+
+/// Steps [`delta_rule_in_chunks`] has launched.
+static DELTA_RULE_CHUNKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn delta_rule_steps_in_chunks() -> usize {
+    DELTA_RULE_CHUNKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// llama.cpp's chunked delta rule for a prompt's rows (candle-kernels'
+/// `src/ggml_mmq/gdn_entry.cu`): sixteen rows a time as matrix products on the
+/// tensor cores. `Ok(false)` — nothing launched, the row-by-row kernel is to
+/// take the step — under 64 rows, for heads or a card it does not cover, inside
+/// a graph capture, and for the rest of the process once a launch has failed.
+pub fn delta_rule_in_chunks(dev: &CudaDevice, step: &DeltaRuleStep) -> Result<bool> {
+    use cudarc::driver::DevicePtr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const WIDTH: usize = 128;
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    let (b, t, nv, nk) = (step.seqs, step.tokens, step.value_heads, step.key_heads);
+    if t < 64 || b == 0 || nv == 0 || nk == 0 || FAILED.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    let [sv_seq, sv_token, sv_head] = step.v_strides;
+    let v_last = (b - 1) * sv_seq + (t - 1) * sv_token + (nv - 1) * sv_head + WIDTH;
+    let state = b * nv * WIDTH * WIDTH;
+    if step.qk.len() < b * t * 2 * nk * WIDTH
+        || step.v.len() < v_last
+        || step.gates.len() < 2 * b * t * nv
+        || step.state.len() < state
+        || step.state_out.len() < state
+        || step.dst.len() < b * t * nv * WIDTH
+    {
+        crate::bail!("the chunked delta rule: an operand is shorter than its shape")
+    }
+    let stream = dev.cuda_stream();
+    stream.context().bind_to_thread().w()?;
+    let (qk, _qk) = step.qk.device_ptr(&stream);
+    let (v, _v) = step.v.device_ptr(&stream);
+    let (gates, _gates) = step.gates.device_ptr(&stream);
+    let (read, _read) = step.state.device_ptr(&stream);
+    let (written, _written) = step.state_out.device_ptr(&stream);
+    let (dst, _dst) = step.dst.device_ptr(&stream);
+    let q = qk as *const f32;
+    let g = gates as *const f32;
+    // SAFETY: every operand holds the elements its shape and strides name
+    // (checked above), all on `stream`, which orders the kernel after what
+    // wrote them and before what reads `dst` and `state_out`; both are written
+    // whole. `k` is q's block `key_heads` heads on, beta the gates' second.
+    let code = unsafe {
+        candle_kernels::ffi::swarm_gdn_chunks(
+            q,
+            q.add(nk * WIDTH),
+            v as *const f32,
+            g,
+            g.add(b * t * nv),
+            read as *const f32,
+            dst as *mut f32,
+            written as *mut f32,
+            nv as i64,
+            nk as i64,
+            t as i64,
+            b as i64,
+            WIDTH as i64,
+            (2 * nk * WIDTH) as i64,
+            (t * 2 * nk * WIDTH) as i64,
+            sv_head as i64,
+            sv_token as i64,
+            sv_seq as i64,
+            1,
+            nv as i64,
+            (t * nv) as i64,
+            step.scale,
+            stream.cu_stream() as i64,
+        )
+    };
+    match code {
+        0 => {
+            DELTA_RULE_CHUNKED.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        }
+        // Not this shape, this card or inside a capture.
+        1 | 5 => Ok(false),
+        _ => {
+            if !FAILED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "the chunked delta rule failed with status {code}; prompts keep the row-by-row kernel"
+                );
+            }
+            Ok(false)
+        }
+    }
+}
+
 /// The fewest rows below the vector kernel's limit (8) that llama.cpp's MMQ
 /// takes instead, per weight type, where [`mmq_takes_few_rows`] allows it.
 ///

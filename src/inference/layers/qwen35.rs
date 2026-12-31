@@ -3712,6 +3712,28 @@ fn delta_rule_entry(base: &str, d: usize) -> (std::borrow::Cow<'static, str>, u3
     }
 }
 
+/// Whether a prompt's rows (64 and up, no tree) take llama.cpp's chunked
+/// kernel, sixteen rows a time on the tensor cores
+/// (`candle_core::quantized::cuda::delta_rule_in_chunks`), where the card and
+/// the heads allow. Never a step whose rows are kept for a rewind: those are
+/// fewer ([`SsmState::MOST_ROWS_KEPT`]), and a replay's state is the row-by-row
+/// kernel's bits. `SWARMLLM_DELTA_RULE_CHUNKS=0`: row by row, as before
+/// 2027-01-01. Read once.
+#[cfg(feature = "candle-cuda")]
+fn delta_rule_reads_prompts_in_chunks() -> bool {
+    #[cfg(test)]
+    if let Some(on) = tests::DELTA_RULE_CHUNKS.with(|c| c.get()) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("SWARMLLM_DELTA_RULE_CHUNKS").as_deref(),
+            Ok("0")
+        )
+    })
+}
+
 /// PTX for the card kernel, compiled from `kernels/delta_rule.cu` by
 /// `build.rs` and loaded through candle's `get_or_load_custom_func`.
 #[cfg(feature = "candle-cuda")]
@@ -4932,6 +4954,33 @@ mod cuda {
             // output by its warp's lane 0. Each element of `state_out` is
             // assigned by its lane too.
             let mut dst = dev.alloc_fully_overwritten::<f32>(n_out)?;
+            if self.parents.is_none()
+                && self.stored.is_none()
+                && d == 128
+                && super::delta_rule_reads_prompts_in_chunks()
+            {
+                use candle_core::quantized::cuda::{delta_rule_in_chunks, DeltaRuleStep};
+                let step = DeltaRuleStep {
+                    qk: &qk,
+                    v: &v,
+                    v_strides: [vs[0], vs[1], vs[2]],
+                    gates: &gates,
+                    state: &state,
+                    state_out: &state_out,
+                    dst: &dst,
+                    key_heads: self.nk,
+                    value_heads: nv,
+                    tokens: seq,
+                    seqs: b,
+                    scale: self.scale,
+                };
+                if delta_rule_in_chunks(&dev, &step)? {
+                    return Ok((
+                        candle_core::CudaStorage::wrap_cuda_slice(dst, dev),
+                        Shape::from_dims(&[n_out]),
+                    ));
+                }
+            }
             let tree = match &self.parents {
                 Some(p) => Some(ParentsView::of(p, seq, "gated-delta-rule")?),
                 None => None,
@@ -7633,6 +7682,86 @@ mod tests {
         /// This thread's [`super::delta_rule_rows_a_warp`], where a test sets one.
         pub(super) static DELTA_RULE_ROWS: std::cell::Cell<Option<usize>> =
             const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(feature = "candle-cuda")]
+    thread_local! {
+        /// This thread's [`super::delta_rule_reads_prompts_in_chunks`], where a
+        /// test sets one.
+        pub(super) static DELTA_RULE_CHUNKS: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// A prompt's rows read sixteen at a time on the tensor cores
+    /// (`swarm_gdn_chunks`) are the row-by-row kernel's outputs and state to
+    /// rounding: for every way a head is split over blocks (16 heads a quarter
+    /// each on this card, 32 and 48 whole), a last chunk that is not full, two
+    /// sequences at once, and `v` a view with rows between. A step of 63 rows
+    /// and a tree's keep the other kernel.
+    #[cfg(feature = "candle-cuda")]
+    #[test]
+    fn a_prompts_delta_rule_in_chunks_is_the_row_by_row_kernels() {
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let Ok(device) = Device::new_cuda(0) else {
+            eprintln!("SKIPPED: no card");
+            return;
+        };
+        let steps = candle_core::quantized::cuda::delta_rule_steps_in_chunks;
+        let (nk, d) = (16usize, 128usize);
+        let mut taken = 0;
+        for (b, seq, nv) in [
+            (1, 512, 32),
+            (1, 64, 48),
+            (1, 201, 16),
+            (2, 77, 32),
+            (2, 130, 16),
+            (1, 63, 32),
+        ] {
+            let normal = |shape: &[usize], std: f32| Tensor::randn(0f32, std, shape, &device);
+            let qk = l2_norm(&normal(&[b, seq, 2 * nk, d], 1.0).unwrap(), 1e-6).unwrap();
+            // The convolution's output, v its last heads.
+            let v = normal(&[b, seq, nv + 3, d], 1.0).unwrap();
+            let v = v.narrow(2, 3, nv).unwrap();
+            let unit = || Tensor::rand(0f32, 1.0, (b, seq, nv), &device).unwrap();
+            let g = (unit() * -0.2).unwrap();
+            let gates = Gates::apart(g, unit());
+            let state = normal(&[b, nv, d, d], 0.3).unwrap();
+            let run = |chunks: bool| {
+                DELTA_RULE_CHUNKS.with(|c| c.set(Some(chunks)));
+                let into = state.zeros_like().unwrap();
+                let (out, new_state, written) =
+                    delta_rule_into(&qk, nk, &v, &gates, &state, Some(&into), None, None).unwrap();
+                DELTA_RULE_CHUNKS.with(|c| c.set(None));
+                assert!(written, "the card's kernel wrote the state");
+                let all = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+                (all(&out), all(&new_state))
+            };
+            let before = steps();
+            let by_row = run(false);
+            assert_eq!(steps(), before, "the switch keeps the row-by-row kernel");
+            let in_chunks = run(true);
+            if steps() == before {
+                // Another generation of card, or too few rows.
+                assert!(seq < 64 || taken == 0, "{b} x {seq} x {nv} was not taken");
+                assert!(by_row == in_chunks, "one kernel, one answer");
+                continue;
+            }
+            assert!(seq >= 64, "63 rows stay row by row");
+            taken += 1;
+            for (what, a, c) in [
+                ("outputs", &by_row.0, &in_chunks.0),
+                ("state", &by_row.1, &in_chunks.1),
+            ] {
+                let size = a.iter().fold(0f32, |m, x| m.max(x.abs()));
+                let apart = a.iter().zip(c).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+                eprintln!("{b} x {seq} x {nv} {what}: {apart:e} of {size:e}");
+                assert!(
+                    size > 0.0 && apart <= 2e-4 * size,
+                    "{what}: {apart} of {size}"
+                );
+            }
+        }
+        eprintln!("{taken} shapes read in chunks");
     }
 
     /// Four state rows a warp (`delta_rule_*_c4`) are one row a warp's bits —

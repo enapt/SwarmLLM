@@ -289,6 +289,35 @@ extern "C" {
         stream: i64,
     ) -> i32;
 
+    /// Qwen 3.5's gated delta rule over a prompt's rows, sixteen at a time
+    /// (`src/ggml_mmq/gdn_entry.cu`): strides in floats, 1 or 5 (nothing
+    /// launched) where the row-by-row kernel is to take the step.
+    pub fn swarm_gdn_chunks(
+        q: *const f32,
+        k: *const f32,
+        v: *const f32,
+        g: *const f32,
+        beta: *const f32,
+        state: *const f32,
+        dst: *mut f32,
+        state_out: *mut f32,
+        value_heads: i64,
+        key_heads: i64,
+        n_tokens: i64,
+        n_seqs: i64,
+        sq_head: i64,
+        sq_token: i64,
+        sq_seq: i64,
+        sv_head: i64,
+        sv_token: i64,
+        sv_seq: i64,
+        sg_head: i64,
+        sg_token: i64,
+        sg_seq: i64,
+        scale: f32,
+        stream: i64,
+    ) -> i32;
+
     /// Raises, on the current device, the shared-memory limit of the kernel a
     /// product of at most 8 rows against a weight of `ggml_type` picks, so
     /// such a product may then be captured into a CUDA graph. 0 = done.

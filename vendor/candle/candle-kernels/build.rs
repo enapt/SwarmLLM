@@ -8,6 +8,10 @@ const MMQ_ALSO_FOR_CONSUMER_AMPERE: usize = 86;
 
 fn main() -> Result<()> {
     println!("cargo::rerun-if-changed=build.rs");
+    // SwarmLLM patch: the whole folder, which cargo scans. Named files alone
+    // let a NEW kernel file be left out of an incremental build: its launcher
+    // was found missing only by the linker (2027-01-01).
+    println!("cargo::rerun-if-changed=src");
     // SwarmLLM patch: every header under src/ is WATCHED by the kernel cache
     // (cudaforge also tells cargo). An object is rebuilt when its `.cu` file,
     // the nvcc arguments or a watched path changes, and upstream watched no
