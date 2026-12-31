@@ -1,0 +1,40 @@
+# A prompt read on an Apple chip's graphics (docs/plans/apple_gpu.md, steps 2-5) on GitHub's Macs: the module's own tests, then one
+# model asked the same questions with the graphics on and off. On the bench branch only.
+name: Mac graphics prompt
+on:
+  push:
+    branches: [bench/mac-prompt]
+permissions:
+  contents: read
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo test --locked --no-default-features --features dev --lib apple_graphics -- --nocapture
+  prompt:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sysctl -n machdep.cpu.brand_string hw.physicalcpu hw.memsize
+      # The release profile as it is: with its thin-local LTO off, attention's kernels ran 5-10x slower.
+      - run: cargo build --locked --release --no-default-features --features dev --bin swarmllm
+      - run: curl -sfL --retry 3 -o m.gguf https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf
+      - name: The same questions, on and off in turn
+        run: |
+          for n in 20 80; do
+            P=$(python3 -c "print('The harbour town woke slowly while the fishing boats came home and the baker opened the shutters of the small shop on the corner. '*$n + 'Who opened the shutters?')")
+            for a in any 0 0 any; do
+              RUST_LOG=info SWARMLLM_APPLE_GRAPHICS=$a SWARMLLM_PROFILE=1 ./target/release/swarmllm -d "$PWD/data" --gpu-layers 0 -m m.gguf test-split --max-tokens 24 --prompt-chunk 512 --prompt "$P" > out.txt 2> prof.txt || { tail -20 prof.txt; exit 1; }
+              echo "== $n sentences, graphics=$a: $(cat out.txt prof.txt | grep -a '^Prompt: ' | head -1 | cut -c1-200)"
+              grep -aE "raphics" prof.txt | cut -c1-220 | head -4
+              tail -5 out.txt | cut -c1-400
+              python3 bench/mac-graphics/profile_mean.py prompt < prof.txt | head -12
+            done
+          done
