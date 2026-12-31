@@ -110,7 +110,7 @@ the switch off by default.
 | 1 | DONE 2026-12-31 (§ 1): where a prompt's time goes on ARM with the new kernels, 512 and 8K tokens (`SWARMLLM_PROFILE=1`, `prefill_bench`, GitHub's Neoverse N2; then a Mac owner's figures of the released kernels) | products under 40% at 8K: go to attention first |
 | 2 | BUILT 2026-12-31 (`inference::apple_graphics`): device, queue, a wait with a limit and its error read; off unless `SWARMLLM_APPLE_GRAPHICS=1` | |
 | 3 | DONE 2026-12-31 (§ 2): dequantize for Q4_K and Q6_K, the same bits on GitHub's Mac | |
-| 4 | BUILT 2026-12-31: the product, the branch (`layers::multiplied`) | slower than the processor at 512 rows there |
+| 4 | BUILT 2026-12-31: the product, the branch (`layers::multiplied`). Whole prompts on GitHub's virtual M1: 2,121 tokens ~1.55x, 561 tokens 1.0-1.27x; writing slower there, unexplained (FUTURE_WORK #1) | slower than the processor at 512 rows there |
 | 5 | BUILT 2026-12-31: the checks of § 3, nine faults planted on every system (`apple_graphics::tests`) | any fault not seen |
 | 6 | A release with the switch off; a Mac owner tries it | under 1.2x on a real chip |
 | 7 | A prompt's attention there too | |

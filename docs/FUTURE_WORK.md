@@ -40,14 +40,16 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-25, read again at the v0.3.370 cut (2026-12-31).** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-25, read again at the v0.3.371 cut (2026-12-31).** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.370, first**: on somebody else's computer, a mixture beside a card (#366 (5): `a bank's step timed both ways`), a long question beside one (#829) and a chat's next turn (#830).
+- **Owed from v0.3.371, first**: what the reported virtual machine's host gives back now (#793: `host_asked`, tens of seconds); `expert_banks` of a split's part (#366 (5));
+  a Mac owner's prompt with `SWARMLLM_APPLE_GRAPHICS` on and off (#1).
+- **Owed from v0.3.370**: on somebody else's computer, a mixture beside a card (#366 (5): `a bank's step timed both ways`), a long question beside one (#829) and a chat's next turn (#830).
 - **Owed from v0.3.369**: #827 on a Windows computer short of memory; a mixture
   beside a card on Linux (#663's log line, #824's `registered_mb`).
 - **Owed from v0.3.367/.368**: #809 (a split's part back on the card), #808 (`near_sat_out`), #642 (3) (a part upload's loss).
@@ -59,10 +61,8 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 - **Owed from v0.3.360**: #751 (learned guesses from ITS end: any split with no helper here), #753 (Gemma, gpt-oss-20b in trees), #757
   (whole replies of a Gemma 4 split), #755 (a split's first reply after typing), #756/#758 (an asker without a card), #461 (3) (a far card that was full
   when a model loaded takes it back).
-- **Owed from v0.3.359**: #703 (its `part_moves`: runs stay whole), #696/#702 (split shapes),
-  #704-#706 (the drafter's first word, its kept prompt, a copied reply), #713 (the drafter back on the card), #739 (no computer stuck
-  under half trust), #725/#738/#740/#741 (a picture read, answered and led by OTHER computers: only our rigs
-  have shown it), #115 (4) (a picture to a Gemma 4 26B or 31B split between computers), #720 (cached tokens in a hand-off's usage), #711 on a real newcomer's first screen, #748 with a volunteer's jobs in it.
+- **Owed from v0.3.359**: #725/#738/#740/#741 and #115 (4) (a picture read, answered and led by OTHER computers: only our rigs have shown it),
+  #720, #711 on a real newcomer's first screen, #748 with a volunteer's jobs in it; the rest of its list is in the archive.
 - **Owed from v0.3.358**: #669 (one popular model a day taken there), #672 (a real Gemma 4 split, every computer updated), #671 (a 70B still
   loaded two minutes after a reply); `examples/fleet_report.py` shows no part that went round (#682, #666, #687, #688, #691, #697).
 - Older, still unread: #642's rounds while a computer serves parts, #517 (D)/(E) on a real newcomer's log, #541 (a sibling beside a
@@ -4137,7 +4137,9 @@ in a flow or, since 2026-12-26, in rounds from one state kept a call (`docs/plan
 GitHub's virtual M1 2026-12-28: a Metal product is right and 10x the processor's at 512 rows, 3x slower at one.
 **Built 2026-12-31, off unless `SWARMLLM_APPLE_GRAPHICS=1`:** a prompt's matrix products on the graphics, the weights where they lie, every row of every
 answer checked, one miss and they are off (`inference::apple_graphics`; steps 2-5 of `docs/plans/apple_gpu.md`). On GitHub's virtual M1 the products alone
-are 1.4-4.1x the processor's at 512 rows.
+are 1.4-4.1x the processor's at 512 rows, and Llama 3.2 3B reads 2,121 tokens in 28.7 / 30.4 s instead of 50.0 / 41.8 (561 tokens: 12.1 / 9.5 for
+12.1 / 12.1), token ids the same (run 52930162322). **Open before it is on by default:** its replies were WRITTEN slower in all four pairs there (78-153 ms a
+step for 45-75; noise, or something left running), and the log line that says the graphics ran was not looked for in the right file.
 **Next:** step 6: a Mac owner's figures, whole prompts, with the switch on and off. Where the time goes, on a Neoverse N2: the matrix products are 89%
 of a 555-token prompt, 77% at 2,115 and 51% at 8,095, attention 7%, 20% and 47%, so the products go first and attention is worth as much for a
 long prompt. The products alone: an estimated 1.45x at 512 tokens and 1.2x at 8,000 on an M4, attention with them several times.

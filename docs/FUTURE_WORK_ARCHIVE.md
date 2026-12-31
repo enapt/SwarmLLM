@@ -32184,3 +32184,12 @@ model picker), #578 (the dashboard's logs).
 run), #228 / #425 / #431 (Qwen 3.5 guessing).
 
 **Watch — nothing to build until it recurs:** #217, #220, #90, #49. Everything else is ranked by its own `P` line.
+
+## Field checks owed from v0.3.359, as they stood (moved 2026-12-31)
+
+From § "▶ PRIORITIES" of `FUTURE_WORK.md`, word for word; its shortened line there keeps what only somebody else's computer can show.
+
+- **Owed from v0.3.359**: #703 (its `part_moves`: runs stay whole), #696/#702 (split shapes),
+  #704-#706 (the drafter's first word, its kept prompt, a copied reply), #713 (the drafter back on the card), #739 (no computer stuck
+  under half trust), #725/#738/#740/#741 (a picture read, answered and led by OTHER computers: only our rigs
+  have shown it), #115 (4) (a picture to a Gemma 4 26B or 31B split between computers), #720 (cached tokens in a hand-off's usage), #711 on a real newcomer's first screen, #748 with a volunteer's jobs in it.

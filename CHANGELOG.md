@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.371-alpha] — 2026-12-31
+
+**gpt-oss-20b writes faster on a graphics card it does not fit.** (#366)
+- The part of the model that is not on the card is worked out by the processor. It used four threads for that, whatever the size of the work. Your own replies now use every core but one where the pieces are large, as they are in gpt-oss-20b; other people's requests keep the share you lend them. On an 8 GB laptop card with an eight-core processor it writes 60 tokens a second instead of 50, both timed in turns on the same day. The words of a reply are the same.
+- Guessing several words and checking them in one step made this model push its own experts off the card. A check is now only as wide as the card has places for, so writing a file again, where guesses are mostly right, went from 39 to 43 tokens a second.
+
+**A virtual machine waits long enough for its host to give memory back.** (#793)
+- The host of a virtual machine takes back memory that nobody uses, and returns it when the machine needs it. SwarmLLM asks for it by using some for a moment. Where most of the free memory held files that programs were reading, the ask ended after about a second, before the host had looked, and small models were refused.
+- The ask now takes a step back as soon as those files have to be read again, waits for the host, and takes only what the host returned. In a test machine 240 MB came back where 60 MB had. It never pushes past what is free, a host that gives nothing is asked less and less often, and how much a host returns stays the host's decision.
+
+**Newer ARM chips read a prompt about 7% faster.** (#1)
+- For chips with the i8mm instructions: Apple M2 and later, Neoverse V1 and N2, Snapdragon X. Measured on an ARM server; no Apple chip has been timed yet. Older ARM chips and Intel and AMD processors are unchanged.
+
+**Also.**
+- A computer that runs part of a shared model now tells the others how well its graphics card's expert store is doing, so a slow one can be found from the other end. (#366)
+- For Mac owners who like to try things: with `SWARMLLM_APPLE_GRAPHICS=1` set, a Mac may read prompts on its graphics chip. Every result is checked and the processor takes over at the first fault. On a virtual M1 at GitHub a question of 2,100 tokens was read in 29 to 30 seconds instead of 42 to 50; its replies were the same, but written more slowly in that test, which we have not explained yet. It is off by default until we have figures from real Macs. (#1)
+
 ## [0.3.370-alpha] — 2026-12-31
 
 **Mixture models too big for the graphics card write faster.** (#366)
