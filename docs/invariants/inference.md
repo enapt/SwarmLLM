@@ -5317,12 +5317,21 @@ bus is four times a laptop's and may win. The mean, not the median: the word tha
 **The threads must not sleep between two layers.** The first version spread each product over a rayon pool: 0.09-0.10 ms an expert, half of it
 waking the pool up, and woke the wrong thread for it (`ThreadPool::install` runs on a worker, not on the caller): level with
 the old way. `answer_team::Team` is threads that watch a counter while replies are written and sleep 60 ms after the
-last step; never more than the owner offers (`cpu_pools::decode_threads`).
+last step; never more than whoever is served may use (`cpu_pools::threads_beside_a_step`).
 
 **How many threads goes by an expert's size** (`answer_threads`, 2026-12-31). Four for one of 4 MB or less: the 30B's (1.6 MB, 0.065 ms) wrote
-80.3, 79.6 and 82.0 tok/s at 3, 4 and 6. All the owner offers for a larger one: gpt-oss-20b's 13 MB, 4 / 6 / 8 threads in turns there and back
-(`n1231/round_s.sh`): 53.2 and 56.2, 60.0 and 60.7, 64.1 and 61.7 tok/s. The same bits at any number: the tasks are 64 weight rows however many
-take them. A/B `SWARMLLM_BANK_ANSWER_THREADS=4`.
+80.3, 79.6 and 82.0 tok/s at 3, 4 and 6. A larger one's by every core on offer but the one that records the steps: gpt-oss-20b's 13 MB, 4 / 6 / 8
+threads forced, in turns there and back (`n1231/round_s.sh`): 53.2 and 56.2, 60.0 and 60.7, 64.1 and 61.7 tok/s. The same bits at any number: the
+tasks are 64 weight rows however many take them. A/B `SWARMLLM_BANK_ANSWER_THREADS=4`.
+
+**On offer goes by whose request the step serves** (`cpu_pools::threads_beside_a_step`, 2026-12-31). The rule first read
+`rayon::current_num_threads()`, in a worker the CONTRIBUTION's width: 4 of 8 cores at the default level, so the owner's own replies got nothing of
+it (its default arm logged `threads=4` and wrote 55 tok/s, as with 4 forced). The team is now as large as the owner's share and each step wakes
+only its own: the owner's 7 of 8 here, the swarm's 4 (#266's rule). Whose it is is set where a forward changes thread
+(`with_the_callers_scope`), read by the step's first bank (`this_step_is_the_owners`). Measured with nothing set against 4 forced, one build, two rounds in opposite
+orders (`n1231/v2.sh`, `v3.sh`): 54.7 / 42.7, 53.8 / 46.8, 54.2 / 50.0 and 58.0 / 54.2 tok/s, 14% in the mean, 28% on the laptop hot from its build and 7%
+once it had cooled; an answer 0.47-0.53 ms against 0.59-0.73. The build before at 4 threads beside the last of them: 53.3. Tests `work_beside_a_step_goes_by_whose_request_it_is`,
+`a_helper_past_the_number_awake_joins_no_further_job`.
 
 **Few threads for the copies.** They cross the link the answers cross, behind every read already queued. 42 copies a step beside
 48 answered layers (`~/swarmllm-gate/n1231/mail/beside.cu`): 2 blocks copy at 5.8 GB/s and leave the step at 6.77 ms against

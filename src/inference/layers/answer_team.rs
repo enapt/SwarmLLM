@@ -35,7 +35,8 @@ struct Shared {
     panicked: AtomicBool,
     /// Helpers that may be looking at `job`.
     inside: AtomicUsize,
-    awake: AtomicBool,
+    /// The first so many helpers watch for jobs; the others sleep and take none.
+    awake: AtomicUsize,
     stop: AtomicBool,
 }
 
@@ -63,16 +64,16 @@ impl Shared {
         }
     }
 
-    fn help(&self) {
+    fn help(&self, me: usize) {
         let mut last = 0;
         while !self.stop.load(SeqCst) {
+            if me >= self.awake.load(SeqCst) {
+                std::thread::park_timeout(std::time::Duration::from_millis(100));
+                continue;
+            }
             let open = self.open.load(SeqCst);
             if open == 0 || open == last {
-                if self.awake.load(SeqCst) {
-                    std::hint::spin_loop();
-                } else {
-                    std::thread::park_timeout(std::time::Duration::from_millis(100));
-                }
+                std::hint::spin_loop();
                 continue;
             }
             self.inside.fetch_add(1, SeqCst);
@@ -112,7 +113,7 @@ impl Team {
             done: AtomicUsize::new(0),
             panicked: AtomicBool::new(false),
             inside: AtomicUsize::new(0),
-            awake: AtomicBool::new(false),
+            awake: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
         });
         let mut team = Self {
@@ -125,17 +126,17 @@ impl Team {
             team.helpers.push(
                 std::thread::Builder::new()
                     .name(format!("bank-help-{i}"))
-                    .spawn(move || shared.help())?,
+                    .spawn(move || shared.help(i))?,
             );
         }
         Ok(team)
     }
 
-    /// Helpers watch for jobs from now on, or sleep.
-    pub(super) fn wake(&self, awake: bool) {
-        if self.shared.awake.swap(awake, SeqCst) != awake && awake {
-            self.helpers.iter().for_each(|h| h.thread().unpark());
-        }
+    /// The first `helpers` of them watch for jobs from now on, the others sleep.
+    pub(super) fn wake(&self, helpers: usize) {
+        let before = self.shared.awake.swap(helpers, SeqCst);
+        let woken = self.helpers.iter().take(helpers).skip(before);
+        woken.for_each(|h| h.thread().unpark());
     }
 
     /// `task(i)` once for every `i` below `tasks`, on this thread and whichever
@@ -194,10 +195,41 @@ mod tests {
     #[test]
     fn a_task_that_panics_fails_its_job_alone() {
         let mut team = Team::new(2).unwrap();
-        team.wake(true);
+        team.wake(2);
         for bad in 0..20 {
             assert!(team.run(20, &|i| assert_ne!(i, bad)).is_err());
             team.run(20, &|_| ()).unwrap();
+        }
+    }
+
+    /// A swarm's request is answered by no more threads than its share, whatever
+    /// the owner's before it woke: a helper past the number joins no job but the
+    /// one it may have been on its way to.
+    #[test]
+    fn a_helper_past_the_number_awake_joins_no_further_job() {
+        let mut team = Team::new(3).unwrap();
+        for awake in [3, 1, 0, 3, 1] {
+            team.wake(awake);
+            let joined = std::sync::Mutex::new(std::collections::HashSet::new());
+            for job in 0..300 {
+                team.run(64, &|_| {
+                    let name = std::thread::current().name().unwrap_or("").to_string();
+                    if let Some(i) = name.strip_prefix("bank-help-") {
+                        let i = i.parse::<usize>().unwrap();
+                        joined.lock().unwrap().insert((i, job));
+                    }
+                    std::hint::black_box((0..200).sum::<u64>());
+                })
+                .unwrap();
+            }
+            let joined = joined.into_inner().unwrap();
+            for helper in awake..3 {
+                let jobs = joined.iter().filter(|(i, _)| *i == helper).count();
+                assert!(
+                    jobs <= 1,
+                    "helper {helper} joined {jobs} jobs of {awake} awake"
+                );
+            }
         }
     }
 
@@ -209,7 +241,7 @@ mod tests {
             let mut team = Team::new(helpers).unwrap();
             for job in 0..4000usize {
                 if job % 500 == 0 {
-                    team.wake(job % 1000 == 0);
+                    team.wake([helpers, 0, helpers / 2, 1][job / 500 % 4]);
                 }
                 let tasks = [1, 0, 7, 64, 2][job % 5];
                 let ran: Vec<AtomicUsize> = (0..tasks).map(|_| AtomicUsize::new(0)).collect();

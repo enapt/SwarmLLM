@@ -86,11 +86,12 @@ const BACKLOG_MB: usize = 64;
 const ANSWER_THREADS: usize = 4;
 
 /// Threads an answer spreads over where its experts are `expert_bytes` large and
-/// the owner offers `offered`. A large one is a read worth every core: 13 MB
-/// took four threads 0.5 ms, ten of the 14.5 ms of a gpt-oss-20b word, and 4, 6
-/// and 8 threads wrote it at 54.7, 60.4 and 62.9 tokens a second (Ryzen 7
-/// 5800H, eight cores, 2026-12-31). They stay awake while replies are written
-/// ([`Team`]). `SWARMLLM_BANK_ANSWER_THREADS`.
+/// `offered` may work for this request (`cpu_pools::threads_beside_a_step`: the
+/// owner's own by every core, the swarm's by the contribution level's). A large
+/// one is a read worth every core: 13 MB took four threads 0.5 ms, ten of the
+/// 14.5 ms of a gpt-oss-20b word, and 4, 6 and 8 threads wrote it at 54.7, 60.4
+/// and 62.9 tokens a second (Ryzen 7 5800H, eight cores, 2026-12-31). They stay
+/// awake while replies are written ([`Team`]). `SWARMLLM_BANK_ANSWER_THREADS`.
 #[cfg(any(feature = "candle-cuda", test))]
 fn answer_threads(expert_bytes: usize, offered: usize) -> usize {
     let most = if expert_bytes > super::moe_bank::LARGE_EXPERT_BYTES {
@@ -485,7 +486,7 @@ mod card {
     use candle_core::cuda_backend::kernels::ffi;
     use candle_core::cuda_backend::WrapErr;
     use candle_core::{DType, Device, Tensor};
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
@@ -561,6 +562,9 @@ mod card {
         began: Instant,
         /// Microseconds after `began` until which steps may run.
         awake_until: AtomicU64,
+        /// The team's helpers this step's answers may use: the owner's or the
+        /// swarm's share.
+        helpers: AtomicUsize,
         /// What the answers took, for the reply's line.
         answered_us: AtomicU64,
         answered_picks: AtomicU64,
@@ -574,6 +578,15 @@ mod card {
 
         fn awake(&self) -> bool {
             self.now() < self.awake_until.load(Ordering::Relaxed)
+        }
+
+        /// The helpers that should be awake now.
+        fn helping(&self) -> usize {
+            if self.awake() {
+                self.helpers.load(Ordering::Relaxed)
+            } else {
+                0
+            }
         }
 
         fn word(&self, at: usize) -> &AtomicU32 {
@@ -650,6 +663,7 @@ mod card {
                     }
                     *seen = n;
                     any = true;
+                    team.wake(self.helping());
                     let began = Instant::now();
                     if let Err(e) = self.answer(l, n, &mut picks, &mut team) {
                         // The card gives the wait up and reads them itself.
@@ -668,12 +682,11 @@ mod card {
                 idle += 1;
                 if idle >= 1024 {
                     idle = 0;
-                    let awake = self.awake();
-                    team.wake(awake);
-                    if !awake {
+                    team.wake(self.helping());
+                    if !self.awake() {
                         std::thread::park_timeout(Duration::from_millis(50));
                         // Whoever is answered next finds them up.
-                        team.wake(self.awake());
+                        team.wake(self.helping());
                     }
                 }
                 std::hint::spin_loop();
@@ -733,6 +746,8 @@ mod card {
         pace: Mutex<Pace>,
         /// Whether the step under way asks (said by its first bank).
         asking: AtomicBool,
+        /// Helpers for the owner's requests, and for the swarm's.
+        shares: [usize; 2],
         patience: i64,
         patience_each: i64,
     }
@@ -798,21 +813,18 @@ mod card {
                 stop: AtomicBool::new(false),
                 began: Instant::now(),
                 awake_until: AtomicU64::new(0),
+                helpers: AtomicUsize::new(0),
                 answered_us: AtomicU64::new(0),
                 answered_picks: AtomicU64::new(0),
                 fills: AtomicU64::new(0),
             });
-            // What the owner lets this process compute with (the size of its
-            // pool), one core left to the thread that records the steps.
-            let offered = crate::inference::cpu_pools::decode_threads(
-                rayon::current_num_threads(),
-                num_cpus::get_physical().saturating_sub(1),
-            );
-            let width = match number_from("SWARMLLM_BANK_ANSWER_THREADS", 0) {
+            let width = |offered| match number_from("SWARMLLM_BANK_ANSWER_THREADS", 0) {
                 0 => answer_threads(a_copy, offered),
                 asked => asked,
             };
-            let team = Team::new(width - 1).map_err(candle_core::Error::wrap)?;
+            let (owners, swarms) = crate::inference::cpu_pools::threads_beside_a_step();
+            let (owners, swarms) = (width(owners), width(swarms));
+            let team = Team::new(owners.max(swarms) - 1).map_err(candle_core::Error::wrap)?;
             let blocks = number_from("SWARMLLM_BANK_FILL_BLOCKS", FILL_BLOCKS_BESIDE) as i32;
             let (answering, filling) = (shared.clone(), shared.clone());
             // Made before its threads: where the second cannot be had, its drop
@@ -823,6 +835,7 @@ mod card {
                 lateness: Mutex::new(Lateness::default()),
                 pace: Mutex::new(Pace::new()),
                 asking: AtomicBool::new(true),
+                shares: [owners - 1, swarms - 1],
                 patience: ticks(PATIENCE_US),
                 patience_each: ticks(patience_each_us(a_copy)),
             };
@@ -842,7 +855,8 @@ mod card {
             answers.threads().push(filling);
             tracing::info!(
                 banks = shared.mail.len(),
-                threads = width,
+                threads = owners,
+                threads_for_the_swarm = swarms,
                 fill_blocks = blocks,
                 mail_kb = bytes >> 10,
                 "DIAG: the processor answers for the experts a bank misses (#366 (5))"
@@ -860,6 +874,9 @@ mod card {
         pub(crate) fn begins(&self, index: usize, tokens: usize) -> bool {
             let s = &self.shared;
             if index == 0 {
+                let owners = crate::inference::cpu_pools::this_step_is_the_owners();
+                s.helpers
+                    .store(self.shares[usize::from(!owners)], Ordering::Relaxed);
                 let late = s.word(0).load(Ordering::Relaxed);
                 let (in_time, rests) = self
                     .lateness
@@ -1081,7 +1098,7 @@ mod tests {
                         .unwrap();
                     for helpers in [0, 3] {
                         let mut team = Team::new(helpers).unwrap();
-                        team.wake(true);
+                        team.wake(helpers);
                         let mut got = vec![9f32; tokens * hidden];
                         answer_picks(&ffn, &picks, &x, hidden, &mut team, &mut got).unwrap();
                         assert_eq!(got, want, "{t:?} {activation:?} {picks:?}");

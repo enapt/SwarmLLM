@@ -1509,15 +1509,65 @@ fn owner_prefill_pool() -> Option<Arc<rayon::ThreadPool>> {
 /// in place refused that forward or, at the tree's length, turned it wrong
 /// (seen as "a forward of 1 rows inside a tree of 4 positions" between tests
 /// sharing the decode pool).
-fn with_the_callers_scope<R>(f: impl FnOnce() -> R + Send) -> impl FnOnce() -> R + Send {
+///
+/// Beside them, whose request the forward runs (`for_the_owner`), for the work
+/// a layer hands to threads of its own (`this_step_is_the_owners`).
+fn with_the_callers_scope<R>(
+    for_the_owner: bool,
+    f: impl FnOnce() -> R + Send,
+) -> impl FnOnce() -> R + Send {
     let force_standard = crate::inference::attn_kernel::is_force_standard_attn();
     let rows = crate::inference::layers::tree_scope_now();
     move || {
         let _same_kernel =
             crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_standard);
         let _same_rows = crate::inference::layers::RowPositions::carried(rows);
+        let _whose = Whose(FOR_THE_OWNER.replace(for_the_owner));
         f()
     }
+}
+
+thread_local! {
+    /// Is the forward on this thread the machine owner's ([`in_phase_pool`])?
+    static FOR_THE_OWNER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Puts [`FOR_THE_OWNER`] back as it was, a panic included.
+struct Whose(bool);
+
+impl Drop for Whose {
+    fn drop(&mut self) {
+        FOR_THE_OWNER.set(self.0);
+    }
+}
+
+/// Does the forward on this thread serve this machine's owner? False outside a
+/// forward: nobody's work is the swarm's, the narrower of the two.
+#[cfg(any(test, feature = "candle-cuda"))]
+pub(crate) fn this_step_is_the_owners() -> bool {
+    FOR_THE_OWNER.get()
+}
+
+/// Threads for processor work that runs BESIDE a card's step, on threads of its
+/// own: the owner's request's and the swarm's. Both as a decode step's
+/// ([`owner_decode_threads`], [`decode_threads`]), one core left to the thread
+/// that records the steps. Asked outside a forward, where the pool is the
+/// contribution's.
+#[cfg(feature = "candle-cuda")]
+pub(crate) fn threads_beside_a_step() -> (usize, usize) {
+    beside_a_step(
+        owner_decode_threads(),
+        rayon::current_num_threads(),
+        num_cpus::get_physical(),
+    )
+}
+
+/// [`threads_beside_a_step`]'s rule, pure.
+#[cfg(any(test, feature = "candle-cuda"))]
+fn beside_a_step(owner: usize, offered: usize, physical: usize) -> (usize, usize) {
+    let cores = physical.saturating_sub(1).max(1);
+    let swarm = decode_threads(offered, cores);
+    (decode_threads(owner, cores).max(swarm), swarm)
 }
 
 /// Run one forward pass on the pool that suits its phase — and its owner.
@@ -1559,7 +1609,7 @@ pub(crate) fn in_phase_pool<R: Send>(
     experts_in_ram: bool,
     f: impl FnOnce() -> R + Send,
 ) -> R {
-    let f = with_the_callers_scope(f);
+    let f = with_the_callers_scope(for_the_owner, f);
     if cpu_layers > 0 && seq_len > DECODE_SHAPED_MAX_TOKENS && for_the_owner {
         if let Some(pool) = owner_prefill_pool() {
             return pool.install(f);
@@ -2199,6 +2249,34 @@ mod tests {
         );
     }
 
+    /// Work a layer hands to threads of its own goes by whose request the step
+    /// runs: the owner's on every core but the one recording it, a default node's
+    /// swarm on the contribution's four of eight (the rule read the pool alone,
+    /// so the owner's got four too, 2026-12-31).
+    #[test]
+    fn work_beside_a_step_goes_by_whose_request_it_is() {
+        assert_eq!(beside_a_step(8, 4, 8), (7, 4), "a default node");
+        assert_eq!(beside_a_step(4, 4, 8), (4, 4), "the owner said four");
+        assert_eq!(beside_a_step(6, 8, 6), (5, 5), "everything offered");
+        assert_eq!(beside_a_step(1, 1, 1), (1, 1), "one core");
+        assert!(!this_step_is_the_owners(), "outside a forward");
+        for (cpu_layers, seq_len) in [(0, 1), (9_997, 1), (9_997, 4), (9_997, 64)] {
+            for owners in [true, false] {
+                let seen = in_phase_pool(seq_len, cpu_layers, owners, false, || {
+                    // A forward run meanwhile on this thread is its own.
+                    let inner = in_phase_pool(1, 0, !owners, false, this_step_is_the_owners);
+                    (this_step_is_the_owners(), inner)
+                });
+                assert_eq!(
+                    seen,
+                    (owners, !owners),
+                    "{cpu_layers} layers, {seq_len} rows"
+                );
+            }
+        }
+        assert!(!this_step_is_the_owners(), "put back after the last");
+    }
+
     /// A job handed to a pool thread reads its CALLER's tree positions — none,
     /// for an ordinary forward — whatever the thread running it has set: a
     /// thread waiting inside a tree's forward may run another forward, and it
@@ -2207,7 +2285,7 @@ mod tests {
     #[test]
     fn a_job_reads_its_callers_tree_positions_not_the_threads_it_runs_on() {
         use crate::inference::layers::{row_positions_now, RowPositions};
-        let plain = std::thread::spawn(|| with_the_callers_scope(row_positions_now))
+        let plain = std::thread::spawn(|| with_the_callers_scope(false, row_positions_now))
             .join()
             .unwrap();
         let tree = RowPositions::new(vec![5, 6, 6, 7]);
@@ -2217,7 +2295,7 @@ mod tests {
             Some(vec![5, 6, 6, 7]),
             "the thread's own positions are put back after the job"
         );
-        let carried = with_the_callers_scope(row_positions_now);
+        let carried = with_the_callers_scope(false, row_positions_now);
         drop(tree);
         assert_eq!(
             std::thread::spawn(carried).join().unwrap(),
@@ -2228,7 +2306,7 @@ mod tests {
         let t = crate::inference::draft_tree::DraftTree::new(4, vec![None, Some(0), None]).unwrap();
         let (positions, seen) = t.rows_for(4, 3).unwrap();
         let _tree = RowPositions::for_tree(positions, seen.clone());
-        let carried = with_the_callers_scope(|| {
+        let carried = with_the_callers_scope(false, || {
             crate::inference::layers::tree_scope_now().and_then(|s| s.visibility)
         });
         assert_eq!(

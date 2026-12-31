@@ -2515,8 +2515,8 @@ by use): Qwen3-30B-A3B Q2_K decode 31.5-37.8 vs 25.8-27.3 tok/s; 12-31 a missing
 copied beside the step (66.5 to 80.6 tok/s, `bank_answers`). Launch cuts are done: a dense card step is bound by
 the weight read (7B: 13.6 ms of kernels, ~82% of bandwidth).
 
-**Next:** (5)(f): gpt-oss in banks shipped 12-31 (25.7 to 56.4 tok/s); its 13 MB experts answered by every core offered
-since 12-31 (four before: 54.7 to 60-63 tok/s, `answer_threads`); left: that on a computer with more cores or slower ones among them. (5)(h) counted 12-31, not a lever: beside a processor BY LAYER
+**Next:** (5)(f): gpt-oss in banks shipped 12-31 (25.7 to 56.4 tok/s); its 13 MB experts answered by every core but one
+for the owner's own replies since 12-31 (four before: 14% more in the mean, 7% on a cool laptop, `answer_threads`, `threads_beside_a_step`); left: that on a computer with more cores or slower ones among them. (5)(h) counted 12-31, not a lever: beside a processor BY LAYER
 checks of 2-16 words pay (Qwen3 14B 11-29% less time than their words one by one, Gemma 4 12B 19%), in a bank under the slots' cap they cost 2-4% (`n1231/wide.py`). (5)(C)(a): price a banked placement from its hit rate once a peer's banked decode is measured (planner now
 prices it as the by-layer share, ~1.3x slow). Item 2: measure a split card share at P0 vs P3 before building a
 keep-awake kernel (a split that cannot guess runs the card at 435 MHz, 6.6 vs 15.4 tok/s). Item 3: capture the split's
