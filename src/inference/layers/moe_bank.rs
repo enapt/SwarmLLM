@@ -101,7 +101,7 @@ pub(crate) fn a_prompt_leaves_its_experts() -> bool {
 /// 17 and raised them from 83.7 to 86.4 tokens a second; gpt-oss's, 4 GB over
 /// its layers, put the first word off by 0.15 s and were found no more often
 /// (2026-12-31, RTX 3070 Laptop).
-const LARGE_EXPERT_BYTES: usize = 4 << 20;
+pub(super) const LARGE_EXPERT_BYTES: usize = 4 << 20;
 
 /// A word this many back counts half of the last one in [`experts_to_keep`].
 const KEEP_HALF_LIFE: f64 = 16.0;

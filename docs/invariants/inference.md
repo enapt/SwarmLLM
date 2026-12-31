@@ -5316,8 +5316,13 @@ bus is four times a laptop's and may win. The mean, not the median: the word tha
 
 **The threads must not sleep between two layers.** The first version spread each product over a rayon pool: 0.09-0.10 ms an expert, half of it
 waking the pool up, and woke the wrong thread for it (`ThreadPool::install` runs on a worker, not on the caller): level with
-the old way. `answer_team::Team` is four threads that watch a counter while replies are written and sleep 60 ms after the
+the old way. `answer_team::Team` is threads that watch a counter while replies are written and sleep 60 ms after the
 last step; never more than the owner offers (`cpu_pools::decode_threads`).
+
+**How many threads goes by an expert's size** (`answer_threads`, 2026-12-31). Four for one of 4 MB or less: the 30B's (1.6 MB, 0.065 ms) wrote
+80.3, 79.6 and 82.0 tok/s at 3, 4 and 6. All the owner offers for a larger one: gpt-oss-20b's 13 MB, 4 / 6 / 8 threads in turns there and back
+(`n1231/round_s.sh`): 53.2 and 56.2, 60.0 and 60.7, 64.1 and 61.7 tok/s. The same bits at any number: the tasks are 64 weight rows however many
+take them. A/B `SWARMLLM_BANK_ANSWER_THREADS=4`.
 
 **Few threads for the copies.** They cross the link the answers cross, behind every read already queued. 42 copies a step beside
 48 answered layers (`~/swarmllm-gate/n1231/mail/beside.cu`): 2 blocks copy at 5.8 GB/s and leave the step at 6.77 ms against

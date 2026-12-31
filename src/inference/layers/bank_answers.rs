@@ -79,12 +79,27 @@ const FILL_BLOCKS_BESIDE: usize = 2;
 #[cfg(feature = "candle-cuda")]
 const BACKLOG_MB: usize = 64;
 
-/// Threads an answer spreads over, the watching one among them: a
-/// product streams its weights from memory, and four cores take all a desktop
-/// or laptop memory gives. They stay awake while replies are written
-/// ([`Team`]). `SWARMLLM_BANK_ANSWER_THREADS`.
-#[cfg(feature = "candle-cuda")]
+/// Threads the answer for a small expert spreads over, the watching one among
+/// them. 1.6 MB is read in 0.065 ms, and two barriers cost as much: 3, 4 and 6
+/// threads wrote Qwen3-30B-A3B at 80, 80 and 82 tokens a second.
+#[cfg(any(feature = "candle-cuda", test))]
 const ANSWER_THREADS: usize = 4;
+
+/// Threads an answer spreads over where its experts are `expert_bytes` large and
+/// the owner offers `offered`. A large one is a read worth every core: 13 MB
+/// took four threads 0.5 ms, ten of the 14.5 ms of a gpt-oss-20b word, and 4, 6
+/// and 8 threads wrote it at 54.7, 60.4 and 62.9 tokens a second (Ryzen 7
+/// 5800H, eight cores, 2026-12-31). They stay awake while replies are written
+/// ([`Team`]). `SWARMLLM_BANK_ANSWER_THREADS`.
+#[cfg(any(feature = "candle-cuda", test))]
+fn answer_threads(expert_bytes: usize, offered: usize) -> usize {
+    let most = if expert_bytes > super::moe_bank::LARGE_EXPERT_BYTES {
+        usize::MAX
+    } else {
+        ANSWER_THREADS
+    };
+    most.min(offered).max(1)
+}
 
 /// One pick of a step: the expert, the token (a row of the step) and its weight.
 type Pick = (usize, usize, f32);
@@ -794,7 +809,7 @@ mod card {
                 num_cpus::get_physical().saturating_sub(1),
             );
             let width = match number_from("SWARMLLM_BANK_ANSWER_THREADS", 0) {
-                0 => ANSWER_THREADS.min(offered),
+                0 => answer_threads(a_copy, offered),
                 asked => asked,
             };
             let team = Team::new(width - 1).map_err(candle_core::Error::wrap)?;
@@ -981,6 +996,20 @@ pub(crate) fn seat_the_banks(_moes: Vec<(std::sync::Arc<ExpertBank>, MoeFfn)>) -
 mod tests {
     use super::*;
     use candle_core::quantized::GgmlDType;
+
+    /// A large expert is answered by every core offered, a small one by a few,
+    /// and neither by more than the owner gives.
+    #[test]
+    fn a_large_expert_is_answered_by_every_core_offered() {
+        let (small, large) = (1_630_000, 13_000_000);
+        assert_eq!(answer_threads(large, 7), 7);
+        assert_eq!(answer_threads(small, 7), ANSWER_THREADS);
+        for bytes in [small, large] {
+            assert_eq!(answer_threads(bytes, 2), 2);
+            assert_eq!(answer_threads(bytes, 0), 1);
+        }
+    }
+
     use candle_core::{Device, Tensor};
 
     /// An answer is what the layer's own processor products make of the same
