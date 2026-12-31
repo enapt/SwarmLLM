@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #834**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #835**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -2164,16 +2164,6 @@ failure to bind is no error), behind a look at everything that judges an address
 `dashboard_trust`, `relay.rs`, private mode): each has to know a home IPv6 address from a public one first.
 
 ### Speed on one computer
-
-#### #834 — A release waits up to two hours for an Apple Silicon Mac at GitHub, for one file
-`P2` · ci, release · **PARTIAL** (built and rehearsed, a release owed) — 2026-12-31 · related: #557 · history: held up v0.3.360, .363 and .370 (100 minutes, five tries)
-
-**Now:** the file is built on `macos-15-intel` (1 of 15 jobs lost there, 39 of 65 on `macos-15`; runner-images #15291), warmed by `cache-warm.yml`
-(40-45 min cold), and `mac-start.yml` starts that very file on Apple Silicon, named by its hash. `release.py` asks for the start once the file is up; only the
-publishing waits for it. Trial 52882901062: valid signature, started and answered on an M1. Rehearsal 52896022799 (12-31, warm cache): 24.6 min, less than the
-Intel Mac's own file (28.8), all nine files in 29, and the Mac's started and answered (run 52899797223) under the draft's hash.
-**Next:** the first release cut this way; then close.
-**Keep:** nothing ships unstarted. When GitHub drops the Intel image (fall 2027) or finds its machines, the cell goes back to `macos-15` without `cross`.
 
 #### #833 — A small graphics card's split is placed without the room its worker takes later
 `P3` · memory · **OPEN** (by arithmetic, not measured) — 2026-12-30 · related: #365, #831
@@ -5063,7 +5053,7 @@ runs a machine short on purpose. Taken: leave memory free, always.
 available of which most was files. TinyLlama (916 MB) refused with 213 to give. **Changed the same day:** an ask that takes what programs use steps back and holds until its host has
 looked, instead of ending; what comes ask by ask adds up; a host that gave is asked again after ten minutes, one asked in vain after 10, 20, 40 minutes, up to six hours.
 In a guest like it 240 MB came back in 36 s where 60 had, and no swap was lost where 366 MB had been, in half a second.
-**Next:** (1) the same machine on the release that has it: `host_asked` in `/api/admin/peers` should read tens of seconds, and its offer grow over an hour. (2) Even whole, it has ~4.5 GB for a model of 5.4: it should offer the layers that fit.
+**Next:** (1) the same machine on v0.3.371, the first that has it: `host_asked` in `/api/admin/peers` should read tens of seconds, and its offer grow over an hour. (2) Even whole, it has ~4.5 GB for a model of 5.4: it should offer the layers that fit.
 If its host returns less than 100 MB a second, a 5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part.
 
 #### #794 — A Mac offered memory its owner's programs were using
@@ -6603,6 +6593,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #834 — A release waited up to two hours for an Apple Silicon Mac at GitHub, for one file — CLOSED 2026-12-31: the file is built on an Intel Mac (`macos-15-intel`, `cross`) and `mac-start.yml` starts that very file on Apple Silicon, named by its hash, beside the check; v0.3.371 was the first cut that way (built in 24 min, started 6 min after it was up, nothing waited for it). When GitHub drops the Intel image (fall 2027) the cell goes back to `macos-15` without `cross` → `docs/plans/release_pipeline.md`
 - #831 — A model kept partly on the graphics card could refuse a long question although it had planned for one that long — FIXED 2026-12-30 (`hybrid::short_of_the_planned_conversation`: what the worker takes once it is placed is left free) → `docs/invariants/memory.md` § "A split's processor share is charged to the machine"
 - #826 — A re-plan within one request found a peer's room taken by the part it was first given, and could be refused for room it held itself — FIXED 2026-12-31 (a prompt pass drops what the same request left over other layers it shares, and the peer's own question counts it: `kv_cache::left_by_an_earlier_plan`)
 - #830 — Every turn of a long chat with a 20-30B mixture was read again from its first word on a computer short of memory — FIXED 2026-12-30 (`SnapshotHome::InPlace`: the finished cache is kept as it is where no copy fits) → `docs/invariants/memory.md` § "Under WSL2 a card's saved prompts live in host RAM"; a split's part: #832

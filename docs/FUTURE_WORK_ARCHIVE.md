@@ -32193,3 +32193,15 @@ From § "▶ PRIORITIES" of `FUTURE_WORK.md`, word for word; its shortened line 
   #704-#706 (the drafter's first word, its kept prompt, a copied reply), #713 (the drafter back on the card), #739 (no computer stuck
   under half trust), #725/#738/#740/#741 (a picture read, answered and led by OTHER computers: only our rigs
   have shown it), #115 (4) (a picture to a Gemma 4 26B or 31B split between computers), #720 (cached tokens in a hand-off's usage), #711 on a real newcomer's first screen, #748 with a volunteer's jobs in it.
+
+## Entry closed 2026-12-31, as it stood
+
+#### #834 — A release waits up to two hours for an Apple Silicon Mac at GitHub, for one file
+`P2` · ci, release · **PARTIAL** (built and rehearsed, a release owed) — 2026-12-31 · related: #557 · history: held up v0.3.360, .363 and .370 (100 minutes, five tries)
+
+**Now:** the file is built on `macos-15-intel` (1 of 15 jobs lost there, 39 of 65 on `macos-15`; runner-images #15291), warmed by `cache-warm.yml`
+(40-45 min cold), and `mac-start.yml` starts that very file on Apple Silicon, named by its hash. `release.py` asks for the start once the file is up; only the
+publishing waits for it. Trial 52882901062: valid signature, started and answered on an M1. Rehearsal 52896022799 (12-31, warm cache): 24.6 min, less than the
+Intel Mac's own file (28.8), all nine files in 29, and the Mac's started and answered (run 52899797223) under the draft's hash.
+**Next:** the first release cut this way; then close.
+**Keep:** nothing ships unstarted. When GitHub drops the Intel image (fall 2027) or finds its machines, the cell goes back to `macos-15` without `cross`.
