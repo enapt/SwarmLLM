@@ -2159,6 +2159,17 @@ failure to bind is no error), behind a look at everything that judges an address
 
 ### Speed on one computer
 
+#### #834 — A release waits up to two hours for an Apple Silicon Mac at GitHub, for one file
+`P2` · ci, release · **OPEN** (trial running) — 2026-12-31 · related: #557 · history: held up v0.3.360, .363 and .370 (100 minutes, five tries)
+
+**Now:** GitHub had no `macos-15` machine for 39 of our last 65 jobs, and no `macos-15-intel` for 1 of 15. Every Apple Silicon label is short
+(`actions/runner-images` #15291, relief expected early 2027), so another label does not help. Trial: branch `bench/mac-cross`, run 52882901062.
+**Next:** if the trial's file is signed (`codesign --verify`), starts and answers on Apple Silicon: `release.yml`'s `macOS aarch64` cell asks for
+`macos-15-intel` from its third attempt on (`github.run_attempt` in `runs-on`; the trial's job `attempt` must say 24.04 on its repeat), builds with
+`--target aarch64-apple-darwin` there and puts the file where the later steps look. Its start becomes a job of its own that `release.py` asks for before it publishes.
+**Keep:** the file is started on an Apple Silicon machine before it ships. `runner` is one of the fields `cache_warm_mirrors_the_release_matrix` compares.
+Prior art: GitHub's contexts table (`github` may be read in `runs-on`; `run_attempt` grows with each repeat); Apple's linker signs arm64 output ad hoc, and an arm64 Mac refuses an unsigned program.
+
 #### #833 — A small graphics card's split is placed without the room its worker takes later
 `P3` · memory · **OPEN** (by arithmetic, not measured) — 2026-12-30 · related: #365, #831
 
@@ -2501,7 +2512,8 @@ copied beside the step (66.5 to 80.6 tok/s, `bank_answers`). Launch cuts are don
 the weight read (7B: 13.6 ms of kernels, ~82% of bandwidth).
 
 **Next:** (5)(f): gpt-oss in banks shipped 12-31 (25.7 to 56.4 tok/s); left: which misses EARN a copy (now any, while fewer than 64 MB
-wait) and fewer slots where a miss is cheap (a replay at 32 slots of 128: 76 misses a word against 36 at 50). (5)(C)(a): price a banked placement from its hit rate once a peer's banked decode is measured (planner now
+wait) and fewer slots where a miss is cheap (a replay at 32 slots of 128: 76 misses a word against 36 at 50). (5)(h): `CheckCost` learns from two-word
+checks and then reads a wide one as no dearer; the slots cap that in a bank, but no other model beside a processor: count the wide checks bought and lost there. (5)(C)(a): price a banked placement from its hit rate once a peer's banked decode is measured (planner now
 prices it as the by-layer share, ~1.3x slow). Item 2: measure a split card share at P0 vs P3 before building a
 keep-awake kernel (a split that cannot guess runs the card at 435 MHz, 6.6 vs 15.4 tok/s). Item 3: capture the split's
 guess forward as a graph. Across computers: (a) a tree of the head's guesses, (c) choose stand-in vs drafter by kept

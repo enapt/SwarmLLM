@@ -116,7 +116,7 @@ Two rehearsals on 2026-12-25 built every file into a private draft (`release.yml
 | Paid Mac machines | possible later if the shortage outlasts the winter |
 | A trial group of computers before everyone updates | worth having; needs an update channel in the program first |
 | A shorter gate | see above |
-| Building the Apple Silicon file on GitHub's Intel Macs, which are not short (0 of 29 release jobs lost) | it would end that wait, and it changes how a shipped file is made, for 1 release in 11. The next step if the shortage gets worse; the file must still be started on an Apple Silicon machine before it ships |
+| Building the Apple Silicon file on GitHub's Intel Macs, which are not short (0 of 29 release jobs lost) | **taken up again on 2026-12-31** (FUTURE_WORK #834): the shortage got worse, 39 of 65 jobs lost against 1 of 15 on Intel, and v0.3.370 waited 100 minutes for this one file. The file must still be started on an Apple Silicon machine before it ships |
 
 ## The instructions and hooks (same audit)
 
