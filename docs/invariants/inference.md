@@ -11490,8 +11490,8 @@ llama.cpp's own `llama-bench` on this card and file: 5,019 tokens a second read 
 
 So both take it from 5, where a K-quant takes it from 4 and Q8_0 from 7.
 
-**The model browser** offers such files (`model::huggingface::quant_is_unreadable` reads `READABLE_IQ_TYPES`) and recommends Q4_K_M, the smallest
-Q4, then an IQ4, then the first file this engine reads (`admin_hf::search::recommended_file`). `OnProcessorBecause::WeightFormatNeedsTheProcessor`
+**The model browser** offers such files and recommends Q4_K_M, the smallest
+Q4, then an IQ4, then the first file this engine reads (`admin_hf::search::recommended_file`; next section but one for lower ones). `OnProcessorBecause::WeightFormatNeedsTheProcessor`
 stays in the wire types: releases up to v0.3.363 still say it.
 
 ## NVFP4: a four-bit float with a scale every sixteen values, on the processor and on the card (2027-01-01, FUTURE_WORK #404)
@@ -11510,6 +11510,102 @@ experts), and the same three tests hold them.
 
 **Never written by us**: a K-quant of the same size says more. And never a member of `swarmllm_types::Quantization` without a feature bit: an
 older peer cannot read the word.
+
+## A card kernel is compiled alone, when it is first launched (2027-01-01)
+
+Candle's kernels and ours ship as PTX, which the card's driver turns into machine code on the user's computer. `cuModuleLoadData`
+compiles EVERY kernel of the module it is handed, and the driver's cache is keyed by the module's text: a new install compiled all of
+it, and so did every release that changed one line of one kernel. Measured with the driver's cache off (RTX 3070 Laptop,
+`~/swarmllm-gate/n0101/jit.c`): `quantized.ptx` 6.7 s in v0.3.371 (7.1 MB) and 9.0 s with the formats of this day (10.4 MB, 264
+kernels), `binary.ptx` 5.5 s, `conv` 1.3, `unary` 1.2, `decode_attn` 1.2, `indexing` 1.1, `delta_rule` 1.0; the rest 2.2. The six kernels of
+`quantized.ptx` that a Q4_K_M model launches: 0.19 s. All 264 one by one: 10.0 s, and the same 2.1 MB of the card.
+
+So `cuda_backend/ptx_parts.rs` reads where each kernel, table and function of a module lies (once a process), and a kernel's first
+launch loads a module of the three head lines, that kernel, and the tables and functions it names, followed until nothing new is named
+(`LoadedKernels::load`, for candle's modules and ours alike). What the reader does not know (a `.section`, a block comment, a
+text cut short) makes it answer "not this module", and then, or where the driver refuses a piece, the module is loaded whole as before.
+Measured (2027-01-01, `~/swarmllm-gate/n0101/first_reply.sh`, Qwen3.5-4B Q4_K_M whole on the card, one binary, the driver's cache empty): load,
+504 tokens read and 8 written took 16.3 s, and 35.6 s with whole modules; with the cache filled 16.9 and 15.7 s, nearly all of it the file.
+The cache then holds 1 MB in place of 9.
+
+**A kernel may now be loaded while a graph is recorded.** It could before too (a module's first kernel). The driver takes it: a
+module loaded inside a `THREAD_LOCAL` capture leaves the recording intact and the graph writes every value
+(`~/swarmllm-gate/n0101/capload.c`). What a capture may not see is MMQ's own shared-memory limit (`mmq_prepare_few_rows_once`), which this
+does not touch.
+
+Prior art: CUDA's lazy loading (the default since 12.2) puts off LOADING a kernel, not compiling a PTX module, which costs the same
+either way (2026-10-27). `nvcc -fdevice-code-split` and one file a kernel do this at build time; PyTorch and llama.cpp ship machine code
+for the common cards instead, hundreds of MB of it. Guard `every_card_kernel_loads_alone` (896 kernels, none needing its module whole).
+A/B `SWARMLLM_CARD_KERNELS=whole`.
+
+## The formats of three bits and less: signed bytes and one odd scale every sixteen (2027-01-01, FUTURE_WORK #404)
+
+**Why.** The headers of the most downloaded uploads, read on 2026-12-31 (`~/swarmllm-gate/n0101/types/scan.py`): of the files of
+Qwen4 35B-A3B, Qwen3.8 27B, Gemma 4 26B-A4B, Muse Glimmer and Inkling 2 below Q4_K_M nearly every one held tensors in these types,
+whatever its name said — "Q2_K_XL", "Q3_K_XL", "Q3_K_M", "UD-IQ4_XS" and one "UD-Q4_K_S" too. All were refused. They are the files that put
+a 27B whole on an 8 GB card.
+
+**The formats** (`ggml-common.h`). A super-block of 256 weights under one f16; a group of eight is a row of a fixed table (two rows of
+four for IQ3), its signs, and a small scale every 16 or 32 values that stands for an odd number:
+
+| type | ggml | bytes a 256 | a group of 8 | a scale |
+|---|---|---|---|---|
+| IQ1_S / IQ1_M | 19 / 29 | 50 / 56 | one of 2,048 rows of -1, 0, 1, moved by an eighth up or down | 3 bits every 32 / 16 |
+| IQ2_XXS / IQ2_XS / IQ2_S | 16 / 17 / 22 | 66 / 74 / 82 | one of 256 / 512 / 1,024 rows; 7, 7 or 8 signs | 4 bits every 32 / 16 / 16 |
+| IQ3_XXS / IQ3_S | 18 / 21 | 98 / 110 | two of 256 / 512 rows of four; 7 or 8 signs | 4 bits every 32 |
+| Q2_0 | 42 | 72 | no table: two bits, -1 to 2; blocks of 64 | none |
+
+With seven signs the eighth makes the number of negative values even.
+
+**One product for seven formats.** Said as four rows, 32 flags and two odd scales every 32 weights (`grid_quants::Run`) they are the
+same thing, so a format is only the way it is taken apart (`Grid::run`) and there is one several-row product, AVX2 and NEON
+(`dot_some`). A run is taken apart once for all the rows of a call. IQ1's row plus or minus an eighth is `8·g ± 1` eighths, so the shift
+is the value's own (`Flags::Shifts`).
+
+**A run goes from the table into a register, never through memory.** The first kernel wrote a super-block's 256 values eight bytes at a
+time and read them back 32 at a time, which a processor cannot forward from its store buffer. One thread of a Ryzen 7 5800H, ns per 32
+weights at one row, first kernel -> this one | llama.cpp master (`dlsym` of its own `ggml_vec_dot_iq*_q8_K`, 8 MB of random blocks): IQ2_XXS
+3.50 -> 1.96 | 1.86, IQ2_XS 3.10 -> 2.54 | 2.04, IQ2_S 3.27 -> 2.25 | 1.87, IQ3_XXS 4.12 -> 2.92 | 2.70, IQ3_S 4.44 -> 3.19 | 3.05, IQ1_S 3.06 -> 2.12
+| 1.90, IQ1_M 3.77 -> 2.91 | 1.94. A row of eight costs 0.7-0.8, where llama.cpp has no several-row kernel. The products are its
+products (0 apart; IQ1 1e-6: it sums the shift on its own).
+
+**These formats are bound by arithmetic, so the owner's step may use every core.** 3-4.5 GB/s a thread against Q4_K's 22:
+`hybrid::mostly_low_bit` (most of the weight bytes the processor holds) opens the owner's calibration
+(`SplitModel::a_step_may_use_every_core`, `cpu_pools::owner_decode_threads`), which still has to win side by side.
+Qwen3.8-27B UD-IQ2_XXS with 58 of its 64 layers on an 8 GB card wrote 8.7-9.5 tok/s with the first kernel at the contribution's four
+threads and 11.8-14.5 with this one and the wider step; llama.cpp at the same split and eight threads 14.0.
+
+**Checked bit for bit**, as IQ4's and NVFP4's were: `examples/grid_reference.c` prints what llama.cpp's own type traits make of a
+generator that `inference::grid_tests` repeats. The dequantized values are its bits for all eight; the product is for IQ2 and
+IQ3 on AVX2, and within 1e-6 of the size of its terms for IQ1, Q2_0, the plain loop and NEON. Several rows are each the row alone,
+to the bit.
+
+**On a card**: the five kernels every weight type needs (above, "A weight type is read by five kernels on a card"). The products
+are llama.cpp's (`vecdotq.cuh`) in `candle-kernels/src/grid_quants.cuh`, which `quantized.cu` and the experts' kernels share; ids 23 to 30
+of `moe_card::kernel_type`. **llama.cpp has no MMQ for IQ1_M**: more than eight rows of it go to cuBLAS on the f16 copy, and
+`mmq_fewest_rows_default` answers 9. The other tables' lines (4 rows) are a k-quant's, unmeasured.
+In a trace of the 27B's prompt (512 rows) each layer's products took what llama.cpp's take on the same card.
+
+**Never the default.** Until these were read the search could not pick one. Now a repository's pick is made as before and one of
+these only where it offers nothing else, the heaviest then (`huggingface::is_a_last_resort`, asked by `recommended_file` and
+`offered_quant`): a reply suffers below Q3_K, and who chose no file should not get that one. The search's own simple quantizer
+(`Grid::pack`) exists for tests; no file is written in these types here.
+
+**A model whose weights a build cannot read is refused by its header** (`ModelRefusal::UnreadableWeights`,
+`HeaderCache::unreadable_weights`). Such a header has no geometry, and `refused_model` read "not known" as "not refused": a node was
+free to fetch the parts from a peer, announce them, be asked for its layers and fail as it loaded them. The type is remembered
+against the file's stamp, so asking again costs no parse.
+
+**Checked on real files** (mradermacher's Llama 3.2 3B, 120 tokens of prose, every position's scores beside llama.cpp's on the same device,
+`~/swarmllm-gate/n0101/lowbit/scores.sh`; median cosine, and how often the first choice is the same):
+
+| | processor | card |
+|---|---|---|
+| IQ1_S | 0.999261, 115 | 0.999289, 112-114 |
+| IQ1_M | 0.999540, 117 | 0.999848, 117-118 |
+| IQ2_XS | 0.999323, 119 | 0.9997, 120 |
+| IQ2_M | 0.999358, 119 | 0.99975, 119 |
+| IQ3_XXS | 0.999356, 118 | 0.99979, 118 |
 
 ## The popular models of 2026-11-02, checked against llama.cpp master on the processor and the card
 
@@ -12228,6 +12324,43 @@ reference's rounding: with llama.cpp's KV cache in f32 (`REF_KV_F32=1`) it reads
 reading our prompt in one pass instead of 512-token chunks changes nothing. Tests:
 `linear_and_yarn_scaling_are_read_and_nothing_else`, `yarn_ramps_the_slow_pairs_to_the_factor`
 (Qwen3's 128K setting worked by hand: ramp from pair 23 to 40, lift 1 + 0.1 ln 4).
+
+## Inkling 2: a mix of residual streams, no rotation, short convolutions, layers that run three times (2027-01-01, FUTURE_WORK #390)
+
+**What it is.** `inkling2` and `inkling2_loop` (Inkling-2-Mini, 26B: 24 layers, 128 experts of which 8 answer a word, 15.5 GB at
+Q4_K_M). Ported from llama.cpp master (`src/models/inkling2.cpp`, `inkling2-loop.cpp`, read 2026-12-31) by way of a numpy model
+checked against llama.cpp on the same files, which is what settled every figure before any Rust was written.
+
+What no other family here does (`layers/inkling2.rs`, `split/loader/inkling2.rs`):
+
+- **Residual blocks.** Every `attn_res.block_size` layers a new stream begins and the old one is kept. Each half of a layer reads a
+  mix of them all, weighted by how each one's normed row answers a learned query (`mix`). The norm there adds 1e-6 whatever the
+  file's epsilon is (`STREAM_EPS`). What crosses to another computer would be every stream, so a split of it is not built.
+- **No rotation.** A score takes a learned bias by distance, asked with a query of the row's own, and a sink the row makes itself
+  (`Weights::attend`). A layer that reads the whole conversation sharpens its scores past a floor by the logarithm of the position.
+- **Short convolutions** of four rows behind the keys, the values, the attention's answer and the experts'. The last rows a run read
+  are kept as a recurrent layer keeps its state (`SsmState`), so a guess taken back and a saved prompt work as they do there.
+- **The loop.** Layers `[start, end)` run `count` times. One `Run` is one pass of one layer: the passes share their weights and each has
+  its own cache, so the cache is sized by runs, not by the file's layers (`schedule`, `kv_budget`). A later pass begins from what the
+  first one read and takes messages from the pass before (`Control`).
+- **Experts** routed by a sigmoid, gate and up in one matrix, a scale an expert beside them.
+- **The vocabulary is padded**: the ids past `vocab_size_unpadded` are never a choice (`padded_tokens`).
+
+**Checked on small files** (`examples/make_tiny_inkling2_gguf.py`; f32, Q8_0, NVFP4 experts, no loop): cosine above 0.9995 at every
+position however the prompt is cut, and `tests/fixtures/inkling2_loop_tiny.gguf` keeps llama.cpp's scores in the tests. The processor
+runs the glue between the products over plain rows and a card runs candle's ops:
+`the_processors_rows_are_the_composed_ops` holds the two together, to 1e-3 for a head 24 wide. That bound is the cache's: a key on
+the edge between two half-precision values rounds either way, and with full-precision caches (`SWARMLLM_KV_F16_PROCESSOR=0`) the same
+test passes at 5e-5.
+
+**Checked on the real file** (Inkling 2 Mini, bartowski's Q2_K, 11.9 GB, 2027-01-01; `~/swarmllm-gate/n0101/ink/real_check.sh`). Along llama.cpp's own
+greedy replies to two prompts, 48 words each, our first choice is its next word at 48 and 47 on the processor and at 48 and 47 with the layers
+on an 8 GB card and the experts in memory (the one place is a tie). Through a node its thinking, its answer and a second turn come apart
+as they should.
+
+**Correct, and not yet fast**: 6.7 tok/s there, where llama.cpp writes 15.3-16.9 with the same placement (`-ngl 99 -ncmoe 24`). A step makes about
+10,000 card launches, some 200 a layer: each stream is normed, weighed and added by an op of its own, and a launch costs the processor
+~11 us whatever it computes (the card was busy 45 ms of a step). So the family stays in `ModelArch::awaits_a_real_check`.
 
 ## Muse Glimmer: a gate on attention's output, three windowed layers in four, global layers that turn nothing (2026-12-27, FUTURE_WORK #390)
 

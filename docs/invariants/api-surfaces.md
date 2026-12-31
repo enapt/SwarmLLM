@@ -943,7 +943,15 @@ A message inside a turn ends in `<|eom|>`, the turn in `<|eot|>`, so `<|eom|>` i
   only the five entities undone. A call cut short stays open, so it is never run.
 - **The scratchpad budget** (`scratchpad_budget::SCRATCHPADS`) knows both families' markers.
 
-**Its template** carries HuggingFace's `{% generation %}` … `{% endgeneration %}`, which marks what the assistant wrote and
+**Inkling's reply** (1 and 2, 2027-01-01) opens nothing the prompt began: the prompt ends on the last message's `<|end_message|>` and
+the model writes every header itself. `<|message_model|><|content_thinking|>…<|end_message|>` is its thinking,
+`<|message_model|><|content_text|>…` the answer, `<|message_model|>NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}` a call, and
+`<|content_model_end_sampling|>` its end of generation. The same reader takes it (`harmony`, `INKLING_TURN`), with a list of markers of
+its own, so that an answer in one family may quote the other's. A call's name is the JSON's, as in llama.cpp's
+`common/parsers/inkling.cpp`; the template asks for an effort as a number and is asked for its least where the caller named none
+(`chat_template::vars`). Its template is checked byte for byte against jinja2 (`inkling_2_renders_as_jinja2_renders_it`).
+
+**Muse's template** carries HuggingFace's `{% generation %}` … `{% endgeneration %}`, which marks what the assistant wrote and
 renders its body unchanged; no Jinja but `transformers`' parses it, and an unparsed template meant the fallback chain:
 a prompt in a shape the model never saw. `chat_template::without_generation_tags` turns each into an `if true` with the
 same whitespace marks. Checked byte for byte against jinja2 with that tag added

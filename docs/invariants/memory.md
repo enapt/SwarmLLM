@@ -4001,7 +4001,8 @@ pool the work RAN on; fails with the branch disabled),
 `the_owners_prompt_is_read_on_every_core_unless_the_operator_said_otherwise`.
 
 **The owner's decode step of experts in RAM, and every width confirmed side by side** (2026-11-04,
-`cpu_pools`, FUTURE_WORK #399 and #396). A one-token step whose processor work is ONLY routed
+`cpu_pools`, FUTURE_WORK #399 and #396; since 2027-01-01 also a step whose processor layers are mostly in a format of three bits or
+less, bound by arithmetic too: `docs/invariants/inference.md` § "The formats of three bits and less"). A one-token step whose processor work is ONLY routed
 experts of card-held layers (`SplitModel::processor_works_only_on_experts`: the card is the main
 device, no layer runs on the processor, one or more keep their experts there) is not dense decode's
 bandwidth-bound shape, and llama.cpp gives every decode step `common_cpu_get_num_math()` threads,

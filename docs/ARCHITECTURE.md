@@ -73,10 +73,12 @@ swarmllm/
 │   │                          quantized/repack.rs — a processor-only Q4_K, Q5_K, Q6_K, Q2_K, Q3_K or Q8_0 weight repacked four rows to a block at load
 │   │                          (`QMatMul::from_arc`), AVX2 + NEON kernels, one per width so every width gives the same bits;
 │   │                          `QStorage::data()` and `QTensor::rows_bytes` hand back the file's bytes (#559, `SWARMLLM_CPU_REPACK=0` = the file's layout);
-│   │                          quantized/host_blocks.rs — a quantized tensor that is a VIEW of blocks another owner holds (an expert in a bank's pinned stack, #366 (5));
+│   │                          quantized/grid_quants.rs + grid_tables.rs — llama.cpp's formats of three bits and less (IQ1, IQ2, IQ3, Q2_0; #404), one product for all
+│   │                          of them (kernels: candle-kernels/src/grid_quants.cuh); quantized/host_blocks.rs — a quantized tensor that is a VIEW of blocks another owner holds (an expert in a bank's pinned stack, #366 (5));
 │   │                          QTensor::gather_rows — read rows out of a quantized tensor
 │   │                          without dequantizing it whole, CPU slice + CUDA index_select
 │   │                          over a byte view; the embedding table is the caller;
+│   │                          cuda_backend/ptx_parts.rs — one kernel out of a PTX module as a module of its own, so the driver compiles only what a model uses;
 │   │                          CUDA dequantize_f16 falls back to the host for UNQUANTIZED
 │   │                          F16/BF16/F32 GGUFs like its dequantize sibling already did —
 │   │                          without it a GPU node loaded such a model then failed every
@@ -196,6 +198,8 @@ swarmllm/
 │                 mxfp4_reference.c — llama.cpp's own MXFP4 code (dequantise, the processor
 │                 dot, the quantiser) on fixed inputs: the figures `mxfp4_tests` asserts
 │                 (gpt-oss's expert format, #390; built by gcc, build line in its header);
+│                 iq4_reference.c / nvfp4_reference.c / grid_reference.c — the same for IQ4,
+│                 NVFP4 and the formats of three bits and less (`grid_tests`, #404);
 │                 swiglu_oai_reference.c — llama.cpp's own `ggml_swiglu_oai` (gpt-oss's
 │                 activation) on fixed inputs past both clamps: the hash
 │                 `swiglu_oai_is_llama_cpps_expression` asserts (built the same way);
@@ -205,7 +209,7 @@ swarmllm/
 │                 linear scaling (#115 (1)); ARCH=gemma4: a shape per layer, V = K on
 │                 global layers, proportional RoPE, output scales (#115 (3)), MOE=1;
 │                 make_tiny_qwen3next_gguf.py / make_tiny_glm4moe_gguf.py /
-│                 make_tiny_gptoss_gguf.py / make_tiny_muse_glimmer_gguf.py / make_tiny_qwen4exp_gguf.py — random-weight files keeping each family's
+│                 make_tiny_gptoss_gguf.py / make_tiny_muse_glimmer_gguf.py / make_tiny_inkling2_gguf.py / make_tiny_qwen4exp_gguf.py / make_tiny_inkling2_gguf.py — random-weight files keeping each family's
 │                 real ratios (#390), for the logits probe against llama.cpp master;
 │                 qwen2_exact_reference.py (Qwen2, Qwen2.5-VL text, Llama, Granite) /
 │                 glm4moe_exact_reference.py / gptoss_exact_reference.py — a float64
@@ -3426,6 +3430,13 @@ decode kernel's combine), biases, template and reply channels are read,
 and it runs since 2026-11-02 — checked on the real gpt-oss-20b against llama.cpp master and
 an exact forward of the file (`docs/invariants/inference.md` § "gpt-oss: the whole forward
 against llama.cpp's"; FUTURE_WORK #390).
+
+### Every weight type of llama.cpp's below four bits is read, but the ternary ones (2027-01-01)
+
+IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and Q2_0 (`quantized/grid_quants.rs`, `grid_quants.cuh`), as NVFP4
+(`BlockNvfp4`), on the processor and on a card; Metal refuses them. What stays refused: `split::UNREADABLE_GGML_TYPES` (TQ1_0,
+TQ2_0, Q1_0), and a node does not take parts of such a model (`SharedState::refused_model`). They are never a default:
+`huggingface::is_a_last_resort`. → `docs/invariants/inference.md` § "The formats of three bits and less".
 
 ### A weight's outer dimensions of 1 are not counted (2026-12-27)
 

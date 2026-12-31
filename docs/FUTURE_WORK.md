@@ -3942,7 +3942,7 @@ lacks parts of (red today). Prior art: Kubernetes' scheduler fits a pod against 
 already requested — the one figure the kubelet admits by; Ceph's CRUSH weight is the one capacity both placement and
 backfill read.
 
-#### #404 — IQ/TQ quantizations: IQ4_NL, IQ4_XS and NVFP4 run, the others not at all
+#### #404 — IQ/TQ quantizations: every IQ type, NVFP4 and Q2_0 run; the ternary ones do not
 `P3` · models · **PARTIAL** — 2026-11-04 · field report 2026-11-03 (the model browser recommended an IQ2_XS inside a repo folder)
 
 **The search half is done (2026-11-04)**: `model::huggingface::cannot_host` reads a file's NAME and the
@@ -3964,10 +3964,11 @@ recommended a file, and a row the swarm runs read "Runs locally" in the browser)
    19-24 → `docs/invariants/inference.md` § "IQ4_NL and IQ4_XS". **Left**:
    (a) **an IQ4 prompt on the processor** takes 3 times a Q4_K_M's (23-34 s against 8-12 s for the same documents, Llama 3.2 3B,
    2026-12-27): no repacked kernel. llama.cpp repacks IQ4_NL (`repack.cpp`, 8x8 for AVX2, 4x4 for ARM), not IQ4_XS, so look there first;
-   (b) **the other types** (NVFP4, id 40, runs since 2027-01-01 → `docs/invariants/inference.md` § "NVFP4"): ids 16-19, 21, 22, 29, 34, 35
-   and master's 41-42 (Q1_0, Q2_0; the reporter's repo carried Q2_0 files) (`split::UNREADABLE_GGML_TYPES`, the one list), each a dequantise, a processor dot and the card's kernels; IQ2/IQ3 also
-   need llama.cpp's grid tables. They are what an ordinary computer needs of Qwen4 (#788): its uploads of 3 bits and below (UD-Q2_K_XL
-   down) keep over a hundred tensors as IQ3_XXS, IQ3_S and IQ2.
+   (b) **TQ1_0, TQ2_0 and Q1_0** (ids 34, 35, 41: `split::UNREADABLE_GGML_TYPES`, the one list). No popular upload carries them (the headers
+   of the most downloaded models, 2026-12-31). The eight below four bits and NVFP4 run since 2027-01-01 → `docs/invariants/inference.md`
+   § "The formats of three bits and less";
+   (c) **unmeasured**: from how many rows a card's tile product pays for them (`mmq_fewest_rows_default` gives them a k-quant's line of 4);
+   whether a repacked processor product pays (each unpacks its blocks once a call today).
 Uploads in several files, and files in a repository folder, are taken since 2026-12-27
 (`model::huggingface::several_files`; `docs/invariants/network.md` § "An upload in several files…"). Refused still, by name: a
 folder's file whose own name has no quantisation (`Q8_0/model.gguf`: two builds would be one model id), and files numbered in
@@ -4027,8 +4028,9 @@ trees of guesses (its rows choose what they read by their place in the text); pi
 llama.cpp. Granite 4.2 runs; Qwen3-VL and Qwen2.5-VL run text only. `qwen3next` (Qwen3-Coder-Next 80B-A3B) and
 `glm4moe` (GLM-4.5-Air) have loaders but are refused until a real file's reply is checked against llama.cpp.
 `qwen4exp` (Qwen4, Qwen3.8-Flash-Next) is #788; `glm5-next` is held (no reference to port). `spark2_5` is a family, not a
-mapping. **Muse Glimmer 30B** (`muse-glimmer`) runs since 2026-12-27, its replies llama.cpp's on the real file (`docs/invariants/inference.md` § "Muse Glimmer"). Other families much downloaded in December 2026 and
-unknown here: Inkling-2-Mini (`inkling2_loop`: layers run more than once), DeepSeek-V4.1-Flash, NemoChonk.
+mapping. **Muse Glimmer 30B** (`muse-glimmer`) runs since 2026-12-27, its replies llama.cpp's on the real file (`docs/invariants/inference.md` § "Muse Glimmer"). **Inkling 2 Mini** (`inkling2`) has its loader since 2027-01-01 and chooses llama.cpp's words on the real
+file (same document § "Inkling 2"), but is refused until it is fast enough: 6.7 tok/s on an 8 GB card where llama.cpp writes 15-17 (a step is ~10,000 card launches). Other families much downloaded in December 2026 and
+unknown here: DeepSeek-V4.1-Flash, NemoChonk.
 
 **Next:** One REAL qwen3next file's reply against llama.cpp (bartowski Q2_K 28.2 GB or larger, on two cards or swarm
 peers, never this 15 GB machine; `SWARMLLM_UNCHECKED_FAMILIES=qwen3next`), then its card split and `supported_list`;
@@ -4060,7 +4062,8 @@ later replies, and later runs, read the driver's cache (34 MB for flash at one h
 driver's cache size limit is not checked). Before the PTX went in, the same calls ran nothing
 and answered garbage. **Candle's own kernels are PTX on EVERY card** (`get_or_load_func` →
 `cuModuleLoadData`), so every card compiles them, once per module, whenever a release changes
-that module's PTX. Measured 2026-10-27 on this RTX 3070 (`~/swarmllm-rig/graph357/lazy_load_probe.py`,
+that module's PTX — until 2027-01-01: a kernel is compiled alone at its first launch
+(`docs/invariants/inference.md` § "A card kernel is compiled alone, when it is first launched"). Measured 2026-10-27 on this RTX 3070 (`~/swarmllm-rig/graph357/lazy_load_probe.py`,
 the release build's `quantized.ptx`, 5.7 MB, 129 kernels): **7.4 s** to load with the cache off
 (`CUDA_CACHE_DISABLE=1`), lazy or eager alike — the driver compiles the WHOLE module at load,
 and each function's first `cuModuleGetFunction` then costs 0.1 ms — against 39 ms from the cache.
@@ -6591,6 +6594,9 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #138 (1k) — A Qwen 3.5 or 3.8 model kept partly on the processor read a long question with its recurrence and norms on the processor, a layer's products crossing to the card one by one — BUILT 2027-01-01 (each such layer is read whole on the card; 1.6x) → `docs/invariants/inference.md` § "A split's processor-held layers read a prompt whole on the card"
+- #228 (6) — The delta rule read a prompt a row at a time where the card's tensor cores can take sixteen — BUILT 2027-01-01 (llama.cpp's chunked kernel) → same document § "Qwen 3.5's delta rule is ONE op per layer"
+- #507 (whole models) — A model split between the card and the processor kept its token table on the card, room for two or three of its layers — BUILT 2027-01-01 → same document § "A split's first segment keeps its token table"
 - #834 — A release waited up to two hours for an Apple Silicon Mac at GitHub, for one file — CLOSED 2026-12-31: the file is built on an Intel Mac (`macos-15-intel`, `cross`) and `mac-start.yml` starts that very file on Apple Silicon, named by its hash, beside the check; v0.3.371 was the first cut that way (built in 24 min, started 6 min after it was up, nothing waited for it). When GitHub drops the Intel image (fall 2027) the cell goes back to `macos-15` without `cross` → `docs/plans/release_pipeline.md`
 - #831 — A model kept partly on the graphics card could refuse a long question although it had planned for one that long — FIXED 2026-12-30 (`hybrid::short_of_the_planned_conversation`: what the worker takes once it is placed is left free) → `docs/invariants/memory.md` § "A split's processor share is charged to the machine"
 - #826 — A re-plan within one request found a peer's room taken by the part it was first given, and could be refused for room it held itself — FIXED 2026-12-31 (a prompt pass drops what the same request left over other layers it shares, and the peer's own question counts it: `kv_cache::left_by_an_earlier_plan`)
