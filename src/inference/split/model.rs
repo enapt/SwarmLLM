@@ -755,6 +755,7 @@ impl SplitModel {
             sum.prompt_from_host += c.prompt_from_host;
             sum.asked += c.asked;
             sum.late += c.late;
+            sum.kept += c.kept;
         }
         Some((banks.len(), slots, sum))
     }

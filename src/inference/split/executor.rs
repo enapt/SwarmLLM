@@ -1643,13 +1643,19 @@ impl SplitModel {
     /// a dense model's wide checks are captured
     /// ([`Self::wide_check_may_be_captured`]), else 8 — the widest the worker's
     /// own guesses check on a card (`model_worker::LocalSpec`) and the widest
-    /// the idle recording names.
+    /// the idle recording names. Fewer where a layer keeps its experts in a bank
+    /// that could not hold so many words' picks at once
+    /// ([`super::moe_bank::ExpertBank::widest_check`]).
     pub(crate) fn widest_captured_check(&self) -> usize {
         use crate::inference::cuda_graph::{MAX_POSITIONS, MAX_TREE_POSITIONS};
         if self.wide_check_may_be_captured(MAX_TREE_POSITIONS) {
             MAX_TREE_POSITIONS
         } else {
-            MAX_POSITIONS
+            let banks = self.layers.iter().filter_map(|l| match l.ffn() {
+                FfnVariant::MoE(m) => Some(m.bank.as_ref()?.widest_check(m.n_experts_used)),
+                FfnVariant::Dense(_) => None,
+            });
+            banks.min().unwrap_or(MAX_POSITIONS).min(MAX_POSITIONS)
         }
     }
 

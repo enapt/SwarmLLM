@@ -3433,6 +3433,7 @@ impl MoeFfn {
             )?),
             _ => None,
         };
+        let mut picks_by_expert = Vec::new();
         let stacked = crate::inference::prof::timed!(
             P::ExpertsToCard,
             match (bank, &arriving) {
@@ -3442,6 +3443,7 @@ impl MoeFfn {
                     for (j, &e) in used.iter().enumerate() {
                         entry[e] = j as u32;
                     }
+                    picks_by_expert.clone_from(&ids);
                     for id in &mut ids {
                         *id = entry[*id as usize];
                     }
@@ -3475,6 +3477,10 @@ impl MoeFfn {
             Ok((ids.narrow(0, start, len)?, weights.narrow(0, start, len)?))
         })?;
         note_picks_held(widest);
+        if let Some(bank) = bank.filter(|_| moe_bank::a_prompt_leaves_its_experts()) {
+            let stacks = [&*stacked.gate, &*stacked.up, &*stacked.down];
+            bank.keep_from_a_prompt(&used, stacks, &picks_by_expert, k)?;
+        }
         routed.to_device(x_flat.device())
     }
 

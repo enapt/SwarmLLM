@@ -2590,6 +2590,7 @@ the steps), `late` the layers it was too late for (read in place), `answers_sinc
 took, the picks and the launches of the copies. `DIAG: a bank's step timed both ways` says which way was quicker here
 and is kept; `DIAG: the processor kept answering a bank late` that the asking rests. A/B `SWARMLLM_BANK_ANSWERS=0`
 (every copy inside the step), `SWARMLLM_BANK_ANSWER_THREADS=n`, `SWARMLLM_BANK_FILL_BLOCKS=n`,
+`SWARMLLM_BANK_CHECK_WIDTH=n` (words one check of guesses may hold), `SWARMLLM_BANK_KEEPS_PROMPT=0` (a prompt leaves the slots alone; `kept_from_prompt` counts what it left),
 `SWARMLLM_BANK_BACKLOG_MB=n` (copies that may wait at once; far above 64 the slots empty for copies that come too late: `found_pct` falls). `/v1/status`'s `workers[]` carries `expert_slots` and
 `expert_bank` (those totals since the model loaded), the models list
 `expert_slots`. The load's pinning: `DIAG: expert banks' pinned memory`

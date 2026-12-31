@@ -64,6 +64,81 @@ pub(crate) fn prompts_stack_from_the_bank() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_BANK_PROMPT_STACK").as_deref() != Ok("0"))
 }
 
+/// Words of `k` picks each that `n_slots` slots of `n_experts` experts serve at
+/// once, 1 to [`BANK_MOST_TOKENS`] ([`ExpertBank::widest_check`]): with `large`
+/// experts as if no two words shared one, a miss costs too much to count on it;
+/// else as many as touch no more experts than there are slots when each word
+/// picks by chance (real words share more).
+fn words_the_slots_serve(n_slots: usize, n_experts: usize, k: usize, large: bool) -> usize {
+    let missed_by_a_word = 1.0 - k as f64 / n_experts.max(1) as f64;
+    let fits = |words: usize| {
+        let touched = if large {
+            (words * k) as f64
+        } else {
+            n_experts as f64 * (1.0 - missed_by_a_word.max(0.0).powi(words as i32))
+        };
+        touched <= n_slots as f64
+    };
+    (2..=BANK_MOST_TOKENS)
+        .take_while(|&w| fits(w))
+        .last()
+        .unwrap_or(1)
+}
+
+/// Does a prompt leave the experts its last words used in the bank's slots
+/// ([`ExpertBank::keep_from_a_prompt`])? `SWARMLLM_BANK_KEEPS_PROMPT=0` leaves
+/// the slots as the reply before it did.
+pub(crate) fn a_prompt_leaves_its_experts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_BANK_KEEPS_PROMPT").as_deref() != Ok("0"))
+}
+
+/// An expert above this many bytes is large: a copy of it, even inside the
+/// card, is no small thing beside a word. Measured on both sides, 1.6 MB
+/// (Qwen3 30B-A3B Q2_K) and 13 MB (gpt-oss-20b), not between.
+///
+/// What a prompt leaves in the slots began the 30B's replies at 12 ms a word for
+/// 17 and raised them from 83.7 to 86.4 tokens a second; gpt-oss's, 4 GB over
+/// its layers, put the first word off by 0.15 s and were found no more often
+/// (2026-12-31, RTX 3070 Laptop).
+const LARGE_EXPERT_BYTES: usize = 4 << 20;
+
+/// A word this many back counts half of the last one in [`experts_to_keep`].
+const KEEP_HALF_LIFE: f64 = 16.0;
+
+/// The experts a prompt's reply will want first: those its words picked most,
+/// the late ones counting for more, at most `most`, most wanted first. `ids`
+/// is every word's `k` picks, in order. The last word alone would not do: a
+/// chat's template ends in marks of its own, the same before every reply.
+///
+/// Prior art: SliceMoE's "Predictive Cache Warmup" (arXiv 2512.12990) orders
+/// its cache by the prefill's accumulated use, against the misses of the first
+/// words. Ours fades old words, and copies card to card from the prompt's stack.
+#[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))] // called by the card build only
+pub(crate) fn experts_to_keep(ids: &[u32], k: usize, n_experts: usize, most: usize) -> Vec<u32> {
+    let k = k.max(1);
+    let words = ids.len() / k;
+    let mut wanted = vec![0f64; n_experts];
+    for (back, picks) in ids[..words * k].chunks_exact(k).rev().enumerate().take(256) {
+        let counts_for = (-(back as f64) / KEEP_HALF_LIFE).exp2();
+        for &e in picks {
+            if let Some(w) = wanted.get_mut(e as usize) {
+                *w += counts_for;
+            }
+        }
+    }
+    let mut kept: Vec<u32> = (0..n_experts as u32)
+        .filter(|&e| wanted[e as usize] > 0.0)
+        .collect();
+    kept.sort_by(|&a, &b| {
+        wanted[b as usize]
+            .total_cmp(&wanted[a as usize])
+            .then(a.cmp(&b))
+    });
+    kept.truncate(most);
+    kept
+}
+
 /// System memory the card reads in place, filled by the loader.
 ///
 /// Two ways to it (#824). The driver's own (`cuMemHostAlloc` with
@@ -439,6 +514,9 @@ pub(crate) struct ExpertBank {
     most_ids: usize,
     /// The totals `moe_bank.cu` keeps ([`BankCounts`]), five `i64`s.
     counts: Tensor,
+    /// The same totals for what prompts left in the slots
+    /// ([`Self::keep_from_a_prompt`]), apart: they are no step's.
+    kept: Tensor,
     device: Device,
     /// Where the processor answers for this bank's missing experts, once the
     /// model is loaded ([`super::bank_answers`]); empty: they are copied inside
@@ -525,6 +603,9 @@ pub(crate) struct BankCounts {
     /// Picks the processor was asked to answer, and layers it was late for.
     pub(crate) asked: u64,
     pub(crate) late: u64,
+    /// Experts prompts copied into slots for their replies
+    /// ([`ExpertBank::keep_from_a_prompt`]).
+    pub(crate) kept: u64,
 }
 
 impl BankCounts {
@@ -544,6 +625,7 @@ impl BankCounts {
             prompt_from_host: self.prompt_from_host - earlier.prompt_from_host,
             asked: self.asked.saturating_sub(earlier.asked),
             late: self.late.saturating_sub(earlier.late),
+            kept: self.kept.saturating_sub(earlier.kept),
         }
     }
 
@@ -619,6 +701,7 @@ impl ExpertBank {
         let fetch = on_card_u32(vec![0; 2 * most_ids])?;
         let nfetch = on_card_u32(vec![0; 1])?;
         let counts = on_card_i64(vec![0; 7])?;
+        let kept = on_card_i64(vec![0; 7])?;
         let coming = on_card_u32(vec![0; n_slots])?;
         let card_ids = on_card_u32(vec![empty; most_ids])?;
         let late_ids = on_card_u32(vec![empty; most_ids])?;
@@ -663,6 +746,7 @@ impl ExpertBank {
             raw,
             most_ids,
             counts,
+            kept,
             device: card.clone(),
             seat: std::sync::OnceLock::new(),
             card_ids,
@@ -673,6 +757,31 @@ impl ExpertBank {
 
     pub(crate) fn n_slots(&self) -> usize {
         self.n_slots
+    }
+
+    /// The most words of `k` picks each that one check of guesses may hold
+    /// ([`words_the_slots_serve`]). Past it the step's own picks push each other
+    /// out of the slots, each one copied or asked while the card waits.
+    /// `SWARMLLM_BANK_CHECK_WIDTH=n` asks for another (A/B).
+    ///
+    /// gpt-oss-20b (14 slots of 32 experts, 4 picks): one word 15 ms, three 45,
+    /// eight 196 to 266, so eight guesses all right were still a loss, and two
+    /// such checks a tenth of every reply. Three for eight: 61.2 tokens a second
+    /// for 58.1, a file written again 52.4 for 44.9; four: level, and 44.7. The
+    /// 30B's small experts (55 of 128, 8 picks) lose by the same rule: six words
+    /// for eight wrote a file again at 129 for 135 (2026-12-31).
+    ///
+    /// Prior art: MoE-Spec (arXiv 2602.16052) and SpecFit (2610.15417): a check
+    /// costs the UNION of its words' experts. The first leaves experts out, which
+    /// changes the words; only the width is held here.
+    pub(crate) fn widest_check(&self, k: usize) -> usize {
+        static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let asked = *ASKED.get_or_init(|| {
+            let width = std::env::var("SWARMLLM_BANK_CHECK_WIDTH").ok()?;
+            width.parse().ok().filter(|&n| n > 0)
+        });
+        let large = self.slot_bytes() > LARGE_EXPERT_BYTES;
+        asked.unwrap_or_else(|| words_the_slots_serve(self.n_slots, self.n_experts, k, large))
     }
 
     /// Does a forward of `tokens` tokens of `x` read its experts through the
@@ -686,6 +795,13 @@ impl ExpertBank {
     /// on the card's stream, nothing read back.
     #[cfg(feature = "candle-cuda")]
     pub(crate) fn place(&self, ids: &Tensor) -> Result<()> {
+        self.place_from(ids, self.raw.host, self.raw.counts)
+    }
+
+    /// [`Self::place`] with the copies read from the addresses the table at
+    /// `from` lists (one per projection and expert), counted at `counts`.
+    #[cfg(feature = "candle-cuda")]
+    fn place_from(&self, ids: &Tensor, from: u64, counts: u64) -> Result<()> {
         use candle_core::cuda_backend::kernels::ffi;
         let n_ids = ids.elem_count();
         let most = self.most_ids;
@@ -695,8 +811,8 @@ impl ExpertBank {
         let ids_at = card_address(ids)?;
         let stream = self.device.as_cuda_device()?.cuda_stream().cu_stream() as i64;
         let r = self.raw;
-        // SAFETY: every address is a live card buffer of this bank (or `ids`,
-        // alive for the call) on the device's one stream, sized as
+        // SAFETY: every address is a live card buffer of this bank (or `ids`
+        // and `from`, alive for the call) on the device's one stream, sized as
         // `moe_bank.cu` reads it: `n_ids` picks within `most_ids`.
         unsafe {
             ffi::moe_bank_place(
@@ -715,12 +831,66 @@ impl ExpertBank {
                 r.coming as *const u32,
                 r.fetch as *mut i32,
                 r.nfetch as *mut i32,
-                r.counts as *mut u64,
+                counts as *mut u64,
+                from as *const u64,
                 FILL_BLOCKS,
                 stream,
             );
         }
         Ok(())
+    }
+
+    /// Leaves the experts a prompt's last words used in the slots, for its
+    /// reply to begin with: `stacks` is what [`Self::stack_for_prompt`] made of
+    /// `used`, so the copies are card to card; `ids` every word's `k` picks, by
+    /// expert. A slot that holds one of them keeps it.
+    ///
+    /// Large experts are left out ([`LARGE_EXPERT_BYTES`]).
+    #[cfg(feature = "candle-cuda")]
+    pub(crate) fn keep_from_a_prompt(
+        &self,
+        used: &[usize],
+        stacks: [&QTensor; 3],
+        ids: &[u32],
+        k: usize,
+    ) -> Result<()> {
+        if self.slot_bytes() > LARGE_EXPERT_BYTES {
+            return Ok(());
+        }
+        let keep = experts_to_keep(ids, k, self.n_experts, self.n_slots.min(self.most_ids));
+        if keep.is_empty() {
+            return Ok(());
+        }
+        let mut from = vec![0i64; 3 * self.n_experts];
+        for (p, stack) in stacks.into_iter().enumerate() {
+            let (dtype, (rows, cols)) = self.projections[p];
+            if stack.dtype() != dtype || stack.shape().dims() != [used.len(), rows, cols] {
+                candle_core::bail!("not this bank's stack: {:?}", stack.shape())
+            }
+            let base = stack.device_ptr()? as i64;
+            let bytes = (stack.storage_size_in_bytes() / used.len()) as i64;
+            for (j, &e) in used.iter().enumerate() {
+                from[p * self.n_experts + e] = base + j as i64 * bytes;
+            }
+        }
+        if keep.iter().any(|&e| from[e as usize] == 0) {
+            candle_core::bail!("a prompt's pick is not in its stack")
+        }
+        let n_keep = keep.len();
+        let keep = Tensor::from_vec(keep, n_keep, &self.device)?;
+        let from = Tensor::from_vec(from, 3 * self.n_experts, &self.device)?;
+        self.place_from(&keep, card_address(&from)?, card_address(&self.kept)?)
+    }
+
+    #[cfg(not(feature = "candle-cuda"))]
+    pub(crate) fn keep_from_a_prompt(
+        &self,
+        _used: &[usize],
+        _stacks: [&QTensor; 3],
+        _ids: &[u32],
+        _k: usize,
+    ) -> Result<()> {
+        candle_core::bail!("an expert bank needs a card build")
     }
 
     /// The card this bank's slots are on.
@@ -749,7 +919,6 @@ impl ExpertBank {
     }
 
     /// What one slot's copy moves: an expert's gate, up and down.
-    #[cfg(feature = "candle-cuda")]
     pub(super) fn slot_bytes(&self) -> usize {
         (self.projections.iter())
             .map(|&(t, (rows, cols))| rows * cols / t.block_size() * t.type_size())
@@ -921,7 +1090,8 @@ impl ExpertBank {
     /// projection on the bank's card, entry `j` expert `used[j]`, copied from
     /// where the bank says it is — its slot, card to card, or host memory over
     /// the bus. Only the picked experts, so the caller numbers its picks by
-    /// entry. The bank is left as it is: a prompt's picks are many and once.
+    /// entry. The bank is left as it is: a prompt's picks are many and once
+    /// (what its reply starts with: [`Self::keep_from_a_prompt`]).
     /// Copied from host memory alone, the 30B's 40-token prompt read every
     /// banked layer's picks over the bus, 48 layers where a by-layer placement
     /// reads 27, and its first token came 0.45 s later (2026-12-11).
@@ -1044,6 +1214,7 @@ impl ExpertBank {
     /// captured step (a reply's end reads it).
     pub(crate) fn counts(&self) -> Result<BankCounts> {
         let counts = self.counts.to_vec1::<i64>()?;
+        let kept = self.kept.to_vec1::<i64>()?;
         Ok(BankCounts {
             found: counts[0] as u64,
             copied: counts[1] as u64,
@@ -1052,6 +1223,7 @@ impl ExpertBank {
             prompt_from_host: counts[4] as u64,
             asked: counts[5] as u64,
             late: counts[6] as u64,
+            kept: kept[1] as u64,
         })
     }
 }
@@ -1216,6 +1388,38 @@ mod tests {
         // A fill that fails leaves nothing behind and says why.
         let failed = PinnedHost::filled(&card, len, |_| candle_core::bail!("the file ended"));
         assert!(failed.unwrap_err().to_string().contains("the file ended"));
+    }
+
+    /// gpt-oss-20b's 13 or 14 slots; the 30B's 55, 47 and 16 of 128; a bank of
+    /// every expert; and never none, whatever the file says.
+    #[test]
+    fn a_check_is_no_wider_than_the_slots_serve() {
+        use super::words_the_slots_serve as words;
+        assert_eq!([13, 14].map(|s| words(s, 32, 4, true)), [3, 3]);
+        assert_eq!([55, 47, 16].map(|s| words(s, 128, 8, false)), [8, 7, 2]);
+        assert_eq!(words(128, 128, 8, false), BANK_MOST_TOKENS);
+        assert_eq!(words(2, 32, 4, true), 1);
+        assert_eq!(words(3, 0, 0, false), BANK_MOST_TOKENS);
+        assert_eq!(words(3, 4, 8, false), 1);
+    }
+
+    /// What a prompt leaves for its reply: the most picked, late words before
+    /// early ones, never more than asked for, and nothing nobody picked.
+    #[test]
+    fn a_prompt_keeps_the_experts_its_last_words_used_most() {
+        use super::experts_to_keep;
+        // Forty words of (0, 1), then ten of (2, 3), then one of (4, 5).
+        let mut ids = [0u32, 1].repeat(40);
+        ids.extend([2, 3].repeat(10));
+        ids.extend([4, 5]);
+        assert_eq!(experts_to_keep(&ids, 2, 8, 3), [0, 1, 2]);
+        assert_eq!(experts_to_keep(&ids, 2, 8, 8), [0, 1, 2, 3, 4, 5]);
+        // Fifty words of another subject come first, whatever was before.
+        ids.extend([6, 7].repeat(50));
+        assert_eq!(experts_to_keep(&ids, 2, 8, 4), [6, 7, 0, 1]);
+        assert!(experts_to_keep(&[], 2, 8, 4).is_empty());
+        // A pick no expert has is left out, not a panic.
+        assert_eq!(experts_to_keep(&[9, 1], 2, 8, 4), [1]);
     }
 
     /// A processor expert that VIEWS a shared block multiplies exactly as the

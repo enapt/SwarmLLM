@@ -78,7 +78,7 @@ Left: a 9B at 1, 2, 4 and 8 chats on a 12 GB card.
 3. **#745** — Gemma 4's own helper at a split's last segment: 1.5-2.4x on the rig, 1.3-1.9x where that computer has no card; its file is fetched there.
    Left: the real link, the 26B.
 4. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built,
-   prose +50% here; left: see it there, and size a banked model's guess rounds by its slots (copied replies lost 20%).
+   prose +50% here; its guess rounds sized by its slots since 12-31; left: see it there.
 5. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
    largest card's disk keeps ~40 GB of models nobody asks for: read it on the fleet.
 6. **#637** — holdings fragment across far machines: the cluster count stays open.
@@ -2500,7 +2500,7 @@ by use): Qwen3-30B-A3B Q2_K decode 31.5-37.8 vs 25.8-27.3 tok/s; 12-31 a missing
 copied beside the step (66.5 to 80.6 tok/s, `bank_answers`). Launch cuts are done: a dense card step is bound by
 the weight read (7B: 13.6 ms of kernels, ~82% of bandwidth).
 
-**Next:** (5)(g): a prompt leaves its last experts in the slots (a reply's first ten words take 33-53 ms each, then 16). (5)(f): gpt-oss in banks shipped 12-31 (25.7 to 56.4 tok/s); left: which misses EARN a copy (now any, while fewer than 64 MB
+**Next:** (5)(f): gpt-oss in banks shipped 12-31 (25.7 to 56.4 tok/s); left: which misses EARN a copy (now any, while fewer than 64 MB
 wait) and fewer slots where a miss is cheap (a replay at 32 slots of 128: 76 misses a word against 36 at 50). (5)(C)(a): price a banked placement from its hit rate once a peer's banked decode is measured (planner now
 prices it as the by-layer share, ~1.3x slow). Item 2: measure a split card share at P0 vs P3 before building a
 keep-awake kernel (a split that cannot guess runs the card at 435 MHz, 6.6 vs 15.4 tok/s). Item 3: capture the split's

@@ -160,6 +160,7 @@ extern "C" {
         fetch: *mut i32,
         nfetch: *mut i32,
         counts: *mut u64,
+        from: *const u64,
         fill_blocks: i32,
         stream: i64,
     );

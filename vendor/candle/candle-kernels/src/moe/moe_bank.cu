@@ -484,18 +484,20 @@ __global__ void moe_bank_tally(
 
 // The two launches for one layer's step, on `stream`: `ids` [n_ids] are the
 // step's picks (every token's top-k), `state` the bank's buffers as listed above.
+// `from` [3E] lists where the copies are read: `host`, or, for the experts a
+// prompt leaves in the slots, the stack it has just read them from on the card.
 extern "C" void moe_bank_place(
     const int32_t* ids, int n_ids, int n_experts, int n_slots,
     int32_t* slot_expert, int32_t* expert_slot, uint32_t* stamp, uint32_t* clock,
     unsigned long long* where, const unsigned long long* host,
     const unsigned long long* slot_base, const unsigned long long* bytes, const uint32_t* coming,
     int32_t* fetch, int32_t* nfetch, unsigned long long* counts,
-    int fill_blocks, cudaStream_t stream) {
+    const unsigned long long* from, int fill_blocks, cudaStream_t stream) {
     swarm_bank::moe_bank_decide<<<1, swarm_bank::WARP, 0, stream>>>(
         ids, n_ids, n_experts, n_slots, slot_expert, expert_slot, stamp, clock, where, host,
         slot_base, bytes, coming, fetch, nfetch, counts);
     dim3 grid(fill_blocks, n_ids, 1);
-    swarm_bank::moe_bank_fill<<<grid, 256, 0, stream>>>(fetch, nfetch, n_experts, host, slot_base,
+    swarm_bank::moe_bank_fill<<<grid, 256, 0, stream>>>(fetch, nfetch, n_experts, from, slot_base,
                                                          bytes);
 }
 

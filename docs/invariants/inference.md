@@ -5323,6 +5323,23 @@ last step; never more than the owner offers (`cpu_pools::decode_threads`).
 48 answered layers (`~/swarmllm-gate/n1231/mail/beside.cu`): 2 blocks copy at 5.8 GB/s and leave the step at 6.77 ms against
 6.78, 8 at 6.9 GB/s make it 9.1, 32 (the fill inside a step) 13.0.
 
+**A check of guesses is no wider than the slots serve** (`ExpertBank::widest_check`, read by `SplitModel::widest_captured_check`, so the reply
+loop and the idle recording agree; 2026-12-31). A check costs the UNION of its words' experts (MoE-Spec, arXiv 2602.16052; SpecFit,
+2610.15417). On gpt-oss-20b (14 slots of 32, 4 picks) one word took 15 ms, three 45, four 63-110, five 111, eight 196-266: past the slots a
+step's own picks push each other out, each copied or asked while the card waits, so eight guesses ALL right were still a loss. The pricing
+did not see it: it had timed two-word checks, read "25 ms however wide", and bought an eight; two such checks were 10-14% of every reply, and
+they, not cold slots, were why the first ten words took 33-53 ms. Large experts (> 4 MB) are counted as if no two words shared one, small ones
+as many as touch no more experts than there are slots when words pick by chance. In turns, one program: gpt-oss 61.2 tok/s at three for
+58.1 at eight, a file written again 52.4 for 44.9 (four: 44.7); the 30B by the strict count (six words) 129.0 for 135.4 at eight, prose level,
+which is why it is not used there. A/B `SWARMLLM_BANK_CHECK_WIDTH=n`.
+
+**A prompt leaves the experts its last words used in the slots** (`ExpertBank::keep_from_a_prompt`, after SliceMoE's "Predictive Cache
+Warmup", arXiv 2512.12990; 2026-12-31). Its own stack holds them on the card, so the copy is card to card; which: the most picked, a word 16
+back counting half (`experts_to_keep`), because a chat's template ends in marks of its own. Its counts stand apart (`kept_from_prompt`), no
+step's. 30B-A3B: the first ten words 12.0 ms each for 17.0, picks found 91-92% to 93-98%, replies 86.4 tok/s for 83.7. gpt-oss: found no more
+often, and 4 GB of copies put the first word off 0.15 s, so experts over 4 MB are left out. A/B `SWARMLLM_BANK_KEEPS_PROMPT=0`.
+**Refuted the same night**: gpt-oss's questions of 9-31 tokens read by the processor instead of copied to the card, 1.5 s to the first word for 1.0.
+
 **Not asked:** more picks than the one-launch sum takes, a build of F16 products, biases that are not on the card; a
 forward of more than 8 tokens (it leaves the bank alone, as before). A/B `SWARMLLM_BANK_ANSWERS=0`, the old way.
 

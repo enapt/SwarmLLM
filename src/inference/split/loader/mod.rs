@@ -5261,6 +5261,34 @@ mod expert_stack_tests {
                 (c.found, c.copied, c.read_in_place),
                 "file {file}: a prompt moved the bank"
             );
+            // What a prompt's last words picked is in the slots when its reply
+            // begins, copied from the prompt's stack: the same word's step finds
+            // every pick there and answers as the layer stacked whole does.
+            for t in 0..12 {
+                let word = step(t, 1);
+                let prompt = word.repeat((1, prompt.dim(1).unwrap(), 1)).unwrap();
+                prompted.forward(&prompt.contiguous().unwrap()).unwrap();
+                let before = bank.counts().unwrap();
+                assert_eq!(
+                    host(banked.forward(&word).unwrap())
+                        .to_vec1::<f32>()
+                        .unwrap(),
+                    host(stacked.forward(&word).unwrap())
+                        .to_vec1::<f32>()
+                        .unwrap(),
+                    "file {file}, word {t}: an expert a prompt left answers otherwise"
+                );
+                let step = bank.counts().unwrap().since(before);
+                assert_eq!(
+                    (step.found, step.copied, step.read_in_place),
+                    (banked.n_experts_used as u64, 0, 0),
+                    "file {file}, word {t}: not in the slots after its prompt"
+                );
+            }
+            assert!(
+                bank.counts().unwrap().kept > 3,
+                "file {file}: no prompt changed the slots"
+            );
         }
     }
 
