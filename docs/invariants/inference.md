@@ -1415,6 +1415,23 @@ run for aarch64 under QEMU (`~/swarmllm-ref/armtest-q2`): green on `-cpu max` (i
 the switch at 0; red on `max` alone with a scale lane or an activation half planted wrong. CI's macOS runners are M1:
 there `dot` runs.
 
+**Paired rows go in larger blocks of rows (2026-12-31, `repack::PAIRED_ROWS_KB`).** A paired product unpacks a weight block
+once a BLOCK OF ROWS, so the 192 KB that keeps a block in L2 for one row at a time costs it twice at a wide row: a
+feed-forward's last product (8,192 wide, 9.1 KB a row) had 16 rows a block, unpacked every weight 32 times a 512-token
+forward and ran 27% behind the gate and up products a multiply-add. Llama 3.2 3B Q4_K_M, 555 tokens, 4 threads of a Neoverse N2
+(1 MB of L2 a core), one binary, three machines (branch `bench/arm-profile`, run 52895730890), mean seconds a prompt:
+
+| KB a block | 192 | 320 | 512 | 1,024 |
+|---|---|---|---|---|
+| two rows an instruction | 6.83 | 6.49 | **6.36** | 6.46 |
+
+That product: 891, 776, 740, 774 ms a forward. One row at a time the four sizes were level, so it stays at 192, and so does
+x86. The pairs are laid out in blocks, so the product cuts its rows by `Paired::row_block`, never by a size of its own: cut at
+another, `wide_rows_over_several_blocks_are_the_same_bits` (`armtest-q2`; here inside
+`a_repacked_product_matches_the_plain_one_and_is_the_same_bits_at_every_width`, 8,192 wide, up to 130 rows) fails. A/B
+`SWARMLLM_QMATMUL_ROW_KB=192`. No Apple chip timed. Prior art: llama.cpp's repacked products take no block of rows
+(`forward_mul_mat_one_chunk` hands `gemm` every row, a weight unpacked again each four); BLIS sizes its `mc` by the L2.
+
 **x86 reads a prompt's rows on 512-bit registers where the chip has them (2026-12-28, #459).** `repack::avx512` runs two
 groups a pass (`Kind::dot_pair`) for every kind: two shuffles of an activation block serve eight weight rows, one
 instruction multiplies the sixteen quants of four rows that took two, and a scale goes on with one `vpdpwssd`. For Q4_K

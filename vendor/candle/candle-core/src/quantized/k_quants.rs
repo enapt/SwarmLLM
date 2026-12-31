@@ -208,8 +208,14 @@ pub const MOST_ROWS_A_BLOCK: usize = 128;
 /// A/B inside one binary. Every output is one `vec_dot_rows` result either
 /// way, so the block's size never changes a bit. Read once.
 pub fn row_block_for<T: GgmlType>(k_in_blocks: usize) -> usize {
+    row_block_within::<T>(k_in_blocks, 192)
+}
+
+/// SwarmLLM patch (2026-12-31): [`row_block_for`] within `kb` KB, where
+/// `SWARMLLM_QMATMUL_ROW_KB` names no other.
+pub fn row_block_within<T: GgmlType>(k_in_blocks: usize, kb: usize) -> usize {
     static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let fixed = *FIXED.get_or_init(|| {
         std::env::var("SWARMLLM_QMATMUL_ROW_BLOCK")
             .ok()
@@ -219,14 +225,13 @@ pub fn row_block_for<T: GgmlType>(k_in_blocks: usize) -> usize {
     if let Some(rows) = fixed {
         return rows;
     }
-    let budget = *BUDGET.get_or_init(|| {
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("SWARMLLM_QMATMUL_ROW_KB")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&kb| kb > 0)
-            .unwrap_or(192)
-            * 1024
     });
+    let budget = asked.unwrap_or(kb) * 1024;
     let row_bytes = (k_in_blocks * std::mem::size_of::<T::VecDotType>()).max(1);
     (budget / row_bytes / 8 * 8).clamp(16, MOST_ROWS_A_BLOCK)
 }

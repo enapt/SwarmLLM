@@ -2981,9 +2981,15 @@ mod neon {
     pub struct Paired {
         blocks: Vec<ActPair>,
         kb: usize,
+        row_block: usize,
     }
 
     impl Paired {
+        /// The rows a block of rows holds, all but the last.
+        pub(super) fn row_block(&self) -> usize {
+            self.row_block
+        }
+
         /// `ys` (`m` rows of `kb` blocks) in pairs, an odd last row left out; `None` where the
         /// processor has no i8mm, or below the `fewest` rows that repay the pairing. A/B `SWARMLLM_REPACK_I8MM=0`: SDOT, as
         /// before 2026-12-28 (the same bits either way).
@@ -3014,7 +3020,7 @@ mod neon {
                     }
                 }
             });
-            Some(Self { blocks, kb })
+            Some(Self { blocks, kb, row_block })
         }
 
         /// The pairs of rows `base..base + rows`, one block of rows: `[ibl * pairs + p]`.
@@ -3422,6 +3428,22 @@ pub use neon::Paired;
 #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")))]
 pub enum Paired {}
 
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")))]
+impl Paired {
+    fn row_block(&self) -> usize {
+        match *self {}
+    }
+}
+
+/// The activation a block of PAIRED rows may hold, in KB, where one row by row holds 192
+/// (`k_quants::row_block_for`): a weight block is unpacked once a block of rows, so few rows a
+/// block unpack it again and again. A feed-forward's last product (rows of 8,192: 9.1 KB) had
+/// 16 rows and ran 27% behind the gate and up ones a multiply-add; at 192, 320, 512 and 1,024 KB
+/// it took 891, 776, 740 and 774 ms a 512-token forward of Llama 3.2 3B, the whole prompt 81.2,
+/// 85.5, 87.2 and 86.0 tokens a second (Neoverse N2, 1 MB of L2 a core, three machines,
+/// 2026-12-31). Without i8mm the four were level.
+const PAIRED_ROWS_KB: usize = 512;
+
 /// Group `g` against activation rows `r0..r0 + c` (c ≤ 8) of `ys`/`sums` (rows of `kb`
 /// blocks), each output handed to `put(row, weight row in the group, value)`.
 #[inline(always)]
@@ -3618,7 +3640,7 @@ impl<K: Kind> Repacked<K> {
 
     /// Weight rows `first..first + width` (whole groups) against activation rows `ys` (`m`
     /// rows of `kb` blocks), outputs handed to `put(activation row, weight row - first, v)`,
-    /// in blocks of `k_quants::row_block_for` activation rows (kept in L2).
+    /// in blocks of `k_quants::row_block_for` activation rows (kept in L2), or of `paired`'s own.
     /// `paired` is all of `ys` in pairs of rows, where the kind has a kernel for them.
     #[allow(clippy::too_many_arguments)]
     fn product(
@@ -3654,7 +3676,10 @@ impl<K: Kind> Repacked<K> {
     ) {
         let _streamed_once = (m > ROWS_A_PASS).then(PrefetchPaused::pause);
         let kb = self.kb;
-        let row_block = super::k_quants::row_block_for::<K::Plain>(kb).max(1);
+        let row_block = match paired {
+            Some(paired) => paired.row_block(),
+            None => super::k_quants::row_block_for::<K::Plain>(kb).max(1),
+        };
         let pass = if TWO { K::rows_a_pass() } else { ROWS_A_PASS };
         let four = TWO && K::four_groups_a_pass(m);
         let mut base = 0;
@@ -3834,7 +3859,7 @@ impl<K: Kind> QuantizedType for Repacked<K> {
             });
             return Ok(());
         }
-        let row_block = super::k_quants::row_block_for::<K::Plain>(kb).max(1);
+        let row_block = super::k_quants::row_block_within::<K::Plain>(kb, PAIRED_ROWS_KB).max(1);
         let paired = K::pair_up(&ys, &sums, m, kb, row_block);
         let out = Out(dst.as_mut_ptr());
         // Tasks own disjoint weight rows (outputs `dst[r * n + col]` of their columns), 64
@@ -4242,6 +4267,11 @@ mod tests {
         same_bits_at_every_width::<KindQ3K>(&random_q3k(24 * 4, 12), 24, k);
         same_bits_at_every_width::<KindQ5K>(&random_q5k(24 * 4, 12), 24, k);
         same_bits_at_every_width::<KindQ80>(&random_q80(24 * 32, 12), 24, k);
+        // A feed-forward's last product: rows too wide for one block of rows, whose size goes by
+        // whether they are paired (`PAIRED_ROWS_KB`: 56 of them, else 16).
+        same_bits_at_every_width::<KindQ4K>(&random_q4k(8 * 32, 12), 8, 8192);
+        same_bits_at_every_width::<KindQ5K>(&random_q5k(8 * 32, 12), 8, 8192);
+        same_bits_at_every_width::<KindQ6K>(&random_q6k(8 * 32, 12), 8, 8192);
     }
 
     /// Two rows an instruction are what the test above compared, where the processor has it.
