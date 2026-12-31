@@ -649,12 +649,21 @@
           // only" while its GPU sat there, real and simply unaddressed
           // (report #019).
           var backendCanSeeAGpu = hw.gpu_backend_in_build !== false;
-          gpuEl.textContent = backendCanSeeAGpu
-            ? I18n.t('hw.none')
-            : I18n.t('hw.no_gpu_backend');
-          gpuEl.title = backendCanSeeAGpu ? '' : I18n.t('hw.no_gpu_backend_tip');
+          // A Mac with an Apple chip: no backend drives a card there, its
+          // graphics read prompts, and a model worker says when they do not.
+          var isAppleChip = !backendCanSeeAGpu && hw.unified_memory;
+          var macReads = isAppleChip && (hw.mac_graphics || {}).state !== 'off';
+          if (isAppleChip) {
+            gpuEl.textContent = I18n.t(macReads ? 'hw.mac_graphics' : 'hw.mode_cpu_only');
+            gpuEl.title = I18n.t(macReads ? 'hw.mac_graphics_tip' : 'hw.mac_graphics_off_tip');
+          } else {
+            gpuEl.textContent = backendCanSeeAGpu
+              ? I18n.t('hw.none')
+              : I18n.t('hw.no_gpu_backend');
+            gpuEl.title = backendCanSeeAGpu ? '' : I18n.t('hw.no_gpu_backend_tip');
+          }
           if (gpuBadge) {
-            gpuBadge.textContent = I18n.t('hw.mode_cpu_only');
+            gpuBadge.textContent = I18n.t(macReads ? 'hw.mode_cpu' : 'hw.mode_cpu_only');
             gpuBadge.className = 'node-mode-badge node-mode-badge-interactive node-mode-cpu';
             gpuBadge.removeAttribute('title');
           }

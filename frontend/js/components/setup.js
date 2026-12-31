@@ -252,6 +252,11 @@
           vramEl.textContent = backendCanUseTheGpu
             ? U.formatMB(vramMb) + ' ' + I18n.t('hw.vram')
             : I18n.t('hw.no_gpu_backend');
+        } else if (App.setup.hwData.unified_memory && !backendCanUseTheGpu &&
+                   (App.setup.hwData.mac_graphics || {}).state !== 'off') {
+          // A Mac with an Apple chip: its graphics read prompts (dashboard.js).
+          gpuEl.textContent = I18n.t('hw.mode_cpu');
+          vramEl.textContent = I18n.t('hw.mac_graphics');
         } else {
           gpuEl.textContent = I18n.t('hw.mode_cpu_only');
           vramEl.textContent = I18n.t('setup.hw_no_gpu_short');

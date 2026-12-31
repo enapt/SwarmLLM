@@ -181,7 +181,10 @@ later, products and attention, once the following stands. Each has a planted fau
 1. **The verdict on earlier workers is read before anything is asked of the chip**, and the kernels are compiled beside the start,
    the mark held around it: macOS's compiler and the driver are as able to fail as a command.
 2. **A Mac that went down is remembered.** The mark's 1 goes to the disk itself at most once a second, the 0 never does. A 1 from an
-   earlier start of the Mac (`kern.bootsessionuuid`) is enough by itself.
+   earlier start of the Mac (`kern.bootsessionuuid`) is enough by itself. A power cut in the middle of a prompt, or in the seconds
+   before macOS writes the 0 out, reads the same: a Mac that froze and was switched off by its owner leaves nothing else to tell
+   the two apart, and the price of a mistake is a slower prompt. A command given up on (`TooLong`) keeps its 1: it may still be
+   running, and still take the Mac along (`Inside::over`).
 3. **What a trouble counts against.** A wrong answer and a Mac that went down: these sources, macOS and chip (a hash of the module's
    files, `SOURCES`), so a release that changes none of them does not try again. A worker that ended inside or a command that failed:
    the release, and two are needed, since memory may have run out.
@@ -189,7 +192,9 @@ later, products and attention, once the following stands. Each has a planted fau
 5. **A kind's first attention is checked whole** (§ 5).
 6. **Timings do not stand for ever**: five minutes, or three calls in a row over twice the other side's best. A game may have begun.
 7. **A stop on purpose is no trouble**: the node takes the mark of a worker it ends away; a worker takes its own away on SIGTERM,
-   SIGINT and SIGHUP (macOS asks every program to stop as it is switched off) and where its node is gone.
+   SIGINT and SIGHUP (macOS asks every program to stop as it is switched off), where its node is gone, where it ends before its
+   first request and where it ends cleanly. **Nor is a model whose rows are no numbers**: an answer is wrong only where the
+   processor's own would have been a number (`Asked::NoNumber`; `checked_copy` of the attention answers `None`).
 8. **An owner who keeps models on the processor (`gpu_layers = 0`, or for one model) keeps their prompts there too.**
 9. **Each Mac says how it went** (`NodeCapability::apple_graphics`, `/api/admin/peers`): on or off and why, troubles, both sides'
    times of the largest calls, the largest error taken as a share of the line, the longest command.

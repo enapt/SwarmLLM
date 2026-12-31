@@ -35,7 +35,7 @@ M1, as GitHub's virtual Macs do.
 **`mark::Mark` outlives the process**: every command, and the making of the kernels, is held `inside` it. One wrong answer or a Mac
 that went down keeps the graphics off for these SOURCES, macOS and chip; two workers that ended there for the release. **Whoever ends
 a worker on purpose takes its mark away first** (`stopped_on_purpose`, `ends_on_purpose`): a new way to end one that does not
-switches a Mac's graphics off.
+switches a Mac's graphics off. A command given up on keeps its mark (`Inside::over`). A model's own no-numbers are no fault of theirs.
 
 **`told`** is what the swarm hears of them (`NodeCapability::apple_graphics`): shown, never planned by.
 

@@ -3204,6 +3204,12 @@ pub(crate) fn detect_hardware(shared_state: &crate::daemon::SharedState) -> serd
     // hardware that does not exist, so the panel presents one number.
     let unified_memory = cfg!(all(target_os = "macos", target_arch = "aarch64"));
 
+    #[cfg(target_os = "macos")]
+    let mac_graphics =
+        crate::inference::apple_graphics::told(shared_state.model_process_pool.data_dir());
+    #[cfg(not(target_os = "macos"))]
+    let mac_graphics: Option<swarmllm_types::AppleGraphics> = None;
+
     // One derivation of "how fast is this machine", shared with the capability
     // gossip in `health::monitor` — see `node_memory_bandwidth_gbps` for why
     // this endpoint used to answer `null` on a processor-only node while every
@@ -3234,6 +3240,10 @@ pub(crate) fn detect_hardware(shared_state: &crate::daemon::SharedState) -> serd
         "inference_backend": inference_backend,
         "gpu_backend_in_build": gpu_backend_in_build,
         "unified_memory": unified_memory,
+        // What reads prompts on a Mac with an Apple chip, where no backend above
+        // drives a card (#1); null elsewhere, and until a model worker has
+        // opened them.
+        "mac_graphics": mac_graphics,
         "os": std::env::consts::OS,
         // `inference_backend` is a property of the BUILD. These are the models
         // that are NOT on the GPU right now despite it — pinned there by a GPU

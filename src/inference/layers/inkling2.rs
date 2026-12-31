@@ -21,7 +21,7 @@
 //!   weights, each with its own cache.
 //!
 //! On the processor the glue between the products runs over plain rows, on a
-//! card as kernels of its own ([`card`]); `the_processors_rows_are_the_composed_ops`
+//! card as kernels of its own (`card`); `the_processors_rows_are_the_composed_ops`
 //! and `the_cards_kernels_are_the_composed_ops` hold both to candle's ops.
 
 use std::ops::Range;
