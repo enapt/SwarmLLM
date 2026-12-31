@@ -163,8 +163,8 @@ mod mac {
     }
 
     impl Chip {
-        fn library(&self, tile: &str, held: bool) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
-            let source = format!("#define TILE {tile}\n#define QUERIES_HELD {}\n{}", held as u8, include_str!("attention.metal"));
+        fn library(&self, key: &str, value: &str) -> Result<Retained<ProtocolObject<dyn MTLLibrary>>, String> {
+            let source = format!("#define KEY {key}\n#define VALUE {value}\n{}", include_str!("attention.metal"));
             self.device
                 .newLibraryWithSource_options_error(&NSString::from_str(&source), Some(&MTLCompileOptions::new()))
                 .map_err(|e| e.localizedDescription().to_string())
@@ -246,7 +246,7 @@ mod mac {
                     encoder.setBuffer_offset_atIndex(Some(&seen), 0, 4);
                     encoder.setBuffer_offset_atIndex(Some(&sinks), 0, 5);
                     encoder.setBuffer_offset_atIndex(Some(&answer), 0, 6);
-                    encoder.setThreadgroupMemoryLength_atIndex(32 * d * tile_bytes, 0);
+                    encoder.setThreadgroupMemoryLength_atIndex(if d > 128 { 16 } else { 32 } * d * tile_bytes, 0);
                     encoder.setThreadgroupMemoryLength_atIndex(simds * (8 * 32 + 64) * 4, 1);
                 }
                 encoder.dispatchThreadgroups_threadsPerThreadgroup(
@@ -283,14 +283,12 @@ mod mac {
         let chip = Chip { device, queue, kept: Default::default() };
         let mut wrong = 0;
         let mut ways = Vec::new();
-        for (tile, bytes) in [("half", 2), ("float", 4)] {
-            for held in [true, false] {
-                match chip.library(tile, held) {
-                    Ok(l) => ways.push((format!("{tile}{}", if held { ", queries held" } else { "" }), bytes, l)),
-                    Err(e) => {
-                        wrong += 1;
-                        println!("DOES NOT COMPILE {tile} {held}: {e}");
-                    }
+        for (key, value, bytes) in [("float", "half", 4), ("half", "half", 2), ("float", "float", 4)] {
+            match chip.library(key, value) {
+                Ok(l) => ways.push((format!("keys {key}, values {value}"), bytes, l)),
+                Err(e) => {
+                    wrong += 1;
+                    println!("DOES NOT COMPILE {key} {value}: {e}");
                 }
             }
         }
@@ -315,9 +313,6 @@ mod mac {
             let places: Vec<(usize, usize)> = (0..24).map(|s| (s * 7 % heads, match s { 0 => rows - 1, 1 => 0, 2 => 3 % rows, 3 => 9 % rows, _ => s * 7919 % rows })).collect();
             let exact: Vec<Vec<f64>> = places.iter().map(|&(h, i)| a.exact(h, i)).collect();
             for (name, bytes, library) in &ways {
-                if 32 * d * bytes + 8 * 320 * 4 > 32768 {
-                    continue;
-                }
                 let kernel = match chip.kernel(library, d) {
                     Ok(k) => k,
                     Err(e) => {
@@ -326,7 +321,7 @@ mod mac {
                         continue;
                     }
                 };
-                for (simds, copied) in [(4, false), (8, false), (4, true)] {
+                for (simds, copied) in [(4, false), (4, true)] {
                     if 32 * simds > kernel.maxTotalThreadsPerThreadgroup() {
                         println!("  {name}, {simds} simdgroups: only {} threads", kernel.maxTotalThreadsPerThreadgroup());
                         continue;
@@ -340,7 +335,7 @@ mod mac {
                             Ok(t) => (0..3).for_each(|i| least[i] = least[i].min(t[i])),
                             Err(e) => failed = Some(e),
                         }
-                        if failed.is_some() || (i >= 3 && began.elapsed() > Duration::from_millis(600)) {
+                        if failed.is_some() || (i >= 3 && began.elapsed() > Duration::from_millis(400)) {
                             break;
                         }
                     }

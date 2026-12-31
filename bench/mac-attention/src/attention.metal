@@ -6,9 +6,14 @@
 // group, each row's own range of keys in place of a mask, and a softmax weighed against a reference that moves only when a score
 // passes it by 40, where llama.cpp rescales the sums at every tile.
 //
-// The one who compiles this says TILE (half or float: what a tile is unpacked to) and QUERIES_HELD (1: the queries in registers).
+// Keys are unpacked to floats, values to halves: a key's rounding is in the exponent of its weight, a value's only in the sum.
+// The one who compiles this may say otherwise (KEY, VALUE).
 #include <metal_stdlib>
 using namespace metal;
+#ifndef KEY
+#define KEY float
+#define VALUE half
+#endif
 
 struct Sizes {
     ulong key_head;   // bytes from one head of keys to the next
@@ -21,15 +26,14 @@ struct Sizes {
     float cap;        // Gemma 2's bound on a score, 0 where there is none
 };
 
-constant int KEYS = 32;
 constant float NEVER = -1e30f; // a score no row sees; finite, since fast arithmetic knows no infinity
 constant float UNSET = -1e20f;
 constant float APART = 40.0f;
 
 // `count` rows of the cache from `from` on, unpacked for every simdgroup; a tile's rows past them are zeroes.
-template <int W>
+template <typename TILE, int W, int KEYS>
 inline void unpack(device const uchar * from, uint row_bytes, int count, threadgroup TILE * tile, uint me, uint threads) {
-    for (uint at = me; at < uint(W); at += threads) {
+    for (uint at = me; at < uint(KEYS * W / 32); at += threads) {
         const int row = at % KEYS, block = at / KEYS;
         threadgroup TILE * to = tile + row * W + 32 * block;
         if (row >= count) {
@@ -60,7 +64,7 @@ template <int W>
         device const uint2 * seen [[buffer(4)]],    // a row's keys, from .x to before .y
         device const float * sinks [[buffer(5)]],   // a head's score with no value, NEVER where there is none
         device float * out [[buffer(6)]],
-        threadgroup TILE * tile [[threadgroup(0)]],   // KEYS x W
+        threadgroup float * tile [[threadgroup(0)]],  // KEYS x W, as KEY and then as VALUE
         threadgroup float * held [[threadgroup(1)]],  // a simdgroup's 8 x KEYS scores and an 8 x 8 diagonal
         uint2 at [[threadgroup_position_in_grid]],
         uint me [[thread_index_in_threadgroup]],
@@ -69,6 +73,11 @@ template <int W>
         uint group [[simdgroup_index_in_threadgroup]],
         uint groups [[simdgroups_per_threadgroup]]) {
     constexpr int TILES = W / 8;
+    // A tile of the widest heads' keys is a group's whole memory at 32, and their queries do not fit the registers.
+    constexpr int KEYS = W > 128 ? 16 : 32;
+    constexpr bool HELD = W <= 128;
+    threadgroup KEY * key_tile = (threadgroup KEY *) tile;
+    threadgroup VALUE * value_tile = (threadgroup VALUE *) tile;
     const uint threads = whole_group.x;
     const uint first = at.x * groups * 8 + group * 8;
     const uint head = at.y;
@@ -97,29 +106,26 @@ template <int W>
     for (short i = 0; i < TILES; i++) {
         o[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
     }
-#if QUERIES_HELD
-    simdgroup_float8x8 q[TILES];
-    for (short i = 0; i < TILES; i++) {
-        simdgroup_load(q[i], asked + 8 * i, W);
+    simdgroup_float8x8 q[HELD ? TILES : 1];
+    if (HELD) {
+        for (short i = 0; i < TILES; i++) {
+            simdgroup_load(q[i], asked + 8 * i, W);
+        }
     }
-#endif
 
     for (uint j = from; j < to; j += KEYS) {
         const int count = min(int(to - j), KEYS);
-        unpack<W>(k + ulong(j) * z.row_bytes, z.row_bytes, count, tile, me, threads);
+        unpack<KEY, W, KEYS>(k + ulong(j) * z.row_bytes, z.row_bytes, count, key_tile, me, threads);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (short c = 0; c < KEYS / 8; c++) {
             simdgroup_float8x8 s = make_filled_simdgroup_matrix<float, 8>(0.0f);
             for (short i = 0; i < TILES; i++) {
-                simdgroup_matrix<TILE, 8, 8> keys8;
-                simdgroup_load(keys8, tile + 8 * c * W + 8 * i, W, 0, true);
-#if QUERIES_HELD
-                simdgroup_multiply_accumulate(s, q[i], keys8, s);
-#else
-                simdgroup_float8x8 q;
-                simdgroup_load(q, asked + 8 * i, W);
-                simdgroup_multiply_accumulate(s, q, keys8, s);
-#endif
+                simdgroup_matrix<KEY, 8, 8> keys8;
+                simdgroup_load(keys8, key_tile + 8 * c * W + 8 * i, W, 0, true);
+                if (!HELD) {
+                    simdgroup_load(q[0], asked + 8 * i, W);
+                }
+                simdgroup_multiply_accumulate(s, q[HELD ? i : 0], keys8, s);
             }
             simdgroup_store(s, mine + 8 * c, KEYS);
         }
@@ -130,11 +136,11 @@ template <int W>
         float x[8];
         bool past = false;
         for (short r = 0; r < 8; r++) {
-            float s = mine[r * KEYS + lane] * z.scale;
+            float s = lane < uint(KEYS) ? mine[r * KEYS + lane] * z.scale : 0.0f;
             if (z.cap > 0.0f) {
                 s = z.cap * tanh(s / z.cap);
             }
-            x[r] = key >= own[r].x && key < own[r].y ? s : NEVER;
+            x[r] = lane < uint(KEYS) && key >= own[r].x && key < own[r].y ? s : NEVER;
             past = past || x[r] > reference[r] + APART;
         }
         if (simd_any(past)) {
@@ -159,18 +165,20 @@ template <int W>
         for (short r = 0; r < 8; r++) {
             const float p = x[r] > 0.5f * NEVER ? exp(x[r] - reference[r]) : 0.0f;
             sum[r] += p;
-            mine[r * KEYS + lane] = p;
+            if (lane < uint(KEYS)) {
+                mine[r * KEYS + lane] = p;
+            }
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        unpack<W>(v + ulong(j) * z.row_bytes, z.row_bytes, count, tile, me, threads);
+        unpack<VALUE, W, KEYS>(v + ulong(j) * z.row_bytes, z.row_bytes, count, value_tile, me, threads);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (short c = 0; c < KEYS / 8; c++) {
             simdgroup_float8x8 p;
             simdgroup_load(p, mine + 8 * c, KEYS);
             for (short i = 0; i < TILES; i++) {
-                simdgroup_matrix<TILE, 8, 8> values8;
-                simdgroup_load(values8, tile + 8 * c * W + 8 * i, W);
+                simdgroup_matrix<VALUE, 8, 8> values8;
+                simdgroup_load(values8, value_tile + 8 * c * W + 8 * i, W);
                 simdgroup_multiply_accumulate(o[i], p, values8, o[i]);
             }
         }
