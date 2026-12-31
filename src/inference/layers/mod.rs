@@ -12624,6 +12624,60 @@ mod card_quantized_products {
         );
     }
 
+    /// **A written word's row is answered alike alone and beside another**, to
+    /// the bit, whatever rows of the weight share a block of its kernel: four of
+    /// three bits and less (`rows_a_block`), one of any other, two for two
+    /// columns. 67 and 201 rows leave a last block short of its four.
+    #[test]
+    fn a_row_alone_is_answered_as_beside_another() {
+        use GgmlDType as G;
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
+        let Ok(card) = Device::new_cuda(0) else {
+            eprintln!("SKIPPED: no card");
+            return;
+        };
+        let mut seed: u64 = 0x5851_f42d_4c95_7f2d;
+        let k = 1280;
+        for dtype in [
+            G::Q2K,
+            G::Q2_0,
+            G::Iq1S,
+            G::Iq1M,
+            G::Iq2Xxs,
+            G::Iq2Xs,
+            G::Iq2S,
+            G::Iq3Xxs,
+            G::Iq3S,
+            G::Q3K,
+            G::Q4K,
+            G::Iq4Xs,
+        ] {
+            for n in [67usize, 201, 256] {
+                let w = Tensor::from_vec(values(&mut seed, n * k), (n, k), &card).unwrap();
+                let q = QTensor::quantize(&w, dtype).unwrap();
+                let exact = q.dequantize(&Device::Cpu).unwrap();
+                let mm = QMatMul::from_qtensor(q).unwrap();
+                let two = Tensor::from_vec(values(&mut seed, 2 * k), (2, k), &card).unwrap();
+                let one = two.narrow(0, 0, 1).unwrap();
+                // Alone first: a row its kernel left out would read what the
+                // allocator's last user left there, and after `beside` that is
+                // the right answer.
+                let alone = mm.forward(&one).unwrap().to_vec2::<f32>().unwrap();
+                let beside = mm.forward(&two).unwrap().to_vec2::<f32>().unwrap();
+                assert_eq!(alone[0], beside[0], "{dtype:?}, {n} rows");
+                let one = one.to_device(&Device::Cpu).unwrap();
+                let want = one.matmul(&exact.t().unwrap()).unwrap();
+                let want = want.to_vec2::<f32>().unwrap();
+                let largest = want[0].iter().fold(0f32, |m, v| m.max(v.abs()));
+                for (row, (a, b)) in alone[0].iter().zip(&want[0]).enumerate() {
+                    let apart = (a - b).abs() / largest;
+                    assert!(apart < 0.02, "{dtype:?}, row {row} of {n}: {apart} off");
+                }
+            }
+        }
+    }
+
     /// A product MMQ found no room for falls to the older kernels, and at 64
     /// rows or more that is the f16 cuBLAS product — which asked for the WHOLE
     /// weight dequantized to f16 at the moment the card had just refused

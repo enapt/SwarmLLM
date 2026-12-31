@@ -730,6 +730,18 @@ fn dequantize_mul_mat_vec(
     Ok(CudaStorage::wrap_cuda_slice(dst, dev.clone()))
 }
 
+/// The rows a block of `mul_mat_vec_*_cuda1` answers (`mul_mat_vec_q`'s
+/// `rows_of_one` in `candle-kernels`, which has to agree): four of a weight of
+/// three bits and less, whose rows cost more work than reading.
+fn rows_a_block(dtype: GgmlDType) -> u32 {
+    use GgmlDType as G;
+    match dtype {
+        G::Q2K | G::Q2_0 | G::Iq1S | G::Iq1M => 4,
+        G::Iq2Xxs | G::Iq2Xs | G::Iq2S | G::Iq3Xxs | G::Iq3S => 4,
+        _ => 1,
+    }
+}
+
 fn mul_mat_vec_via_q8_1(
     data: &PaddedCudaSlice,
     y: &CudaView<f32>,
@@ -811,14 +823,14 @@ fn mul_mat_vec_via_q8_1(
     // SwarmLLM patch: uninitialized — see the note on `y_q8_1` above.
     // `mul_mat_vec_q` ASSIGNS every element it is responsible for
     // (`dst[j*nrows_dst + row0 + threadIdx.x] = tmp[...]`, not `+=`), and the
-    // grid covers every row: `nblocks` is `nrows` at b_size 1 and
-    // `ceil_div(nrows, 2)` with `rows_per_cuda_block == 2` above it. Nothing
+    // grid covers every row: `ceil_div(nrows, rows_a_block(dtype))` at b_size 1
+    // and `ceil_div(nrows, 2)` above it, a row past the last left out. Nothing
     // reads `dst` before that write, so the zeroing is dead work.
     // ⚠ A kernel that ever ACCUMULATES into `dst` would need the zeroing back.
     let dst = dev.alloc_fully_overwritten::<f32>(nrows * b_size)?;
     // https://github.com/ggerganov/llama.cpp/blob/facb8b56f8fd3bb10a693bf0943ae9d69d0828ef/ggml-cuda/mmvq.cu#L98
     let (nblocks, nwarps) = match b_size {
-        1 => (nrows as u32, 4),
+        1 => ((nrows as u32).div_ceil(rows_a_block(dtype)), 4),
         2..=4 => ((nrows as u32).div_ceil(2), 4),
         5..=8 => ((nrows as u32).div_ceil(2), 2),
         _ => crate::bail!("unexpected bsize {b_size}"),

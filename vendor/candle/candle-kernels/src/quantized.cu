@@ -2883,7 +2883,12 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
 // https://github.com/ggerganov/llama.cpp/blob/c50a82ce0f71558cbb8e555146ba124251504b38/ggml-cuda/mmvq.cu#L4
 typedef float (*vec_dot_q_cuda_t)(const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs);
 
-template <int ncols_y, int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda>
+// SwarmLLM patch: `rows_of_one`, the rows a block answers for ONE column. A weight
+// of three bits and less is bound by the work a row costs, not by the read of it:
+// rows that share a block share the activations' loads (llama.cpp's
+// `mmvq_two_rows_ncols1`; four here, measured 2027-01-01, the same bits).
+// `candle-core` launches it (`quantized/cuda.rs` `rows_a_block`).
+template <int ncols_y, int qk, int qi, typename block_q_t, int vdr, vec_dot_q_cuda_t vec_dot_q_cuda, int rows_of_one = 1>
 static __device__ void mul_mat_vec_q(
     const void * __restrict__ vx, const void * __restrict__ vy, float * __restrict__ dst,
     const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst) {
@@ -2893,7 +2898,7 @@ static __device__ void mul_mat_vec_q(
     constexpr int rows_per_cuda_block = 1;
 #else
     constexpr int nwarps              = ncols_y <= 4 ? 4 : 2;
-    constexpr int rows_per_cuda_block = ncols_y == 1 ? 1 : 2;
+    constexpr int rows_per_cuda_block = ncols_y == 1 ? rows_of_one : 2;
 #endif // defined(GGML_USE_HIPBLAS) && defined(__HIP_PLATFORM_AMD__) && !defined(RDNA2) && !defined(RDNA3)
 
     const     int tid = WARP_SIZE*threadIdx.y + threadIdx.x;
@@ -2901,6 +2906,9 @@ static __device__ void mul_mat_vec_q(
     const     int blocks_per_row_x = ncols_x / qk;
     const     int blocks_per_col_y = nrows_y / QK8_1;
     constexpr int blocks_per_iter = vdr * nwarps*WARP_SIZE / qi;
+    // SwarmLLM patch: the rows this block has; past the last it reads that one
+    // again and writes nothing.
+    const     int rows_here = nrows_x - row0;
 
 // partial sum for each thread
     float tmp[ncols_y][rows_per_cuda_block] = {0.0f};
@@ -2918,8 +2926,9 @@ static __device__ void mul_mat_vec_q(
         for (int j = 0; j < ncols_y; ++j) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
+                const int row = row0 + (i < rows_here ? i : rows_here - 1);
                 tmp[j][i] += vec_dot_q_cuda(
-                    &x[kbx + (row0 + i)*blocks_per_row_x], &y[j*blocks_per_col_y + kby], kqs);
+                    &x[kbx + row*blocks_per_row_x], &y[j*blocks_per_col_y + kby], kqs);
             }
         }
     }
@@ -2951,7 +2960,7 @@ static __device__ void mul_mat_vec_q(
             tmp[j][i] = warp_reduce_sum(tmp[j][i]);
         }
 
-        if (threadIdx.x < rows_per_cuda_block) {
+        if (threadIdx.x < rows_per_cuda_block && (int) threadIdx.x < rows_here) {
             dst[j*nrows_dst + row0 + threadIdx.x] = tmp[j][threadIdx.x];
         }
     }
@@ -3002,7 +3011,7 @@ extern "C" __global__ void mul_mat_vec_q2_K_q8_1_cuda1(
     const void * vx, const void * vy, float * dst,
     const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst) {
 
-    mul_mat_vec_q<1, QK_K, QI2_K, block_q2_K, VDR_Q2_K_Q8_1_MMVQ, vec_dot_q2_K_q8_1>
+    mul_mat_vec_q<1, QK_K, QI2_K, block_q2_K, VDR_Q2_K_Q8_1_MMVQ, vec_dot_q2_K_q8_1, 4>
         (vx, vy, dst, ncols_x, nrows_x, nrows_y, nrows_dst);
 }
 
@@ -3842,7 +3851,7 @@ DEQUANTIZE(q2_0)
 extern "C" __global__ void mul_mat_vec_##NAME##_q8_1_cuda##NCOLS_Y( \
     const void * vx, const void * vy, float * dst, \
     const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst) { \
-    mul_mat_vec_q<NCOLS_Y, QK, QI, block_##NAME, VDR, vec_dot_##NAME##_q8_1> \
+    mul_mat_vec_q<NCOLS_Y, QK, QI, block_##NAME, VDR, vec_dot_##NAME##_q8_1, 4> \
         (vx, vy, dst, ncols_x, nrows_x, nrows_y, nrows_dst); \
 }
 #define GRID_CARD_KERNELS(NAME, QK, QI, VDR) \

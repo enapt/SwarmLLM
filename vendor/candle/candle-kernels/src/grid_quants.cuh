@@ -80,31 +80,29 @@ static_assert(sizeof(block_q2_0) == 18, "wrong q2_0 block size/padding");
 // An IQ1 row is shifted by this much, up or down.
 #define IQ1_SHIFT 0.125f
 
-// Eight signs as a byte each to test by, from seven bits: the eighth makes the
-// number of negative values even.
+// Eight signs, a bit each, from seven: the eighth makes the number of negative
+// values even.
 static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
     const uint32_t p = __popc(v) & 1;
-    const uint32_t s = v ^ p << 7;
-    return s * 0x01010101;
+    return v ^ p << 7;
 }
 
-// Eight signs as they are.
-static __device__ __forceinline__ uint32_t spread_signs(const uint8_t v) {
-    return v * 0x01010101u;
-}
-
-// Four magnitudes with the signs `mask` (0x08040201: the first four) picks.
-static __device__ __forceinline__ int signed_row(const uint32_t row, const uint32_t signs, const uint32_t mask) {
-    const int negative = __vcmpne4(signs & mask, 0);
-    return __vsub4(row ^ negative, negative);
+// Four magnitudes against four activations, `signs`' low four bits theirs. A
+// negative row is its bits turned over and one added, and the ones are summed as
+// a product of their own: the byte-wise `__vcmpne4` and `__vsub4` this replaces
+// are emulated since Maxwell, and cost more than all the rest (2027-01-01).
+static __device__ __forceinline__ int dot_signed(const uint32_t row, const uint32_t signs, const int q, int sumi) {
+    // Bit i to byte i.
+    const uint32_t ones = ((signs & 0x0F) * 0x00204081u) & 0x01010101u;
+    sumi = ggml_cuda_dp4a((int) ones, q, sumi);
+    return ggml_cuda_dp4a((int) (row ^ (ones * 0xFFu)), q, sumi);
 }
 
 // The sum of a group of eight: two rows of four, against `q8`'s ints `at`, `at + 1`.
 static __device__ __forceinline__ int dot_group(
     const uint32_t first, const uint32_t second, const uint32_t signs, const int8_t * q8, const int at, int sumi) {
-    sumi = ggml_cuda_dp4a(signed_row(first,  signs, 0x08040201), get_int_b4(q8, at + 0), sumi);
-    sumi = ggml_cuda_dp4a(signed_row(second, signs, 0x80402010), get_int_b4(q8, at + 1), sumi);
-    return sumi;
+    sumi = dot_signed(first,  signs, get_int_b4(q8, at + 0), sumi);
+    return dot_signed(second, signs >> 4, get_int_b4(q8, at + 1), sumi);
 }
 
 static __device__ __forceinline__ float iq1_m_scale(const block_iq1_m * b) {
@@ -177,7 +175,7 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
         const uint2 row = ((const uint2 *) iq2s_grid)[((rows >> (8*l)) & 0xFF) | ((qh << (8 - 2*l)) & 0x300)];
-        sumi[l/2] = dot_group(row.x, row.y, spread_signs(signs >> (8*l)), bq8->qs, 2*l, sumi[l/2]);
+        sumi[l/2] = dot_group(row.x, row.y, signs >> (8*l), bq8->qs, 2*l, sumi[l/2]);
     }
     const int sum = sumi[0] * (2*(bq2->scales[run] & 0x0F) + 1) + sumi[1] * (2*(bq2->scales[run] >> 4) + 1);
 
@@ -227,7 +225,7 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
         const uint32_t pair = rows[l/2] >> (16*(l%2));
         const uint32_t first  = iq3s_grid[(pair & 0xFF)        | ((qh << (8 - 2*l)) & 0x100)];
         const uint32_t second = iq3s_grid[((pair >> 8) & 0xFF) | ((qh << (7 - 2*l)) & 0x100)];
-        sumi = dot_group(first, second, spread_signs(signs >> (8*l)), bq8->qs, 2*l, sumi);
+        sumi = dot_group(first, second, signs >> (8*l), bq8->qs, 2*l, sumi);
     }
     sumi *= 2*((bq3->scales[run/2] >> (4*(run%2))) & 0x0F) + 1;
 

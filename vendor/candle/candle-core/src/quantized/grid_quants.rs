@@ -348,6 +348,7 @@ pub(crate) trait Grid: GgmlType<VecDotType = BlockQ8K> {
     const MOST: f32;
     const FLAGS: Flags;
     /// A run's halves have each a scale of their own.
+    #[cfg_attr(not(target_feature = "avx2"), allow(dead_code))]
     const TWO_SCALES: bool;
 
     /// The super-block's own scale.
