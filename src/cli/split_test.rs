@@ -351,6 +351,8 @@ fn writing_after_each_reader(
                 .iter()
                 .fold(0u32, |h, w| h.wrapping_mul(16_777_619) ^ w)
         );
+        let steps: Vec<u32> = steps.iter().map(|ms| ms.round() as u32).collect();
+        println!("STEPS {steps:?}");
     }
     Ok(())
 }
