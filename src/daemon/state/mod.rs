@@ -4009,8 +4009,11 @@ impl SharedState {
     }
 
     /// Why this build will not run `model_id` to write replies, when this node
-    /// KNOWS (`GgufTensorMeta::refusal`): a family it has no loader for, or an
-    /// embedding model. `None` when it runs, or when there is no header here
+    /// KNOWS (`GgufTensorMeta::refusal`): a family it has no loader for, an
+    /// embedding model, or weights in a type it cannot read
+    /// (`HeaderCache::unreadable_weights`: such a header has no geometry, and
+    /// "not known" let a node fetch and announce parts it could not load,
+    /// 2027-01-01). `None` when it runs, or when there is no header here
     /// to say — the loader still refuses such a model at load.
     ///
     /// Read from the header, never from the manifest: the manifest's
@@ -4024,6 +4027,15 @@ impl SharedState {
         &self,
         model_id: &crate::types::ModelId,
     ) -> Option<crate::inference::split::ModelRefusal> {
+        use crate::inference::split::{HeaderCache, ModelRefusal};
+        if !self.gguf_meta.contains_key(model_id) {
+            let header = self
+                .model_dir(&model_id.0)
+                .join(crate::model::shard::HEADER_FILENAME);
+            if let Some(code) = HeaderCache::of_this_process().unreadable_weights(&header) {
+                return Some(ModelRefusal::UnreadableWeights(code));
+            }
+        }
         self.gguf_meta_for(model_id)?.refusal()
     }
 

@@ -174,4 +174,9 @@ fn a_looped_model_is_weighed_by_its_passes_and_kept_whole() {
     };
     let why = part.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(why.contains("only whole"), "{why}");
+    // Nor cut from a copy that is loaded.
+    let model = loaded(true);
+    for (start, end) in [(0, 4), (4, 8), (2, 8)] {
+        assert!(model.view_of(start, end).is_none(), "{start}..{end}");
+    }
 }

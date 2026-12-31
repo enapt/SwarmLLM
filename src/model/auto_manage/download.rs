@@ -24,6 +24,14 @@ fn report_refused_model(
             );
             return;
         }
+        crate::inference::split::ModelRefusal::UnreadableWeights(code) => {
+            tracing::info!(
+                model = %model_id,
+                ggml_type = code,
+                "AutoShardManager: skipping a model whose weights this build cannot read"
+            );
+            return;
+        }
     };
     tracing::warn!(
         model = %model_id,

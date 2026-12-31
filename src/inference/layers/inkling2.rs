@@ -621,7 +621,13 @@ impl Weights {
                     queries.extend_from_slice(&q[at..at + d]);
                     let keys = seen(row);
                     let (from, to) = (keys.start.max(here.start), keys.end.min(here.end));
-                    let keys = from.min(to) - here.start..to.max(here.start) - here.start;
+                    // A task's later rows reach into chunks its first ones end
+                    // before.
+                    if from >= to {
+                        reads.push(0..0);
+                        continue;
+                    }
+                    let keys = from - here.start..to - here.start;
                     let ask = &relative[(row * f.n_head + head) * r..][..r];
                     let added = &mut added[reads.len() * count..][..count];
                     self.distances.score(
@@ -1383,7 +1389,7 @@ mod tests {
         fn run(&mut self, model: &[Run], at: usize, read: &mut Read, index_pos: usize) -> Tensor {
             let step = Step {
                 index_pos,
-                max_seq_len: 256,
+                max_seq_len: 512,
                 kv_reserve: 0,
             };
             let (cache, state) = (&mut self.caches[at], &mut self.states[at]);
@@ -1523,6 +1529,24 @@ mod tests {
             most = most.max(worst(&answers, &values(answer)));
         }
         most
+    }
+
+    /// A step over position 256, where a chunk of keys ends inside a task: its
+    /// first rows read none of the chunk its last ones reach into.
+    #[test]
+    fn a_step_across_a_chunk_of_keys_answers_as_the_whole_does() {
+        let (head_dim, most) = KEPT[0];
+        let model = model(head_dim);
+        let (from, rows) = (attn_rows::CHUNK - 11, attn_rows::CHUNK + 9);
+        let x = Made(11).tensor((1, rows, WIDTH), 1.0);
+        let mut kept = Kept::new(model.len());
+        for (at, (read, answer)) in whole(&model, &x).iter().enumerate() {
+            kept.run(&model, at, &mut read.part(0, from), 0);
+            let step = kept.run(&model, at, &mut read.part(from, rows), from);
+            let want = values(answer).split_off(from * WIDTH);
+            let apart = worst(&values(&step), &want);
+            assert!(apart < most, "run {at}: {apart} apart");
+        }
     }
 
     /// The order llama.cpp's loop graph runs the real file in

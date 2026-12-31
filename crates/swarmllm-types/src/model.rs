@@ -163,6 +163,10 @@ pub enum Quantization {
     IQ3M,
     IQ4XS,
     IQ4NL,
+    /// Read off a file's name only, as NVFP4: a manifest is never written with
+    /// either, which a release that does not know the word could not read.
+    Q2_0,
+    NVFP4,
     // Floats
     FP16,
     BF16,
@@ -213,6 +217,8 @@ impl Quantization {
             "IQ3M" => Self::IQ3M,
             "IQ4XS" => Self::IQ4XS,
             "IQ4NL" => Self::IQ4NL,
+            "Q20" => Self::Q2_0,
+            "NVFP4" => Self::NVFP4,
             "F16" | "FP16" => Self::FP16,
             "BF16" => Self::BF16,
             "F32" | "FP32" => Self::FP32,
@@ -252,6 +258,8 @@ impl Quantization {
             Self::IQ3M => 3.66,
             Self::IQ4XS => 4.25,
             Self::IQ4NL => 4.5,
+            Self::Q2_0 => 2.25,
+            Self::NVFP4 => 4.5,
             Self::FP16 | Self::BF16 => 16.0,
             Self::FP32 => 32.0,
             // Conservative for unknown — assume worst-case bits, so
@@ -280,6 +288,8 @@ impl Quantization {
             Self::Q4_1 => 83,
             Self::Q4_0 => 80,
             Self::IQ4NL => 86,
+            Self::NVFP4 => 84,
+            Self::Q2_0 => 42,
             Self::IQ4XS => 83,
             Self::Q3KL => 75,
             Self::Q3KM => 72,
@@ -329,6 +339,8 @@ impl Quantization {
             Self::IQ3M => "IQ3_M",
             Self::IQ4XS => "IQ4_XS",
             Self::IQ4NL => "IQ4_NL",
+            Self::Q2_0 => "Q2_0",
+            Self::NVFP4 => "NVFP4",
             Self::FP16 => "F16",
             Self::BF16 => "BF16",
             Self::FP32 => "F32",
