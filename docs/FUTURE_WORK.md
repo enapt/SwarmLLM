@@ -1111,6 +1111,12 @@ names the rule at fault. Two shapes to confirm or drop by it: a fetch that itsel
 line (its size is counted, other fetches in flight may not be), and the origin's retry of a part peers failed to send,
 which weighs the disk as it stands and not the room it kept (`complete_pending_shard_fetches`).
 
+**Read 2026-12-31, v0.3.370, Australia (disk full, 30 min after its restart):** parts 1 and 2 of its Llama 3.2 3B run `gave_back_for_room` at 02:15Z,
+`took_its_place` 02:17-02:18Z, ~1 GB for nothing. Between them came two parts of an Ornith 1.5 9B run; after them that model's parts came as `took_a_scarce_part`
+and no run of it is planned there now. So the run that was made room for left the plan, and the quiet run broken into was finished again: a run's part is
+exempt from the hold unless the storage limit took it (`gave_back_lately`). Once in a day over five computers: act if a second read shows it, by keeping a run
+that prune has begun to make room for in the plan until it is whole (`RunsHere::makes_room_for`), not by a hold on the broken one.
+
 **Keep:** the hold never covers a hole, a part nobody holds, the parts needed to use the swarm, or the owner's models.
 
 #### #550 — A full computer holds the first ten parts of twenty models, and the swarm can run none of them
@@ -2160,15 +2166,13 @@ failure to bind is no error), behind a look at everything that judges an address
 ### Speed on one computer
 
 #### #834 — A release waits up to two hours for an Apple Silicon Mac at GitHub, for one file
-`P2` · ci, release · **OPEN** (trial running) — 2026-12-31 · related: #557 · history: held up v0.3.360, .363 and .370 (100 minutes, five tries)
+`P2` · ci, release · **PARTIAL** (built, a rehearsal and a release owed) — 2026-12-31 · related: #557 · history: held up v0.3.360, .363 and .370 (100 minutes, five tries)
 
-**Now:** GitHub had no `macos-15` machine for 39 of our last 65 jobs, and no `macos-15-intel` for 1 of 15. Every Apple Silicon label is short
-(`actions/runner-images` #15291, relief expected early 2027), so another label does not help. Trial: branch `bench/mac-cross`, run 52882901062.
-**Next:** if the trial's file is signed (`codesign --verify`), starts and answers on Apple Silicon: `release.yml`'s `macOS aarch64` cell asks for
-`macos-15-intel` from its third attempt on (`github.run_attempt` in `runs-on`; the trial's job `attempt` must say 24.04 on its repeat), builds with
-`--target aarch64-apple-darwin` there and puts the file where the later steps look. Its start becomes a job of its own that `release.py` asks for before it publishes.
-**Keep:** the file is started on an Apple Silicon machine before it ships. `runner` is one of the fields `cache_warm_mirrors_the_release_matrix` compares.
-Prior art: GitHub's contexts table (`github` may be read in `runs-on`; `run_attempt` grows with each repeat); Apple's linker signs arm64 output ad hoc, and an arm64 Mac refuses an unsigned program.
+**Now:** the file is built on `macos-15-intel` (1 of 15 jobs lost there, 39 of 65 on `macos-15`; runner-images #15291), warmed by `cache-warm.yml`
+(45 min cold), and `mac-start.yml` starts that very file on Apple Silicon, named by its hash. `release.py` asks for the start once the file is up; only the publishing waits
+for it. Trial 52882901062: valid signature, started and answered on an M1.
+**Next:** a rehearsal with a warm cache (`release.yml`, `rehearsal: true`), its file started by hand (`mac-start.yml`), the Intel cell's minutes read; then the first release.
+**Keep:** nothing ships unstarted. When GitHub drops the Intel image (fall 2027) or finds its machines, the cell goes back to `macos-15` without `cross`.
 
 #### #833 — A small graphics card's split is placed without the room its worker takes later
 `P3` · memory · **OPEN** (by arithmetic, not measured) — 2026-12-30 · related: #365, #831
@@ -2511,15 +2515,17 @@ by use): Qwen3-30B-A3B Q2_K decode 31.5-37.8 vs 25.8-27.3 tok/s; 12-31 a missing
 copied beside the step (66.5 to 80.6 tok/s, `bank_answers`). Launch cuts are done: a dense card step is bound by
 the weight read (7B: 13.6 ms of kernels, ~82% of bandwidth).
 
-**Next:** (5)(f): gpt-oss in banks shipped 12-31 (25.7 to 56.4 tok/s); left: which misses EARN a copy (now any, while fewer than 64 MB
-wait) and fewer slots where a miss is cheap (a replay at 32 slots of 128: 76 misses a word against 36 at 50). (5)(h): `CheckCost` learns from two-word
-checks and then reads a wide one as no dearer; the slots cap that in a bank, but no other model beside a processor: count the wide checks bought and lost there. (5)(C)(a): price a banked placement from its hit rate once a peer's banked decode is measured (planner now
+**Next:** (5)(f): gpt-oss in banks shipped 12-31 (25.7 to 56.4 tok/s); left: how many threads answer for its 13 MB experts
+(an answer is ~10 of a word's 14.5 ms; 4 threads were timed on the 30B's small ones only). (5)(h) counted 12-31, not a lever: beside a processor BY LAYER
+checks of 2-16 words pay (Qwen3 14B 11-29% less time than their words one by one, Gemma 4 12B 19%), in a bank under the slots' cap they cost 2-4% (`n1231/wide.py`). (5)(C)(a): price a banked placement from its hit rate once a peer's banked decode is measured (planner now
 prices it as the by-layer share, ~1.3x slow). Item 2: measure a split card share at P0 vs P3 before building a
 keep-awake kernel (a split that cannot guess runs the card at 435 MHz, 6.6 vs 15.4 tok/s). Item 3: capture the split's
 guess forward as a graph. Across computers: (a) a tree of the head's guesses, (c) choose stand-in vs drafter by kept
 per round.
 
 **Keep:**
+- Dropped 12-31 by replay (`n1231/oss/{replay,uneven}.py`, traces of 512-640 words): which miss earns a copy and which slot it takes (best rule, use with a
+  half-life of 16 words: 3% of a gpt-oss word, 0.5% of a 30B one; the future known 24% and 8%); slots shared unevenly by layer (1-2%).
 - Dropped: guess-ahead of the next layer's experts (`expert-ahead` branch) lost 10-12%; post-verify drafting for the
   card (kept in ~3-15% of rounds); a second guess chain (item 6: +0.2 tokens for ~60-120 ms) until a check's
   per-position cost falls; mixed banked/whole layers (not built); pinning on a side thread (no gain).

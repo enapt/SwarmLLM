@@ -11,7 +11,7 @@ name: Repeat jobs GitHub never started
 # failures stayed red.
 on:
   workflow_run:
-    workflows: ["CI", "macOS", "Release", "Cache warm"]
+    workflows: ["CI", "macOS", "Release", "Mac start", "Cache warm"]
     types: [completed]
     branches: [main]
   # The event above is what this runs on: a repeat asked for with GITHUB_TOKEN announces its end too (seen

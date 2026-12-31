@@ -39,13 +39,15 @@ run on that one commit side by side, and the tag is made at the moment of publis
 bump commit on main ─┬─ CI (Linux, Windows)            ~15 min ─┐
                      ├─ macOS (one job, may wait)               ├─ all green, all signed ─→ tag + publish ─→ deploy
                      └─ release files into a draft ─┬─ gate ────┤
-                                                    └─ signature┘
+                                                    ├─ signature┤
+                                                    └─ Mac start┘  (may wait)
 ```
 
 | Part | What it does |
 |---|---|
 | `examples/release.py` | reads the state from GitHub and the disk on every pass, decides what is due, does it. `status`, `run`, `run --publish --deploy`. It can be stopped or lose its machine at any point and is simply started again |
 | `.github/workflows/release.yml` | builds the files into a draft. Started by hand (by the tool) for one named commit; never by a tag; cannot publish |
+| `.github/workflows/mac-start.yml` | starts the Apple Silicon file on Apple Silicon and has it answer a question. release.yml builds that file on an Intel Mac, which cannot start it (GitHub is short of Apple Silicon machines: 39 of our 65 jobs there never got one, 1 of 15 on Intel). Asked for by the tool as soon as the file is up; it holds up neither the gate nor the signature, only the publishing |
 | `.github/workflows/macos.yml` | the Apple Silicon lint and tests on `main`: one job instead of three, apart from CI. Pushes that arrive while it waits share the next run |
 | `.github/workflows/rerun-starved.yml` | asks again for a job GitHub never started, by the same rule the tool uses. A job that ran and failed is never repeated |
 | `.github/workflows/ci.yml` | a push of documents only runs the checks that read documents. A pull request always runs all 14 required jobs |
@@ -54,7 +56,7 @@ bump commit on main ─┬─ CI (Linux, Windows)            ~15 min ─┐
 ### What keeps it safe
 
 - **Nothing publishes by itself.** The workflow has no way to; the tool needs `--publish`, and refuses while any one of these
-  is missing: every fix on `main` in the release, CI, macOS, every platform's files, the gate, every signature.
+  is missing: every fix on `main` in the release, CI, macOS, every platform's files, the start on a Mac, the gate, every signature.
 - **The files the build made are the files that are checked, signed and shipped.** Each build job records the hashes of its
   files with the run itself, where a token that can write releases cannot reach. The gate refuses to start a file that is not in
   that record, the signer refuses to sign one, and the tool compares every file of the draft with it, archives and packages
@@ -116,7 +118,7 @@ Two rehearsals on 2026-12-25 built every file into a private draft (`release.yml
 | Paid Mac machines | possible later if the shortage outlasts the winter |
 | A trial group of computers before everyone updates | worth having; needs an update channel in the program first |
 | A shorter gate | see above |
-| Building the Apple Silicon file on GitHub's Intel Macs, which are not short (0 of 29 release jobs lost) | **taken up again on 2026-12-31** (FUTURE_WORK #834): the shortage got worse, 39 of 65 jobs lost against 1 of 15 on Intel, and v0.3.370 waited 100 minutes for this one file. The file must still be started on an Apple Silicon machine before it ships |
+| Building the Apple Silicon file on GitHub's Intel Macs, which are not short (0 of 29 release jobs lost) | **done after all on 2026-12-31** (FUTURE_WORK #834): the shortage got worse, 39 of 65 jobs lost against 1 of 15 on Intel, and v0.3.370 stood finished for 100 minutes waiting for this one file. Run 52882901062: built there in 45 min with no cache, valid signature, started and answered on an M1. Not taken: Intel only from the third try on, which leaves the first two waits in every release |
 
 ## The instructions and hooks (same audit)
 

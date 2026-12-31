@@ -268,9 +268,17 @@ jobs:
             rustflags: "-C target-cpu=x86-64-v3"
             cuda_linux: true
 
+          # Built on an INTEL Mac (#834). GitHub is short of Apple Silicon machines
+          # (runner-images #15291, relief expected in early 2027): of our last 65 jobs
+          # there 39 never got one, of 15 on Intel one, and v0.3.370 stood finished for
+          # 100 minutes waiting for this file. Same compiler, same Apple SDK, and
+          # Apple's linker signs it ad hoc, without which an arm64 Mac runs nothing.
+          # An Intel Mac cannot start it: `mac-start.yml` does, on Apple Silicon, beside
+          # the gate, and `examples/release.py` publishes nothing before it has.
           - name: macOS aarch64
-            runner: macos-15
+            runner: macos-15-intel
             target: aarch64-apple-darwin
+            cross: true
             binary: swarmllm
             archive: swarmllm-macos-aarch64.tar.gz
             bare_asset: swarmllm-macos-aarch64
@@ -349,7 +357,7 @@ jobs:
           cuda-windows: ${{ matrix.cuda_windows || false }}
           vulkan: ${{ matrix.vulkan || false }}
       - name: Build release binary
-        run: cargo build --locked --release ${{ matrix.features }}
+        run: cargo build --locked --release ${{ matrix.features }} ${{ matrix.cross && format('--target {0}', matrix.target) || '' }}
         env:
           # Overrides the workflow-level RUSTFLAGS: "" for the AVX2 variant
           # only. Everything else keeps the portable baseline.
@@ -415,6 +423,8 @@ jobs:
         run: |
           set -euo pipefail
           BIN="target/release/${{ matrix.binary }}"
+          # Built for another processor than this one: the later steps look in target/release.
+          if [ "${{ matrix.cross || false }}" = true ]; then cp "target/${{ matrix.target }}/release/${{ matrix.binary }}" "$BIN"; fi
           echo "runner: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown), $(uname -m)"
           file "$BIN"
           case "${{ matrix.target }}" in
@@ -424,6 +434,11 @@ jobs:
           esac
           lipo -archs "$BIN" | grep -qx "$want_arch" \
             || { echo "::error::$BIN is $(lipo -archs "$BIN"), but this cell publishes it as ${{ matrix.target }}"; exit 1; }
+          if [ "$want_arch" != "$(uname -m)" ]; then
+            codesign --verify --strict --verbose=2 "$BIN"
+            echo "built for another processor than this machine's: mac-start.yml starts it"
+            exit 0
+          fi
           if [ "$want_arch" = x86_64 ] && ! sysctl -n machdep.cpu.leaf7_features 2>/dev/null | grep -qw AVX2; then
             echo "::warning::this runner has no AVX2, so the x86-64-v3 build was checked but not started"
             exit 0
@@ -449,6 +464,18 @@ jobs:
           ls -la staging/
           tar -C staging -czf "${{ matrix.archive }}" .
           ls -la "${{ matrix.archive }}"
+
+      # What `mac-start.yml` starts: this very archive, which it could not read out of a
+      # draft without a token that may also write to one.
+      - name: Hand the archive to the start check (#834)
+        if: matrix.cross
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: start-${{ matrix.archive }}
+          path: ${{ matrix.archive }}
+          overwrite: true
+          retention-days: 7
+          if-no-files-found: error
 
       - name: Package archive (Windows)
         if: runner.os == 'Windows'

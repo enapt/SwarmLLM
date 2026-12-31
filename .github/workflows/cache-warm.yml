@@ -179,6 +179,14 @@ jobs:
             target: x86_64-apple-darwin
             features: ""
             cuda_linux: false
+          # The Apple Silicon file, built on an Intel Mac (#834, release.yml says why).
+          # Cold it took 45 minutes there, the longest cell of a release.
+          - name: macOS aarch64
+            runner: macos-15-intel
+            target: aarch64-apple-darwin
+            cross: true
+            features: ""
+            cuda_linux: false
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -192,7 +200,7 @@ jobs:
           cuda-windows: ${{ matrix.cuda_windows || false }}
           vulkan: ${{ matrix.vulkan || false }}
       - name: Build (populates the dependency cache)
-        run: cargo build --locked --release ${{ matrix.features }}
+        run: cargo build --locked --release ${{ matrix.features }} ${{ matrix.cross && format('--target {0}', matrix.target) || '' }}
         env:
           # MUST match release.yml's build env exactly (compute cap AND arch
           # list), or the warmed cache has a different key than the release
@@ -234,6 +242,7 @@ jobs:
         run: |
           set -euo pipefail
           BIN=target/release/swarmllm
+          if [ "${{ matrix.cross || false }}" = true ]; then cp "target/${{ matrix.target }}/release/swarmllm" "$BIN"; fi
           echo "runner: $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown), $(uname -m)"
           file "$BIN"
           case "${{ matrix.target }}" in
@@ -243,6 +252,10 @@ jobs:
           esac
           lipo -archs "$BIN" | grep -qx "$want_arch" \
             || { echo "::error::$BIN is $(lipo -archs "$BIN"), but this cell is ${{ matrix.target }}"; exit 1; }
+          if [ "$want_arch" != "$(uname -m)" ]; then
+            codesign --verify --strict --verbose=2 "$BIN"
+            exit 0
+          fi
           if [ "$want_arch" = x86_64 ] && ! sysctl -n machdep.cpu.leaf7_features 2>/dev/null | grep -qw AVX2; then
             echo "::warning::this runner has no AVX2, so the x86-64-v3 build was checked but not started"
             exit 0

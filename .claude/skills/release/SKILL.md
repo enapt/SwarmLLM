@@ -37,7 +37,8 @@ the counts in `CLAUDE.md` + `README.md`, and the README's speeds. Push it to `ma
 timeout 15000 python3 -I examples/release.py run > ~/swarmllm-gate/ship.out 2>&1; echo "exit $?" >> ~/swarmllm-gate/ship.out
 ```
 
-in the background (`run_in_background`). It starts the build, waits for CI and macOS, starts the gate when its files are up,
+in the background (`run_in_background`). It starts the build, waits for CI and macOS, starts the gate when its files are up, has the
+Apple Silicon file started on a Mac (`starts on a Mac`: it may wait for a machine beside the gate, only the publishing waits for it),
 asks GitHub again for jobs that never got a machine, and stops with one of:
 
 | Exit | Meaning | You |

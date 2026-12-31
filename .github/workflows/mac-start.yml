@@ -1,0 +1,70 @@
+name: Mac start
+run-name: Start ${{ inputs.sha256 }} of build ${{ inputs.build }}
+
+# The Apple Silicon file is built on an Intel Mac, which cannot start it (#834: GitHub
+# is short of Apple Silicon machines, release.yml says how short). This starts it where
+# it will run: it names its version and answers a question from a real model, so the
+# processor kernels have run and not only `main`.
+#
+# `examples/release.py` starts it as soon as the file exists and publishes nothing until
+# it is green. A workflow of its own, not a job of release.yml, because GitHub repeats a
+# job only once its whole run has ended: a wait for a machine here holds up neither the
+# signing nor the gate.
+#
+# It reads the archive its build run kept, and can write nothing: a job that runs a
+# program holds no token that could replace a release file. `sha256` is the file in the
+# draft, so what was started is what is published.
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: "The number of the release.yml run whose Apple Silicon file is started."
+        required: true
+      sha256:
+        description: "The hash of the archive in the draft: no other file is started."
+        required: true
+      version:
+        description: "The version it must say it is."
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  start:
+    name: Start it on Apple Silicon
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      BUILD: ${{ inputs.build }}
+      SHA256: ${{ inputs.sha256 }}
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Fetch the archive its build kept
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$BUILD" --repo "$GITHUB_REPOSITORY" --name start-swarmllm-macos-aarch64.tar.gz
+          echo "$SHA256  swarmllm-macos-aarch64.tar.gz" | shasum -a 256 -c -
+          mkdir unpacked
+          tar -C unpacked -xzf swarmllm-macos-aarch64.tar.gz
+      - name: It starts, and is the version being released
+        run: |
+          set -euo pipefail
+          echo "runner: $(sysctl -n machdep.cpu.brand_string), $(uname -m)"
+          [ "$(uname -m)" = arm64 ]
+          out=$(./unpacked/swarmllm --version)
+          echo "$out"
+          case "$out" in
+            *"$VERSION"*) ;;
+            *) echo "::error::--version says '$out', not $VERSION"; exit 1 ;;
+          esac
+      - name: Fetch a small model
+        run: curl -sSfL --retry 3 -o m.gguf https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+      - name: It answers a question
+        run: |
+          set -euo pipefail
+          ./unpacked/swarmllm test-split -m m.gguf -d "$PWD/data" --max-tokens 24 --prompt "What is the capital of France?" 2>&1 | tee reply.txt
+          grep -q Paris reply.txt

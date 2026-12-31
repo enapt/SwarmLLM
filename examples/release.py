@@ -83,10 +83,14 @@ STARVED_AFTER_S = 14 * 60
 # A job that only says "a platform is missing": it fails because another job was starved.
 DOWNSTREAM = ("The draft holds every platform",)
 # Steps that fail on the network before any of our code runs. Repeated twice, then believed.
-NETWORK_STEPS = ("Set up job", "Run actions/checkout", "Refresh package indexes", "Install system dependencies")
+NETWORK_STEPS = ("Set up job", "Run actions/checkout", "Refresh package indexes", "Install system dependencies",
+                 "Fetch a small model")
 NETWORK_ATTEMPTS = 3
 MAX_ATTEMPTS = 20
 # Every step examples/release_gate.sh gives a verdict on (self-test). One that crashed leaves none.
+# Built on an Intel Mac, and started on Apple Silicon by a run of its own named after the file (#834).
+MAC_FILE = "swarmllm-macos-aarch64.tar.gz"
+MAC_START = "Start {sha256} of build {build}"
 GATE_STEPS = ("smoke", "shapes", "conformance", "reply_ab", "split", "failover", "speed", "outvoted", "windows")
 
 
@@ -245,6 +249,14 @@ def plan(f):
     steps.append(run_step("ci", f["ci"], None, "no CI run on this commit yet"))
     steps.append(run_step("macos", f["macos"], None, "no macOS run on this code yet"))
 
+    # Beside the gate and the signing, not before them: GitHub may take an hour to find an Apple Silicon machine.
+    mac = assets.get(MAC_FILE) if f["build"] else None
+    if mac != f["built"].get(MAC_FILE):
+        mac = None
+    steps.append(run_step("starts on a Mac", f["mac_start"] if mac else None,
+                          ("mac-start", f["build"]["id"], mac) if mac and clean else None,
+                          "its file is up" if mac else "its file is not up yet"))
+
     files_up = all(n in assets and f["built"].get(n) == assets[n] for n in gate_files(f["version"]))
     g = f["gate"]
     if g["for_sha"] == sha and g["status"] == "running":
@@ -402,6 +414,11 @@ def macos_for(sha):
                 return other
             own = own or other
     return own
+
+
+def mac_start_run(build, sha256):
+    name = MAC_START.format(sha256=sha256, build=build)
+    return next((r for r in runs_of("mac-start.yml", n=30) if r.get("display_title") == name), None)
 
 
 def boot_id():
@@ -672,6 +689,8 @@ def gather(tag=None):
         notes=bool(notes and notes.group(1).strip()),
         build=judged(build),
         built=built_files(build["id"]) if build else {},
+        mac_start=judged(mac_start_run(build["id"], rel["assets"][MAC_FILE]))
+        if build and rel and MAC_FILE in rel["assets"] else None,
         ci=ci_for(sha),
         macos=macos_for(sha),
         gate=gate_facts(tag, sha),
@@ -710,6 +729,15 @@ def rerun(run_id):
         raise
 
 
+def appears(look, what):
+    """A run is there a few seconds after it was asked for; without the wait the next pass would start a second."""
+    for _ in range(24):
+        time.sleep(5)
+        if look():
+            return
+    raise RuntimeError(f"{what} was started and no run of it appeared in two minutes")
+
+
 def do(action, f):
     kind = action[0]
     if kind == "rerun":
@@ -720,11 +748,12 @@ def do(action, f):
             if r["status"] != "completed" and r["head_sha"] != f["sha"]:
                 sh(["gh", "api", "-X", "POST", f"repos/{REPO}/actions/runs/{r['id']}/cancel"])
         sh(["gh", "workflow", "run", "release.yml", "--repo", REPO, "--ref", "main", "-f", f"commit={f['sha']}"])
-        for _ in range(24):  # the run appears a few seconds later; without this the next pass starts a second
-            time.sleep(5)
-            if newest_run("release.yml", f["sha"]):
-                return
-        raise RuntimeError("release.yml was started and no run appeared on this commit in two minutes")
+        appears(lambda: newest_run("release.yml", f["sha"]), "release.yml")
+    elif kind == "mac-start":
+        _, build, sha256 = action
+        sh(["gh", "workflow", "run", "mac-start.yml", "--repo", REPO, "--ref", "main", "-f", f"build={build}",
+            "-f", f"sha256={sha256}", "-f", f"version={f['version']}"])
+        appears(lambda: mac_start_run(build, sha256), "mac-start.yml")
     elif kind == "gate":
         tag, d, ended = f["tag"], GATE_ROOT / f["tag"], exit_file(f["tag"], f["sha"])
         was = read_note(tag).get("gate_sha")
@@ -914,7 +943,7 @@ def cmd_regate(a):
 
 def cmd_rerun_starved(a):
     """The newest run on main of each workflow, if it ended only for want of a machine or of a network."""
-    for wf in ("ci.yml", "macos.yml", "release.yml", "cache-warm.yml"):
+    for wf in ("ci.yml", "macos.yml", "release.yml", "mac-start.yml", "cache-warm.yml"):
         j = judged(newest_run(wf, rehearsals=True))
         line = f"{wf}: {j['verdict'] + ' — ' + j['detail'] if j else 'never ran'}"
         if j and j["verdict"] in ("starved", "network") and j["attempt"] < MAX_ATTEMPTS:
@@ -950,10 +979,10 @@ def _facts(**over):
     green = {"verdict": "green", "detail": "", "id": 1, "attempt": 1}
     f = {
         "tag": "v" + V, "version": V, "sha": SHA, "tag_sha": None, "deployed": False, "ours": False, "foreign": "", "behind": False, "drift": [], "dirty": [],
-        "notes": True, "build": green, "ci": green, "macos": green, "busy": "",
+        "notes": True, "build": green, "ci": green, "macos": green, "mac_start": green, "busy": "",
         "precheck": {"status": "ended", "detail": "", "fails": [], "reviews": [], "reviewed": None, "dir": None},
-        "release": {"id": 9, "draft": True, "target": SHA, "assets": {n: "h" for n in gate_files(V)}},
-        "built": {n: "h" for n in gate_files(V)},
+        "release": {"id": 9, "draft": True, "target": SHA, "assets": {n: "h" for n in (*gate_files(V), MAC_FILE)}},
+        "built": {n: "h" for n in (*gate_files(V), MAC_FILE)},
         "gate": {"for_sha": SHA, "status": "ended", "detail": "", "exit": 0, "fails": [], "reviews": [],
                  "reviewed": None, "hashes": {n: "h" for n in gate_files(V) if not n.endswith(".sha256")}},
         "signed": {"missing_files": [], "unsigned": [], "bad": [], "good": 11},
@@ -1031,6 +1060,7 @@ class Rules(unittest.TestCase):
         for over in (
             {"foreign": "not on main"}, {"behind": True}, {"drift": ["src/a.rs"]}, {"dirty": ["next/src/a.rs"]}, {"notes": False}, {"tag_sha": "b" * 40},
             {"ci": red}, {"ci": None}, {"ci": starving}, {"macos": red}, {"macos": None}, {"macos": starving},
+            {"mac_start": red}, {"mac_start": None}, {"mac_start": starving},
             {"build": red}, {"build": None}, {"built": {}},
             {"built": {**_facts()["built"], "swarmllm-linux-x86_64-cuda": "what the build made"}},
             {"release": {**_facts()["release"], "assets": {**_facts()["release"]["assets"], "extra.zip": "x"}}},
@@ -1052,6 +1082,29 @@ class Rules(unittest.TestCase):
         self.assertIsNone(self.state("gate", gate=fresh, release=None)["action"])
         self.assertIsNone(self.state("gate", gate=fresh, busy="a build is running")["action"])
         self.assertIsNone(self.state("gate", gate=fresh, built={})["action"])  # nothing unproven is ever run
+
+    def test_a_mac_that_is_not_to_be_had_holds_up_the_publishing_alone(self):
+        """v0.3.370's one missing file kept its signature waiting for 100 minutes."""
+        fresh = {**_facts()["gate"], "for_sha": None, "status": None}
+        unsigned = {"missing_files": [], "unsigned": ["swarmllm-macos-aarch64"], "bad": [], "good": 0}
+        starving = {"verdict": "starved", "detail": "Start it on Apple Silicon", "id": 8, "attempt": 3}
+        held = dict(mac_start=starving, gate=fresh, signed=unsigned)
+        self.assertEqual(self.state("starts on a Mac", **held)["action"], ("rerun", 8))
+        self.assertEqual(self.state("gate", **held)["action"], ("gate",))
+        self.assertEqual(self.state("signed", **held)["state"], HUMAN)
+
+    def test_the_mac_file_is_started_once_it_is_the_one_the_build_made(self):
+        self.assertEqual(self.state("starts on a Mac", mac_start=None)["action"], ("mac-start", 1, "h"))
+        for over in ({"built": {}}, {"release": None}, {"drift": ["src/a.rs"]}):
+            self.assertIsNone(self.state("starts on a Mac", mac_start=None, **over)["action"])
+        # The name the tool looks for is the name the workflow gives, and the file the one its build kept.
+        wf = (ROOT / ".github/workflows/mac-start.yml").read_text()
+        self.assertIn("run-name: " + MAC_START.format(sha256="${{ inputs.sha256 }}", build="${{ inputs.build }}") + "\n", wf)
+        self.assertIn(f"--name start-{MAC_FILE}\n", wf)
+        build = (ROOT / ".github/workflows/release.yml").read_text()
+        crossed = [c for c in build.split("          - name: ")[1:] if "\n            cross: true\n" in c]
+        self.assertEqual([re.search(r"archive: (\S+)", c).group(1) for c in crossed], [MAC_FILE])
+        self.assertIn("name: start-${{ matrix.archive }}\n", build)
 
     def test_the_password_is_asked_for_only_when_every_file_is_there(self):
         part = {"missing_files": ["swarmllm-macos-aarch64"], "unsigned": ["swarmllm-macos-aarch64"], "bad": [], "good": 0}
@@ -1147,7 +1200,7 @@ class Loop(unittest.TestCase):
         self.sleep, self.now = time.sleep, 0
         self.dir = tempfile.TemporaryDirectory()
         self.did, self.signed_at, self.trouble, self.review = [], None, set(), []
-        self.started, self.gate_at, self.published, self.deployed = None, None, False, False
+        self.started, self.gate_at, self.mac_at, self.published, self.deployed = None, None, None, False, False
         time.sleep = lambda s: setattr(self, "now", self.now + s)
         globals().update(GATE_ROOT=Path(self.dir.name), gather=self.gather, do=self.do, say=lambda m: None)
 
@@ -1183,6 +1236,7 @@ class Loop(unittest.TestCase):
         return _facts(
             build=None if ran < 0 else running if ran < 1500 else green, ci=running if self.now < 900 else green,
             macos=running if self.now < 1200 else green, gate=gate, signed=signed,
+            mac_start=None if self.mac_at is None else running if self.now - self.mac_at < 1700 else green,
             release=_facts()["release"] if ran > 1000 else None)
 
     def do(self, action, f):
@@ -1196,6 +1250,8 @@ class Loop(unittest.TestCase):
             self.started = self.now
         elif action[0] == "gate":
             self.gate_at = self.now
+        elif action[0] == "mac-start":
+            self.mac_at = self.now
         elif action[0] == "publish":
             self.published = True
         elif action[0] == "deploy":
@@ -1212,15 +1268,15 @@ class Loop(unittest.TestCase):
 
     def test_from_the_bump_to_the_deploy(self):
         self.assertEqual(self.run_it(), 20)  # the draft is complete: the password, while the gate runs
-        self.assertEqual(self.did, ["build", "gate"])
+        self.assertEqual(self.did, ["build", "mac-start", "gate"])
         self.assertLess(self.now - self.gate_at, 1800)
         self.signed_at = self.now
         self.assertEqual(self.run_it(), 10)  # everything passed, and nothing is published unasked
-        self.assertEqual(self.did, ["build", "gate"])
+        self.assertEqual(self.did, ["build", "mac-start", "gate"])
         self.assertEqual(self.run_it(publish=True, deploy=True), 0)
-        self.assertEqual(self.did, ["build", "gate", "publish", "deploy"])
+        self.assertEqual(self.did, ["build", "mac-start", "gate", "publish", "deploy"])
         self.assertEqual(self.run_it(publish=True, deploy=True), 0)  # finished: once more does nothing
-        self.assertEqual(self.did, ["build", "gate", "publish", "deploy"])
+        self.assertEqual(self.did, ["build", "mac-start", "gate", "publish", "deploy"])
 
     def test_a_person_is_told_once_and_then_waited_for(self):
         self.review = ["reply_ab: REVIEW — 3 differ"]
@@ -1231,12 +1287,12 @@ class Loop(unittest.TestCase):
         self.assertEqual(self.run_it(publish=True, minutes=0), 3)  # still unread: waits, publishes nothing
         write_note("v" + V, reviewed={SHA: "level with llama.cpp"})
         self.assertEqual(self.run_it(publish=True), 0)
-        self.assertEqual(self.did, ["build", "gate", "publish"])
+        self.assertEqual(self.did, ["build", "mac-start", "gate", "publish"])
 
     def test_one_bad_answer_is_not_the_end_and_ten_are(self):
         self.trouble = {"one read", "build", "gate"}
         self.assertEqual(self.run_it(), 20)
-        self.assertEqual(self.did, ["build", "gate"])
+        self.assertEqual(self.did, ["build", "mac-start", "gate"])
         self.trouble = {"gather"}
         self.assertEqual(self.run_it(), 1)
 
