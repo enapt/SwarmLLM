@@ -6,6 +6,9 @@ on:
     branches: [bench/mac-prompt]
 permissions:
   contents: read
+env:
+  # as macos.yml: `.cargo/config.toml` asks for the build machine's own processor, which ring refuses here
+  RUSTFLAGS: ""
 jobs:
   tests:
     strategy:
