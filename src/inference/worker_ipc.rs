@@ -465,10 +465,15 @@ pub enum WorkerMsg {
     /// freed and hands its next allocation (`cuda_pool::reusable_bytes`) —
     /// what a growth of this worker loads into before the driver gives it
     /// any (#481 (5)); `None` from a worker older than the field.
+    /// `by_the_driver_bytes`: what the driver itself says is free
+    /// (`split::card_free_by_the_driver`), which the running model goes by
+    /// (`kv_budget::budget_reconciled_with_device`).
     CardFree {
         free_bytes: Option<u64>,
         #[serde(default)]
         reusable_bytes: Option<u64>,
+        #[serde(default)]
+        by_the_driver_bytes: Option<u64>,
     },
     /// A reply's prompt was refused because the conversation memory this
     /// worker's placement leaves could not hold `positions` — the prompt plus
@@ -1960,10 +1965,12 @@ mod tests {
             WorkerMsg::CardFree {
                 free_bytes: Some(7_291 << 20),
                 reusable_bytes: Some(388 << 20),
+                by_the_driver_bytes: Some(7_114 << 20),
             },
             WorkerMsg::CardFree {
                 free_bytes: None,
                 reusable_bytes: None,
+                by_the_driver_bytes: None,
             },
             WorkerMsg::CardBeside {
                 guessers_bytes: 994 << 20,

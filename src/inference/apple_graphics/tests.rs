@@ -280,6 +280,31 @@ fn a_wrong_product_is_done_again_on_the_processor_and_the_graphics_are_left_alon
     }
 }
 
+/// A model that hands on a row with no number in it is no fault of the graphics: the processor answers, and they are
+/// asked again.
+#[test]
+fn a_row_of_the_models_that_is_no_number_is_not_the_graphics_doing() {
+    let w = weight(132, 512, GgmlDType::Q4K, 3);
+    let whole = rows(70, 512, 5);
+    let mut x: Vec<f32> = whole.flatten_all().unwrap().to_vec1().unwrap();
+    x[9 * 512 + 3] = f32::NAN;
+    let broken = Tensor::from_vec(x, whole.shape(), &Device::Cpu).unwrap();
+    let (g, asked) = graphics(Plant::Nothing);
+    ask(&g, &broken, &[&w]);
+    assert_eq!(asked.load(Ordering::Relaxed), 1, "they were asked");
+    assert!(!g.off.load(Ordering::Relaxed), "and are not to blame");
+    ask(&g, &whole, &[&w]);
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
+
+    let mut c = chunk(64);
+    let [_, _, rows, _] = CHUNK;
+    c.q[(3 * rows + 50) * 64] = f32::NAN;
+    let (g, asked) = graphics(Plant::Nothing);
+    asking(&c, None, false, |a| assert_eq!(g.attention(a), None));
+    assert_eq!(asked.load(Ordering::Relaxed), 1, "they were asked");
+    assert!(!g.off.load(Ordering::Relaxed), "and are not to blame");
+}
+
 /// A word's row, a weight in a layout the chip cannot read and rows that are not
 /// f32 or not in one piece never reach it.
 #[test]

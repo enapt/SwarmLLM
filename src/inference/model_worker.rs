@@ -236,6 +236,13 @@ pub async fn run_worker(
         num_pred_tokens: ngram_pred_tokens as usize,
         ..Default::default()
     };
+    // Ends before the first request, with a word of its own on why: a Mac's
+    // graphics, whose kernels are being compiled beside this, did not do it.
+    let leave = || -> ! {
+        #[cfg(target_os = "macos")]
+        crate::inference::apple_graphics::ends_on_purpose();
+        std::process::exit(1)
+    };
     // Connect to the daemon's IPC socket. The name matches what the daemon
     // bound: a filesystem path on Unix, a namespace name on Windows.
     use interprocess::local_socket::tokio::{prelude::*, Stream};
@@ -248,7 +255,7 @@ pub async fn run_worker(
         Ok(n) => n,
         Err(e) => {
             eprintln!("model-worker: invalid socket name {socket_name:?}: {e}");
-            std::process::exit(1);
+            leave();
         }
     };
     #[cfg(windows)]
@@ -259,14 +266,14 @@ pub async fn run_worker(
         Ok(n) => n,
         Err(e) => {
             eprintln!("model-worker: invalid socket name {socket_name:?}: {e}");
-            std::process::exit(1);
+            leave();
         }
     };
     let stream = match Stream::connect(ipc_name).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!("model-worker: failed to connect to {socket_name:?}: {e}");
-            std::process::exit(1);
+            leave();
         }
     };
     let (mut reader, mut writer) = crate::inference::process_pool::split_ipc(stream);
@@ -274,7 +281,7 @@ pub async fn run_worker(
     // Send Ready
     if let Err(e) = send_worker(&mut writer, &WorkerMsg::Ready, &[]).await {
         eprintln!("model-worker: failed to send Ready: {e}");
-        std::process::exit(1);
+        leave();
     }
 
     // Per-model state: (layer_start, layer_end, tp_rank, tp_size) → SplitModel
@@ -1019,6 +1026,8 @@ pub async fn run_worker(
     }
 
     reader_task.abort();
+    #[cfg(target_os = "macos")]
+    crate::inference::apple_graphics::ends_on_purpose();
     drop(models);
     tracing::info!("model-worker: exiting cleanly");
 }
@@ -20361,14 +20370,17 @@ async fn handle_daemon_msg(
             let free_bytes = crate::inference::split::card_free_for_a_load();
             let reusable_bytes = crate::inference::split::card_pool_reusable_for_a_load()
                 .map(|pool| pool.saturating_add(guess_copy_on_the_card(models)));
+            let by_the_driver_bytes = crate::inference::split::card_free_by_the_driver();
             tracing::info!(
                 free_mb = free_bytes.map(|b| b / (1024 * 1024)),
+                by_the_driver_mb = by_the_driver_bytes.map(|b| b / (1024 * 1024)),
                 reusable_mb = reusable_bytes.map(|b| b / (1024 * 1024)),
                 "model-worker: read the card's free memory for the daemon"
             );
             let answer = WorkerMsg::CardFree {
                 free_bytes,
                 reusable_bytes,
+                by_the_driver_bytes,
             };
             if let Err(e) = send_worker(writer, &answer, &[]).await {
                 tracing::warn!(error = %e, "model-worker: could not report the card's free memory");

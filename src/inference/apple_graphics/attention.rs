@@ -197,13 +197,17 @@ impl Attention {
         let out = {
             let mut chip = lock(chip);
             let inside = mark.map(super::mark::Mark::inside);
-            let answer = chip.attend(asked, limit(asked))?;
-            drop(inside);
+            let answer = chip.attend(asked, limit(asked));
+            if let Some(inside) = inside {
+                inside.over(answer.as_ref().err());
+            }
+            let answer = answer?;
             self.seen.command(began.elapsed());
             // A kind's first answer is worked out again whole.
             let checked = if first { asked.rows } else { CHECKED };
             self.checked_copy(asked, &answer, checked)?
         };
+        let Some(out) = out else { return Ok(None) };
         let known = self.note(asked, GRAPHICS, began.elapsed());
         Ok(Some((out, known)))
     }
@@ -241,7 +245,9 @@ impl Attention {
     }
 
     /// `answer` copied out of the chip's memory: every number of it finite, and of each head `checked` rows the
-    /// processor's own, others at every call.
+    /// processor's own, others at every call. `None` where the row that asks is no number, or the processor's own answer
+    /// is none: that is the model's doing, and says nothing of the graphics. Both are looked at: the processor rounds a
+    /// query to 8 bits, and makes a number of what was none.
     ///
     /// A row nobody wrote still has its mark, so what the second half looks for is a wrong computation: keys read from
     /// another place, a tile taken for the next. That is wrong in every row, or in all of a threadgroup's.
@@ -250,7 +256,7 @@ impl Attention {
         asked: &Asked<'_>,
         answer: &[&[f32]],
         checked: usize,
-    ) -> Result<Vec<f32>, Fault> {
+    ) -> Result<Option<Vec<f32>>, Fault> {
         let Asked { heads, rows, d, .. } = *asked;
         if answer.len() != heads || answer.iter().any(|a| a.len() != rows * d) {
             return Err(Fault::Refused(format!("not {heads} heads of {rows} x {d}")));
@@ -263,24 +269,32 @@ impl Attention {
             .enumerate()
             .find_map_any(|(head, (out, there))| {
                 out.copy_from_slice(there);
+                let finite = |row: &[f32]| row.iter().all(|v| v.is_finite());
+                let asks = |row: usize| finite(&asked.q[(head * rows + row) * d..][..d]);
                 if let Some(at) = out.iter().position(|v| !v.is_finite()) {
-                    return Some(at / d);
+                    let row = at / d;
+                    let theirs = asks(row) && finite(&asked.by_the_processor(head, row).0);
+                    return Some((row, theirs));
                 }
                 // No pattern of layers and chunks keeps some rows from their turn.
                 let any = (turn << 16 | head as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
                 let first = any as usize % rows;
                 (0..checked)
                     .map(|i| (first + i * rows / checked) % rows)
-                    .find(|&row| {
+                    .find_map(|row| {
                         let (here, value) = asked.by_the_processor(head, row);
+                        if !asks(row) || !finite(&here) {
+                            return Some((row, false));
+                        }
                         let share = apart(&out[row * d..][..d], &here, value);
                         self.seen.error(share);
-                        !is_right(share)
+                        (!is_right(share)).then_some((row, true))
                     })
             });
         match wrong {
-            Some(row) => Err(Fault::Wrong { row, rows }),
-            None => Ok(out),
+            Some((row, true)) => Err(Fault::Wrong { row, rows }),
+            Some((_, false)) => Ok(None),
+            None => Ok(Some(out)),
         }
     }
 }

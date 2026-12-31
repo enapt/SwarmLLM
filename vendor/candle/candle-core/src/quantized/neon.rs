@@ -466,7 +466,7 @@ unsafe fn nvfp4_rows<const R: usize>(
     for (ib, x) in xs[..kb / 2].iter().enumerate() {
         for half in 0..2 {
             // Two runs: bytes 0-7 the first's, 8-15 the second's.
-            let (low, high) = levels(&x.qs[16 * half..16 * half + 16], &MXFP4_VALUES);
+            let (low, high) = levels(&x.qs.as_chunks::<16>().0[half], &MXFP4_VALUES);
             let first = vcombine_s8(vget_low_s8(low), vget_low_s8(high));
             let second = vcombine_s8(vget_high_s8(low), vget_high_s8(high));
             let d0 = UE4M3_HALF[x.d[2 * half] as usize];

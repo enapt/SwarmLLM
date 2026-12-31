@@ -5005,20 +5005,25 @@ fn qwen35_layer_on_the_card(
     Ok((h, masks))
 }
 
-/// Processor-held layers that read a prompt chunk whole on the card since the
-/// process began — how a test tells one that ran there from one refused.
-static LAYERS_RUN_WHOLE_ON_THE_CARD: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    /// Processor-held layers that read a prompt chunk whole on the card in this
+    /// thread — how a test tells one that ran there from one refused, whatever
+    /// the test beside it does.
+    static LAYERS_RUN_WHOLE_ON_THE_CARD: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(crate) fn layers_run_whole_on_the_card() -> usize {
-    LAYERS_RUN_WHOLE_ON_THE_CARD.load(std::sync::atomic::Ordering::Relaxed)
+    LAYERS_RUN_WHOLE_ON_THE_CARD.with(std::cell::Cell::get)
 }
 
 /// Logged once per process: a processor-held layer has read a prompt chunk
 /// whole on the card (#138 (1c)) — the mechanism fired.
 fn note_a_layer_ran_on_the_card() {
-    LAYERS_RUN_WHOLE_ON_THE_CARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    LAYERS_RUN_WHOLE_ON_THE_CARD.with(|n| n.set(n.get() + 1));
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         tracing::info!(

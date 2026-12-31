@@ -11586,6 +11586,29 @@ of `moe_card::kernel_type`. **llama.cpp has no MMQ for IQ1_M**: more than eight 
 `mmq_fewest_rows_default` answers 9. The other tables' lines (4 rows) are a k-quant's, unmeasured.
 In a trace of the 27B's prompt (512 rows) each layer's products took what llama.cpp's take on the same card.
 
+**A written word's product is bound by arithmetic there too.** With 61 of the 27B's 64 layers on an 8 GB card the card was busy 34 of a word's
+54 ms, 31 of them in these products, reading 180-225 GB/s where Q4_K reads 320 (nsys, `~/swarmllm-gate/n0101/prof27.sh`). Two changes, each
+giving the same bits (`a_row_alone_is_answered_as_beside_another`), timed alone on an RTX 3070 Laptop (`n0101/rows/`, us a product of
+17,408 x 5,120 | 5,120 x 17,408 | 5,120 x 5,120):
+
+| | as llama.cpp's | four rows a block | and the signs by a multiply |
+|---|---|---|---|
+| IQ2_XXS | 120 / 115 / 43 | 105 / 107 / 39 | 86 / 84 / 34 |
+| IQ2_XS | 103 / 135 / 48 | 85 / 112 / 41 | 83 / 99 / 37 |
+| IQ2_S | 109 / 153 / 53 | 91 / 123 / 46 | 93 / 116 / 42 |
+| IQ3_XXS | 114 / 143 / 53 | 107 / 136 / 50 | 106 / 112 / 43 |
+| IQ3_S | 123 / 165 / 59 | 118 / 143 / 54 | 127 / 137 / 55 |
+| IQ1_S | 95 / 108 / 38 | 71 / 85 / 31 | no signs |
+| IQ1_M | 136 / 132 / 44 | 101 / 99 / 36 | no signs |
+| Q2_K | 98 / 118 / 49 | 92 / 114 / 43 | no signs |
+
+- **Four rows share a block** (`mul_mat_vec_q`'s `rows_of_one`, launched by `quantized/cuda.rs` `rows_a_block`: the two have to agree), so the
+  activations are loaded once for the four: eight loads for every 32 weights, more than the weights themselves are. llama.cpp takes two for
+  Q2_K, Q3_K and IQ1 (`mmvq_two_rows_ncols1`). Q3_K gained nothing on a tall weight and keeps one; Q4_K, Q6_K and IQ4 are bound by the read
+  and got slower.
+- **The signs by a multiply** (`dot_signed`): `__vcmpne4` and `__vsub4` have been emulated since Maxwell. A negative value is its bits turned
+  over and one added; the ones are summed by a dot product of their own.
+
 **Never the default.** Until these were read the search could not pick one. Now a repository's pick is made as before and one of
 these only where it offers nothing else, the heaviest then (`huggingface::is_a_last_resort`, asked by `recommended_file` and
 `offered_quant`): a reply suffers below Q3_K, and who chose no file should not get that one. The search's own simple quantizer
@@ -12348,19 +12371,29 @@ What no other family here does (`layers/inkling2.rs`, `split/loader/inkling2.rs`
 
 **Checked on small files** (`examples/make_tiny_inkling2_gguf.py`; f32, Q8_0, NVFP4 experts, no loop): cosine above 0.9995 at every
 position however the prompt is cut, and `tests/fixtures/inkling2_loop_tiny.gguf` keeps llama.cpp's scores in the tests. The processor
-runs the glue between the products over plain rows and a card runs candle's ops:
-`the_processors_rows_are_the_composed_ops` holds the two together, to 1e-3 for a head 24 wide. That bound is the cache's: a key on
+runs the glue between the products over plain rows, a card as kernels of its own (`kernels/inkling.cu`, `layers/inkling2/card.rs`), and
+candle's ops compose the same as the reference of both: `the_processors_rows_are_the_composed_ops` and
+`the_cards_kernels_are_the_composed_ops` hold them together, to 1e-3 for a head 24 wide. That bound is the cache's: a key on
 the edge between two half-precision values rounds either way, and with full-precision caches (`SWARMLLM_KV_F16_PROCESSOR=0`) the same
 test passes at 5e-5.
 
 **Checked on the real file** (Inkling 2 Mini, bartowski's Q2_K, 11.9 GB, 2027-01-01; `~/swarmllm-gate/n0101/ink/real_check.sh`). Along llama.cpp's own
-greedy replies to two prompts, 48 words each, our first choice is its next word at 48 and 47 on the processor and at 48 and 47 with the layers
-on an 8 GB card and the experts in memory (the one place is a tie). Through a node its thinking, its answer and a second turn come apart
-as they should.
+greedy replies to two prompts, 48 words each, our first choice is its next word at 48 and 47 on the processor (the one place is a tie) and
+at 48 and 48 with the layers on an 8 GB card and the experts in memory. Through a node its thinking, its answer and a second turn come
+apart as they should.
 
-**Correct, and not yet fast**: 6.7 tok/s there, where llama.cpp writes 15.3-16.9 with the same placement (`-ngl 99 -ncmoe 24`). A step makes about
-10,000 card launches, some 200 a layer: each stream is normed, weighed and added by an op of its own, and a launch costs the processor
-~11 us whatever it computes (the card was busy 45 ms of a step). So the family stays in `ModelArch::awaits_a_real_check`.
+**Its speed was the number of launches.** Composed of candle's ops a step made about 10,000, some 200 a layer: each stream was normed, weighed
+and added by an op of its own, and a launch costs the processor ~11 us whatever it computes (the card was busy 45 ms of a step). 6.7 tok/s,
+where llama.cpp writes 15.3-16.9 with the same placement (`-ngl 99 -ncmoe 24`). The kernels do a mix, a pair of streams, a fold of messages, a
+convolution, the clipped heads and a written word's whole attention in ONE launch each: **19.1-19.5 tok/s** through a node (2027-01-01, A/B
+`SWARMLLM_INKLING_KERNELS=0`). The rules they keep:
+
+- `card::values` and `card::start` hand a kernel a pointer only for a tensor laid out end to end (a half cache by its head's stride); any other
+  goes the composed way, as does a cache kept in full precision.
+- **A prompt keeps its matrix products** (`attend_many`: a kv head's queries one after the other in one product with its keys) and has the
+  distances, the window, the sink and the shares between them in one launch, in place. Its table of scores is cut by rows past 64 MB
+  (`MOST_SCORES`): 512 rows of 24 heads over 8,192 keys would be 400 MB of a card that has none to spare.
+- A clip of nothing is refused at the load: the kernel reads 0 as "leave the row as it is".
 
 ## Muse Glimmer: a gate on attention's output, three windowed layers in four, global layers that turn nothing (2026-12-27, FUTURE_WORK #390)
 
@@ -14990,6 +15023,38 @@ Measured on Qwen3.8-27B UD-IQ2_XXS (a 313 MB table, layers of 94 MB) on an 8 GB 
 (`~/swarmllm-gate/n0101/write27.sh`): 58 layers of 64 on the card became 61; six questions wrote at 13.5, 14.7, 14.5, 15.4, 14.3 and 31.5
 tok/s before and 17.1, 18.7, 18.5, 17.5, 18.3 and 56.9 after; 1,828 tokens were read in 3.61 s before and 3.35 after.
 A/B `SWARMLLM_TOKEN_TABLE=whole`. Test `a_whole_model_on_both_devices_keeps_its_token_table_off_the_card`.
+
+### The table goes before a layer does, and a whole run goes by the driver's reading (2027-01-01)
+
+A model admitted as a split was sized again by the load's reading with a PART's line (15% kept free) and for the whole planned conversation
+(8,192 tokens), so a card that held every layer once the table had left it was still given a few less. One layer on the processor costs more
+than its own time: no step is captured, and the processor launches some 1,080 kernels a word again.
+`ModelProcessPool::every_layer_beside_its_table_at_home` is asked first by both refits (`refit_split_to_the_load`,
+`fit_whole_placement_to_the_load`): every layer, the table at home, the cache the spawn charges for, the line `CardHolds::EveryLayer`, and the
+card budget with a forward's buffers off it once. It answers `CardSplit::Layers { on_card: total, total }`, told to the loader as a count
+(never `-1`, which keeps the table on the card).
+
+**What the first run of it showed.** Qwen3.8-27B UD-IQ2_XXS on an 8 GB card (6,549 MB of layers and output head) was given all 64 layers on
+7,863 MB read free, loaded, and refused every question: "0 MB is left for conversations". The load's reading is the card's size less what is in
+use (NVML); a running model's conversations are admitted by the driver's (`cuMemGetInfo`, `budget_reconciled_with_device`), and that said 7,114.
+Windows keeps the difference for the desktop. It is 750 MB with the screen off and nothing on it, little beside a desktop in use, whose memory
+both figures leave out. Neither is the edge: blocks written past the driver's figure ran at the card's full 370 GB/s up to 7,490 MB, and the
+next one at 9 (`~/swarmllm-gate/n0101/spill.py`, `freeread*.py`), but what lies between is what Windows takes back when somebody sits down.
+
+So a worker reports both (`WorkerMsg::CardFree`) and a run wholly on the card is weighed by the LOWER (`CardRead::for_a_whole_run`), which on
+Linux is the same figure. Any whole model within those 750 MB of its line had the same fault, table or not. A part keeps its reading: its 15%
+covers the difference, and the 27B's 61 layers of 64 serve questions of 1,800 tokens beside it. Prior art: llama.cpp fits by the driver's figure
+alone (`ggml_backend_cuda_device_get_memory`).
+
+What a change must keep:
+- **A prompt longer than its room reloads it**, as beside any whole model: `make_room_for_a_longer_prompt` weighs such a placement by its
+  charge, not by the plan (`had`), and the reload is weighed for the remembered prompt (`WorkerHandle::room_sized_for`), or it would place
+  every layer again and refuse the same prompt twice.
+- A refit that finds every layer fitting by a part's line is weighed again by the whole run's reading.
+- The dashboard and `status` name no layer count where every layer is on the card; an owner who named fewer layers keeps them.
+
+A/B `SWARMLLM_TABLE_BEFORE_LAYERS=0`. Tests `a_split_whose_load_reads_room_for_every_layer_moves_only_the_table`,
+`a_whole_placement_short_by_less_than_its_word_table_moves_the_table`, `a_split_spawn_reads_the_card_its_worker_will_load_on`.
 
 ## A split's next guesses are made where it ends (2026-12-24, FUTURE_WORK #745, #751)
 

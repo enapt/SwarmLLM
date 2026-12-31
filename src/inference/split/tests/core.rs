@@ -3255,7 +3255,7 @@ fn a_recurrent_models_prompt_goes_to_the_card_whole_and_comes_home() {
     let store = KvCacheStore::new(std::time::Duration::from_secs(600));
     let rows = |n: usize| Tensor::randn(0f32, 1.0, (1, n, hidden), &device).unwrap();
     let steps = [(rows(40), 0), (rows(45), 40), (rows(1), 85)];
-    let mut run = |model: &mut SplitModel, request: &str| -> Vec<Vec<f32>> {
+    let run = |model: &mut SplitModel, request: &str| -> Vec<Vec<f32>> {
         let mut all = Vec::new();
         for (x, at) in &steps {
             let y = model.forward(x, *at, &store, request).unwrap();

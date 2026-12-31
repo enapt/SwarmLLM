@@ -876,13 +876,14 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Vec<serde_json::
             // one log line at spawn. A split that keeps every layer on the card
             // and some layers' experts in RAM says so instead (#138 (3)):
             // "48 of 48 layers on the card" beside "the rest runs on the
-            // processor" would contradict itself.
+            // processor" would contradict itself — as it would where only the
+            // word table left the card.
             let split = pool.card_split_of(&model_id);
             obj.insert(
                 "gpu_layers_on_card".to_string(),
                 serde_json::json!(split.and_then(|split| match split {
-                    crate::inference::process_pool::CardSplit::Layers { on_card, .. } =>
-                        Some(on_card),
+                    crate::inference::process_pool::CardSplit::Layers { on_card, total } =>
+                        (on_card < total).then_some(on_card),
                     crate::inference::process_pool::CardSplit::ExpertsInRam { .. } => None,
                 })),
             );

@@ -473,13 +473,19 @@ impl<M: Multiplier> Graphics<M> {
         }
         let inside = self.mark.as_ref().map(mark::Mark::inside);
         let there = self.there(xs, &weights, rows);
-        drop(inside);
+        if let Some(inside) = inside {
+            inside.over(match &there {
+                Err(Asked::Graphics(fault)) => Some(fault),
+                _ => None,
+            });
+        }
         match there {
             Ok((out, took)) => {
                 note(GRAPHICS, took);
                 Ok(out)
             }
             Err(Asked::Tensor(e)) => Err(e),
+            Err(Asked::NoNumber) => here(),
             Err(Asked::Graphics(fault)) => {
                 self.no_more(&fault);
                 here()
@@ -572,7 +578,15 @@ impl<M: Multiplier> Graphics<M> {
         self.seen.command(began.elapsed());
         let mut out = Vec::with_capacity(ws.len());
         for ((_, shape), (known, answer)) in asked.iter().zip(known.iter().zip(answers)) {
-            let row = checked_copy(&known.checked, *shape, lhs, answer, &self.seen)?;
+            let row = checked_copy(&known.checked, *shape, lhs, answer, &self.seen);
+            let row = match row {
+                Err(Fault::Wrong { row, .. })
+                    if lhs[row * inputs..][..inputs].iter().any(|x| !x.is_finite()) =>
+                {
+                    return Err(Asked::NoNumber);
+                }
+                row => row?,
+            };
             let mut dims = xs.dims().to_vec();
             if let Some(last) = dims.last_mut() {
                 *last = shape.outputs;
@@ -614,10 +628,12 @@ impl<M: Multiplier + attention::Attends> Graphics<M> {
     }
 }
 
-/// What went wrong on the way there: the graphics, or our own tensors.
+/// What went wrong on the way there: the graphics, our own tensors, or a model
+/// that handed us a row with no number in it, whose product nobody gets right.
 enum Asked {
     Graphics(Fault),
     Tensor(candle_core::Error),
+    NoNumber,
 }
 impl From<Fault> for Asked {
     fn from(f: Fault) -> Self {

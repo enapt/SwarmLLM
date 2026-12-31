@@ -302,8 +302,21 @@ impl LoadedKernels {
                 .then(|| super::ptx_parts::Parts::read(ptx))
                 .flatten()
         });
-        let alone = parts.as_ref().and_then(|p| p.alone(ptx, fn_name));
-        let alone = alone.and_then(|alone| context.load_module(alone.into()).ok());
+        // The whole module once it is here: its compile is paid.
+        let alone = parts
+            .as_ref()
+            .filter(|_| self.whole.is_none())
+            .and_then(|p| p.alone(ptx, fn_name));
+        let alone = alone.and_then(|alone| match context.load_module(alone.into()) {
+            Ok(module) => Some(module),
+            Err(e) => {
+                eprintln!(
+                    "the graphics driver refused the kernel {fn_name} by itself ({e:?}); \
+                     compiling its whole module, which takes seconds"
+                );
+                None
+            }
+        });
         let func = match alone {
             Some(module) => module.load_function(fn_name).w()?,
             None => {

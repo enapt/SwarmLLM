@@ -26,6 +26,11 @@ use swarmllm_types::AppleGraphics;
 /// Workers that ended inside, or commands that failed, before the graphics are left alone.
 const MOST_IN_A_RELEASE: usize = 2;
 
+/// The mark of a command given up on stays this long. macOS ends one that hangs after some seconds itself
+/// (`MTLCommandBufferError.timeout`), so a Mac that still runs then was not taken along, and whatever ends the worker later
+/// is not the graphics' doing.
+const A_LOST_COMMAND_ENDS: Duration = Duration::from_secs(60);
+
 /// A mark goes to the disk itself at most this often: some milliseconds each.
 const TO_THE_DISK_EVERY: Duration = Duration::from_secs(1);
 
@@ -57,6 +62,33 @@ pub(crate) struct Mark {
 
 /// While it lives, a command is with the graphics.
 pub(crate) struct Inside<'a>(&'a Mark);
+
+impl Inside<'_> {
+    /// The wait for the command is over. One that was given up on is still with them: the mark stays a while, on the
+    /// disk itself, for the Mac it may yet take along ([`A_LOST_COMMAND_ENDS`]).
+    pub(crate) fn over(self, fault: Option<&Fault>) {
+        if matches!(fault, Some(Fault::TooLong(_))) {
+            self.lost_for(A_LOST_COMMAND_ENDS);
+        }
+    }
+
+    /// They are asked nothing more, so nobody else writes to the file until then.
+    fn lost_for(self, while_it_may_run: Duration) {
+        self.0.say(b"1");
+        let file = super::lock(&self.0.file).0.try_clone();
+        if let Ok(mut file) = file {
+            let _ = std::thread::Builder::new()
+                .name("graphics-mark".into())
+                .spawn(move || {
+                    std::thread::sleep(while_it_may_run);
+                    let _ = file
+                        .seek(SeekFrom::Start(0))
+                        .and_then(|_| file.write_all(b"0"));
+                });
+        }
+        std::mem::forget(self);
+    }
+}
 
 impl Mark {
     /// This process's mark in `dir`, once those of processes that are gone were read; `Err` says why the graphics are left
@@ -105,11 +137,13 @@ impl Mark {
         if let Some(why) = verdict(&troubles(dir, &build)) {
             return Err(why);
         }
+        // Whole or not at all: a worker that starts now reads an empty one as another boot's, and takes it away.
+        let aside = dir.join(format!("{me}.new"));
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
-            .open(of(dir, me))
+            .open(&aside)
             .map_err(unwritable)?;
         let Build {
             release,
@@ -117,6 +151,7 @@ impl Mark {
             boot,
         } = &build;
         file.write_all(format!("0{boot}\n{release}\n{sources}\n").as_bytes())
+            .and_then(|_| fs::rename(&aside, of(dir, me)))
             .map_err(unwritable)?;
         Ok(Self {
             file: Mutex::new((file, None)),
@@ -371,6 +406,40 @@ mod tests {
         assert_eq!(why.word, WENT_DOWN);
         assert!(next("b", "these").is_err(), "the same sources");
         assert!(next("c", "others").is_ok(), "and not other ones");
+    }
+
+    /// A command nobody waits for any more may still take the Mac along.
+    #[test]
+    fn a_command_given_up_on_keeps_its_mark() {
+        for (fault, stays) in [
+            (Some(Fault::TooLong(Duration::from_secs(5))), true),
+            (Some(Fault::Failed("no reason given".into())), false),
+            (None, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mark = open(dir.path(), "a", 5).unwrap();
+            mark.inside().over(fault.as_ref());
+            drop(mark);
+            let build = build("a", "these", "the next boot");
+            let next = Mark::open(dir.path(), build, 6, |_| true);
+            assert_eq!(next.is_err(), stays, "{fault:?}");
+        }
+    }
+
+    /// But not for good: what ends the worker an hour later is not theirs.
+    #[test]
+    fn the_mark_of_a_command_given_up_on_is_taken_back_once_it_must_have_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = open(dir.path(), "a", 5).unwrap();
+        mark.inside().lost_for(Duration::from_millis(200));
+        let says = || fs::read(of(dir.path(), 5)).unwrap()[0];
+        assert_eq!(says(), b'1');
+        let began = Instant::now();
+        while says() == b'1' && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(says(), b'0');
+        assert!(began.elapsed() >= Duration::from_millis(150));
     }
 
     /// The same Mac, switched off between two commands.

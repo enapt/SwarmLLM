@@ -1781,6 +1781,21 @@ pub(crate) fn card_free_for_a_load() -> Option<u64> {
     card_free_bytes(&device)
 }
 
+/// The card's free memory as the driver itself gives it to this process
+/// (`kv_budget::device_free_and_total_bytes`): what a running model's
+/// conversations are admitted by, and on Windows less than the card's size less
+/// what is in use, by what Windows keeps for the desktop. On an 8 GB card with
+/// the screen off, 7,114 MB where [`card_free_for_a_load`] read 7,863, and a
+/// model placed whole by the second refused every question (2027-01-01).
+/// `None` without a card.
+pub(crate) fn card_free_by_the_driver() -> Option<u64> {
+    let device = load_device(false);
+    if !device.is_cuda() {
+        return None;
+    }
+    super::kv_budget::device_free_and_total_bytes(&device).map(|(free, _total)| free)
+}
+
 /// Of [`card_free_for_a_load`], what this worker's own memory pool holds
 /// freed for its next allocation (`cuda_pool::reusable_bytes`): the room a
 /// growth of this worker loads into before the driver gives it any (#481
@@ -2857,7 +2872,9 @@ impl SplitModel {
                 // serve an unquantized model at all: it loaded, then failed
                 // every request.
                 None => {
-                    let dense = q.dequantize_f16(&device).map_err(SwarmError::internal)?;
+                    let dense = q
+                        .dequantize_f16(&table_device)
+                        .map_err(SwarmError::internal)?;
                     debug_assert_eq!(dense.dtype(), EMBEDDING_DTYPE);
                     Some(TokenEmbedding::Dense(Embedding::new(
                         dense,
@@ -5395,7 +5412,7 @@ mod expert_stack_tests {
         // How much further from the exact answer than the processor's product
         // llama.cpp's MMQ may land: 2.5x, against 1.6-2.04x measured, where a
         // misread block lands ~100x off or NaN.
-        const MMQ_OVER_THE_PROCESSOR: f32 = 2.5;
+        const THE_CARD_OVER_THE_PROCESSOR: f32 = 2.5;
         const A_CHECK: usize = 12;
         const A_PROMPT: usize = 40;
         use super::MoeFfn;
@@ -5578,14 +5595,13 @@ mod expert_stack_tests {
                     } else if tokens > MOE_CARD_ONE_ROW_MAX_TOKENS {
                         let truth = exact.forward(&x).unwrap();
                         let processor_gap = relative_gap(&processor.forward(&x).unwrap(), &truth);
-                        // MMQ's Q8_1 activations keep each block's scale and
-                        // sum in f16: a weight with a per-block min reads it
-                        // 1.6-2.04x the processor's gap (2026-12-19).
-                        let ceiling = if on_mmq {
-                            processor_gap * MMQ_OVER_THE_PROCESSOR
-                        } else {
-                            processor_gap
-                        };
+                        // Q8_1 activations, MMQ's and the older kernel's,
+                        // keep each block's scale and sum in f16: a weight
+                        // with a per-block min reads it 1.6-2.04x the
+                        // processor's gap (2026-12-19), one and a half bits
+                        // 1.98x (IQ1_M, whose rows are the one-row kernel's to
+                        // 3e-7 above; 2027-01-01).
+                        let ceiling = processor_gap * THE_CARD_OVER_THE_PROCESSOR;
                         (tokens, relative_gap(&got, &truth), ceiling)
                     } else {
                         let want = unstacked.forward(&on).unwrap();

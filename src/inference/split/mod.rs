@@ -95,7 +95,8 @@ pub use self::kv_cache::{KvCacheStore, KvHome, KvOccupancy};
 pub(crate) use self::learned::{LearnedGuesser, LearnedShape};
 pub use self::loader::repack_processor_weights_here;
 pub(crate) use self::loader::{
-    card_free_for_a_load, card_pool_reusable_for_a_load, take_last_shard_load,
+    card_free_by_the_driver, card_free_for_a_load, card_pool_reusable_for_a_load,
+    take_last_shard_load,
 };
 pub use self::model::SplitModel;
 pub(crate) use self::mtp::{head_in_shape, mtp_on, split_guess_head_on};

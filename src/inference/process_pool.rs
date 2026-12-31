@@ -173,7 +173,7 @@ async fn read_card_free_before_the_load<R, W>(
     reader: &mut R,
     writer: &mut W,
     model_id: &ModelId,
-) -> std::io::Result<Option<u64>>
+) -> std::io::Result<Option<CardRead>>
 where
     R: tokio::io::AsyncReadExt + Unpin,
     W: tokio::io::AsyncWriteExt + Unpin,
@@ -182,7 +182,19 @@ where
     let answer = tokio::time::timeout(CARD_FREE_READ_TIMEOUT, async {
         loop {
             match recv_worker(reader).await {
-                Ok((WorkerMsg::CardFree { free_bytes, .. }, _)) => return Ok(free_bytes),
+                Ok((
+                    WorkerMsg::CardFree {
+                        free_bytes,
+                        by_the_driver_bytes,
+                        ..
+                    },
+                    _,
+                )) => {
+                    return Ok(free_bytes.map(|free_bytes| CardRead {
+                        free_bytes,
+                        by_the_driver_bytes,
+                    }))
+                }
                 // Nothing is sent unasked before a load, but a side-band
                 // report is no reason to give up on the answer.
                 Ok((other, _)) => tracing::debug!(
@@ -211,13 +223,37 @@ where
     }
 }
 
+/// The card's free memory as a worker read it before its load
+/// ([`read_card_free_before_the_load`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CardRead {
+    /// As the load reads it: the card's size less what is in use
+    /// (`split::card_free_for_a_load`).
+    free_bytes: u64,
+    /// As the driver gives it, and the running model goes by
+    /// (`split::card_free_by_the_driver`); `None` where it did not say.
+    by_the_driver_bytes: Option<u64>,
+}
+
+impl CardRead {
+    /// What a run wholly on the card is weighed by: the lower of the two. Such
+    /// a run keeps 1 GiB (`kv_budget::CardHolds::EveryLayer`), and Windows keeps
+    /// up to 750 MB of an 8 GB card that only the driver's figure leaves out:
+    /// placed by the other, a 27B loaded whole and refused every question
+    /// (2027-01-01). A part keeps 15%, which covered that difference.
+    fn for_a_whole_run(self) -> u64 {
+        self.by_the_driver_bytes
+            .map_or(self.free_bytes, |by_it| by_it.min(self.free_bytes))
+    }
+}
+
 /// A worker [`ModelProcessPool::spawn_worker`] started, and — for a
 /// card/processor split — the card's free memory as its load will read it
 /// ([`read_card_free_before_the_load`]); `None` where it was not asked or
 /// could not say.
 struct SpawnedWorker {
     handle: WorkerHandle,
-    card_free_bytes: Option<u64>,
+    card_read: Option<CardRead>,
 }
 
 /// What a spawn's split is sized again by
@@ -230,6 +266,8 @@ struct SplitRefit {
     budget_mb: u64,
     /// The card's free memory as the worker's load will read it.
     load_reads_free_bytes: u64,
+    /// The same for a run wholly on the card ([`CardRead::for_a_whole_run`]).
+    a_whole_run_reads_bytes: u64,
     /// The cache the spawn charges for.
     kv: KvCharge,
 }
@@ -238,7 +276,8 @@ struct SplitRefit {
 /// (`ModelProcessPool::fit_whole_placement_to_the_load`, #322).
 #[derive(Debug, Clone, Copy)]
 struct WholeRefit {
-    /// The card's free memory as the worker's load will read it.
+    /// The card's free memory as a run wholly on the card is weighed by it
+    /// ([`CardRead::for_a_whole_run`]).
     load_reads_free_bytes: u64,
     /// The cache the spawn charges for — the one the load must leave room for.
     kv: KvCharge,
@@ -6020,6 +6059,22 @@ fn whole_placement_short_by_bytes(
     one_long_prompt: bool,
 ) -> u64 {
     use crate::inference::split::kv_budget::{free_that_holds, weights_and_caches_room};
+    let needs = a_whole_placement_needs_bytes(inputs, layer_weights, positions, one_long_prompt);
+    if needs <= weights_and_caches_room(load_reads_free_bytes, holds) {
+        return 0;
+    }
+    // The free memory whose line holds `needs`, less what the load read.
+    free_that_holds(needs, holds).saturating_sub(load_reads_free_bytes)
+}
+
+/// What every layer on the card and a `positions`-token cache take of it:
+/// what [`whole_placement_short_by_bytes`] weighs.
+fn a_whole_placement_needs_bytes(
+    inputs: &crate::model::auto_manage::vram::VramFootprintInputs,
+    layer_weights: &[u64],
+    positions: u64,
+    one_long_prompt: bool,
+) -> u64 {
     let at_positions = crate::model::auto_manage::vram::VramFootprintInputs {
         effective_context: inputs.effective_context.min(positions),
         planned_context: inputs.effective_context.min(positions),
@@ -6035,16 +6090,11 @@ fn whole_placement_short_by_bytes(
     } else {
         0
     };
-    let needs = inputs
+    inputs
         .card_weight_bytes()
         .max(laid.saturating_add(inputs.head_bytes))
         .saturating_add(card_kv_bytes_of_split(&at_positions))
-        .saturating_add(forward);
-    if needs <= weights_and_caches_room(load_reads_free_bytes, holds) {
-        return 0;
-    }
-    // The free memory whose line holds `needs`, less what the load read.
-    free_that_holds(needs, holds).saturating_sub(load_reads_free_bytes)
+        .saturating_add(forward)
 }
 
 /// Whose memory a placement by use must keep every routed expert of a
@@ -7862,6 +7912,22 @@ impl ModelProcessPool {
             .store(gpu_layers, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The owner's `inference.gpu_layers` for a worker of `model_id`: `-1`, all
+    /// of them, for a count no smaller than the model's. The loader takes one
+    /// equal to its layers for the pool's own split with every layer on the
+    /// card, whose word table stays in memory, and nothing charged that here.
+    fn layers_the_owner_named(&self, model_id: &ModelId) -> i32 {
+        let named = self.gpu_layers.load(std::sync::atomic::Ordering::Relaxed);
+        let every = |n: u64| {
+            self.segment_geometry(model_id, None)
+                .is_some_and(|(whole, _)| (1..=n).contains(&whole.segment_layers))
+        };
+        match u64::try_from(named) {
+            Ok(n) if every(n) => -1,
+            _ => named,
+        }
+    }
+
     /// What a load of `layers` layers the pool placed whole puts on the card:
     /// every one, unless the owner's `inference.gpu_layers` names fewer — the
     /// loader then runs the rest on the processor and draws a part's line
@@ -7876,6 +7942,63 @@ impl ModelProcessPool {
             Ok(named) if named < layers => CardHolds::APart,
             _ => CardHolds::EveryLayer,
         }
+    }
+
+    /// Every layer of `segment` on the card with its word table in this
+    /// machine's memory, where the free memory its load reads holds them and
+    /// the cache `kv` charges for by the line such a load draws, every
+    /// layer's (`kv_budget::CardHolds`), and `room_mb` of the card budget holds
+    /// them and a forward's buffers. `None`: it does not, the segment keeps no
+    /// table to move, or the owner named fewer layers.
+    ///
+    /// Asked before a split is sized, because a split is weighed by a part's
+    /// line and for the whole planned conversation, which leaves a layer or two
+    /// on the processor of a computer whose card holds them all, and one there
+    /// costs more than its own time: no step is captured (2027-01-01).
+    /// `load_reads_free_bytes` is a whole run's reading
+    /// ([`CardRead::for_a_whole_run`]). A longer
+    /// prompt is given its room by a reload, as beside any whole model
+    /// ([`Self::make_room_for_a_longer_prompt`]). A/B
+    /// `SWARMLLM_TABLE_BEFORE_LAYERS=0`.
+    fn every_layer_beside_its_table_at_home(
+        &self,
+        model_id: &ModelId,
+        segment: (u32, u32),
+        kv: KvCharge,
+        room_mb: u64,
+        load_reads_free_bytes: u64,
+    ) -> Option<CardSplit> {
+        use crate::inference::split::{hybrid, kv_budget::CardHolds};
+        let (inputs, layers) = self.segment_geometry(model_id, Some(segment))?;
+        let total = inputs.segment_layers as usize;
+        if layers.token_table == 0
+            || self.a_whole_placement_holds(total) != CardHolds::EveryLayer
+            || std::env::var("SWARMLLM_TABLE_BEFORE_LAYERS").as_deref() == Ok("0")
+        {
+            return None;
+        }
+        let at_home = with_the_table_at_home(&inputs, layers.token_table);
+        let positions = kv.positions(&inputs);
+        let one_long_prompt = matches!(kv, KvCharge::LongPrompt(_));
+        // A forward's buffers come off the room and off the reading, once
+        // each: a long prompt's are in what `whole_placement_short_by_bytes`
+        // weighs, so not in this.
+        let needs = a_whole_placement_needs_bytes(&at_home, &layers.weights, positions, false);
+        let in_the_room = room_mb
+            .saturating_mul(1024 * 1024)
+            .saturating_sub(hybrid::FORWARD_BUFFER_RESERVE_BYTES);
+        let short_by = whole_placement_short_by_bytes(
+            &at_home,
+            &layers.weights,
+            positions,
+            load_reads_free_bytes,
+            CardHolds::EveryLayer,
+            one_long_prompt,
+        );
+        (needs <= in_the_room && short_by == 0).then_some(CardSplit::Layers {
+            on_card: total,
+            total,
+        })
     }
 
     /// What a card/processor split of `segment` puts on the card, by the
@@ -11843,15 +11966,28 @@ impl ModelProcessPool {
         } else {
             refit.budget_mb
         };
-        let sized = self
-            .split_fitted_to_the_load(
+        let budget_mb = budget_mb.saturating_sub(beside_mb);
+        let without_the_others =
+            |read: u64| read.saturating_sub(beside_mb.saturating_mul(1024 * 1024));
+        let load_reads_free_bytes = without_the_others(refit.load_reads_free_bytes);
+        // For the longer prompt refused here lately where there was one: placed
+        // for a typical conversation again, its reload would refuse it again.
+        let kv = handle.room_sized_for.unwrap_or(refit.kv);
+        let a_whole_run_reads_bytes = without_the_others(refit.a_whole_run_reads_bytes);
+        let every_layer = self.every_layer_beside_its_table_at_home(
+            model_id,
+            segment,
+            kv,
+            budget_mb.saturating_sub(self.vram_committed_mb()),
+            a_whole_run_reads_bytes,
+        );
+        let fitted_to = |reads_free_bytes: u64| {
+            self.split_fitted_to_the_load(
                 model_id,
                 segment,
                 refit.estimated_mb,
-                budget_mb.saturating_sub(beside_mb),
-                refit
-                    .load_reads_free_bytes
-                    .saturating_sub(beside_mb.saturating_mul(1024 * 1024)),
+                budget_mb,
+                reads_free_bytes,
                 // A refit keeps to the machine memory its spawn was charged,
                 // as it keeps to the card budget (#366 (5), 2026-12-11).
                 // Weighed against the live budget with that charge counted,
@@ -11866,22 +12002,36 @@ impl ModelProcessPool {
                     room_mb: charged_ram_mb,
                 },
             )
-            .filter(|&sized| sized != first)
-            .map(|sized| {
-                let card_mb = self.card_share_of_split_mb(model_id, segment, sized);
-                let machine_mb = self
-                    .machine_charge(model_id, segment, false, Some(sized), refit.kv)
-                    .mb();
-                (sized, card_mb, machine_mb)
-            })
-            // More on the card is less in the machine — the one measure that
-            // compares whole layers with experts kept in RAM, which the
-            // planner chooses between by its own rule (`card_split`). One by
-            // use may keep as much there as was charged and still have more on
-            // the card, in slots: the one sized to the load's reading holds.
-            .filter(|&(sized, _, machine_mb)| {
-                machine_mb < charged_ram_mb
-                    || (sized.keeps_expert_banks() && machine_mb <= charged_ram_mb)
+        };
+        let charged_for = |sized: CardSplit| {
+            let card_mb = self.card_share_of_split_mb(model_id, segment, sized);
+            let machine_mb = self
+                .machine_charge(model_id, segment, false, Some(sized), refit.kv)
+                .mb();
+            (sized, card_mb, machine_mb)
+        };
+        // More on the card is less in the machine — the one measure that
+        // compares whole layers with experts kept in RAM, which the planner
+        // chooses between by its own rule (`card_split`). One by use may keep
+        // as much there as was charged and still have more on the card, in
+        // slots: the one sized to the load's reading holds.
+        let puts_more_on_the_card = |&(sized, _, machine_mb): &(CardSplit, u64, u64)| {
+            sized != first
+                && (machine_mb < charged_ram_mb
+                    || (sized.keeps_expert_banks() && machine_mb <= charged_ram_mb))
+        };
+        let sized = every_layer
+            .map(charged_for)
+            .filter(puts_more_on_the_card)
+            .or_else(|| {
+                let sized = fitted_to(load_reads_free_bytes)?;
+                // Every layer after all: then by the reading such a run goes by.
+                let sized = if sized.is_short_of_the_card() {
+                    sized
+                } else {
+                    fitted_to(a_whole_run_reads_bytes)?
+                };
+                Some(charged_for(sized)).filter(puts_more_on_the_card)
             });
         let Some((sized, card_mb, machine_mb)) = sized else {
             add_reserved(&self.vram_reserved_mb, model_id, charged_vram_mb);
@@ -12036,14 +12186,32 @@ impl ModelProcessPool {
         // order: the context comes down before layers leave the card).
         inputs.effective_context = inputs.effective_context.min(positions);
         inputs.planned_context = inputs.effective_context;
-        let sized = split_in_room(
-            &inputs,
-            layers,
-            room_mb,
-            Some(load_reads_free_bytes),
-            one_long_prompt,
-        );
-        let Some(sized) = sized.filter(|split| split.is_short_of_the_card()) else {
+        // Every layer on the card is an answer too where the word table then
+        // leaves it: the load has to be told. Weighed first and by the line
+        // that load draws, every layer's: a part's keeps up to 800 MB more
+        // free on a 12 GB card, which cost a layer besides the table.
+        // Only an answer where the owner named no fewer layers.
+        let table_leaves = layers.token_table > 0
+            && self.a_whole_placement_holds(layers.weights.len())
+                == crate::inference::split::kv_budget::CardHolds::EveryLayer;
+        let sized = self
+            .every_layer_beside_its_table_at_home(
+                model_id,
+                segment,
+                kv,
+                room_mb,
+                load_reads_free_bytes,
+            )
+            .or_else(|| {
+                split_in_room(
+                    &inputs,
+                    layers,
+                    room_mb,
+                    Some(load_reads_free_bytes),
+                    one_long_prompt,
+                )
+            });
+        let Some(sized) = sized.filter(|split| split.is_short_of_the_card() || table_leaves) else {
             add_reserved(&self.vram_reserved_mb, model_id, charged_vram_mb);
             match sized {
                 // Every layer placed: the split's own rounding found the room.
@@ -12091,8 +12259,9 @@ impl ModelProcessPool {
             budget_mb,
             other_programs_mb = ?self.other_programs_card_mb(budget_mb),
             held_by = %self.card_charges_for_log(),
-            "The whole model would leave its card too little room for a conversation — placing \
-             part of it on the processor before it loads"
+            "The whole model would leave its card too little room for a conversation — keeping \
+             part of it in this computer's memory: the layers past the placement's, and the \
+             word table"
         );
         // Charged as placed, and dropped with the worker if this send is
         // never finished (the request gone mid-spawn).
@@ -12175,8 +12344,14 @@ impl ModelProcessPool {
         let room = long_prompt_room(positions);
         // A split's layers were weighed for its planned context where that is
         // longer than the charge it records (`split_geometry`, #608): a reload
-        // asking no more than that would place it the same way again.
-        let had = if handle.card_split.is_some() {
+        // asking no more than that would place it the same way again. One its
+        // load made of a whole placement, and one with every layer on the card,
+        // were weighed for the charge alone
+        // ([`Self::fit_whole_placement_to_the_load`],
+        // [`Self::every_layer_beside_its_table_at_home`]).
+        let every_layer = |split: CardSplit| matches!(split, CardSplit::Layers { on_card, total } if on_card == total);
+        let planned = |split: CardSplit| !every_layer(split) && handle.split_by_the_load.is_none();
+        let had = if handle.card_split.is_some_and(planned) {
             sized_for.positions(&inputs).max(inputs.planned_context)
         } else {
             sized_for.positions(&inputs)
@@ -16173,7 +16348,7 @@ impl ModelProcessPool {
         match spawn_result {
             Ok(SpawnedWorker {
                 mut handle,
-                card_free_bytes,
+                card_read,
             }) => {
                 handle.others_on_card_when_placed_mb = others_on_card_mb;
                 // A promotion retired the worker before this one, and this one
@@ -16198,8 +16373,8 @@ impl ModelProcessPool {
                 // will read, before the load (#365) — `charge_ram` never
                 // splits, so a split's charges are the card's and its share.
                 // A whole placement is weighed by the same reading (#322).
-                match (card_free_bytes, split_budget) {
-                    (Some(free), Some(budget)) => {
+                match (card_read, split_budget) {
+                    (Some(read), Some(budget)) => {
                         // What the split kept room for, so a longer prompt it
                         // refuses can reload it fitted to that prompt as a
                         // whole placement's can (#454, #608): its layers were
@@ -16214,14 +16389,15 @@ impl ModelProcessPool {
                                 SplitRefit {
                                     estimated_mb: estimated,
                                     budget_mb: budget,
-                                    load_reads_free_bytes: free,
+                                    load_reads_free_bytes: read.free_bytes,
+                                    a_whole_run_reads_bytes: read.for_a_whole_run(),
                                     kv: tenancy.kv_charge(),
                                 },
                                 (charged_vram_mb, charged_ram_mb),
                             )
                             .await;
                     }
-                    (Some(free), None) if whole_reads_card => {
+                    (Some(read), None) if whole_reads_card => {
                         let kv = self.whole_placement_kv(model_id, tenancy);
                         handle.room_sized_for = Some(kv);
                         (charged_vram_mb, charged_ram_mb) = self
@@ -16230,7 +16406,7 @@ impl ModelProcessPool {
                                 segment,
                                 &mut handle,
                                 WholeRefit {
-                                    load_reads_free_bytes: free,
+                                    load_reads_free_bytes: read.for_a_whole_run(),
                                     kv,
                                     requester,
                                 },
@@ -16265,7 +16441,7 @@ impl ModelProcessPool {
                         );
                     }
                 }
-                handle.card_free_at_load_mb = card_free_bytes.map(|b| b / (1024 * 1024));
+                handle.card_free_at_load_mb = card_read.map(|r| r.free_bytes / (1024 * 1024));
                 // Reset the failure counter on first success.
                 self.spawn_failures.remove(model_id);
                 let handle = Arc::new(handle);
@@ -16715,7 +16891,7 @@ impl ModelProcessPool {
         args.extend(worker_placement_args(
             placed_on_cpu_because,
             card_split,
-            self.gpu_layers.load(std::sync::atomic::Ordering::Relaxed),
+            self.layers_the_owner_named(model_id),
         ));
         if let Some(b) = self.cpu_kv_budget_bytes.get(model_id) {
             args.push("--kv-budget-bytes".to_string());
@@ -16838,7 +17014,15 @@ impl ModelProcessPool {
             },
         )
         .await
-        .map_err(|_| SwarmError::ServiceUnavailable("worker connect timeout".into()))?;
+        .map_err(|_| {
+            // Ended by us, with `child`: what it was in the middle of — a Mac's
+            // graphics compile their kernels here — is no trouble of theirs.
+            #[cfg(target_os = "macos")]
+            if let Some(pid) = child.id() {
+                crate::inference::apple_graphics::stopped_on_purpose(&self.data_dir, pid);
+            }
+            SwarmError::ServiceUnavailable("worker connect timeout".into())
+        })?;
 
         let conn = match raced {
             Ok(accepted) => {
@@ -16896,7 +17080,7 @@ impl ModelProcessPool {
             (None, None) => whole_reads_card,
             (Some(_), _) => false,
         };
-        let card_free_bytes = match reads_card {
+        let card_read = match reads_card {
             true => read_card_free_before_the_load(&mut read_half, &mut write_half, model_id)
                 .await
                 .map_err(|e| {
@@ -17006,10 +17190,7 @@ impl ModelProcessPool {
             card_work_changed: self.card_work_changed.clone(),
             card_work_seen: std::sync::Mutex::default(),
         };
-        Ok(SpawnedWorker {
-            handle,
-            card_free_bytes,
-        })
+        Ok(SpawnedWorker { handle, card_read })
     }
 
     /// Send a LayerForward to the worker, get a LayerResult back.
@@ -29285,6 +29466,7 @@ mod tests {
         let unasked = WorkerMsg::CardFree {
             free_bytes: Some(1 << 30),
             reusable_bytes: Some(1 << 20),
+            by_the_driver_bytes: None,
         };
         send_worker(&mut worker_end, &unasked, &[])
             .await
@@ -29315,6 +29497,7 @@ mod tests {
         let answer = WorkerMsg::CardFree {
             free_bytes: Some(1_130 << 20),
             reusable_bytes: Some(388 << 20),
+            by_the_driver_bytes: Some(1_000 << 20),
         };
         send_worker(&mut worker_end, &answer, &[])
             .await
@@ -29423,8 +29606,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 
-    fn header_only_seventy_b(tag: &str, model: &ModelId, tied: bool) -> std::path::PathBuf {
-        let tensors = seventy_b_shaped(tied);
+    pub(super) fn header_only_seventy_b(
+        tag: &str,
+        model: &ModelId,
+        tied: bool,
+    ) -> std::path::PathBuf {
+        header_only_seventy_b_with_layers(tag, model, tied, 1)
+    }
+
+    /// [`header_only_seventy_b`], its layers `times` as heavy.
+    pub(super) fn header_only_seventy_b_with_layers(
+        tag: &str,
+        model: &ModelId,
+        tied: bool,
+        times: u64,
+    ) -> std::path::PathBuf {
+        let mut tensors = seventy_b_shaped(tied);
+        for (_, dims, _) in tensors.iter_mut().filter(|t| t.0.starts_with("blk.")) {
+            dims[1] *= times;
+        }
         let table: Vec<(&str, &[u64], u32)> = tensors
             .iter()
             .map(|(n, d, k)| (n.as_str(), d.as_slice(), *k))
@@ -32193,6 +32393,96 @@ mod admission_tests {
         );
     }
 
+    /// **A split whose load reads room for every layer gives up the word table
+    /// alone** (2027-01-01): weighed by the line a load of every layer draws and
+    /// the cache the spawn charges for, and by the lower of the card's two
+    /// readings: by the load's own, Windows' 750 MB higher, Qwen3.8-27B loaded
+    /// whole on an 8 GB card and refused every question. Never past the card
+    /// budget, and a prompt longer than that cache is given its room by a
+    /// reload.
+    #[tokio::test]
+    async fn a_split_whose_load_reads_room_for_every_layer_moves_only_the_table() {
+        use crate::inference::split::kv_budget::{free_that_holds, CardHolds::EveryLayer};
+        let m = ModelId("seventy-b-every-layer".into());
+        let dir =
+            super::tests::header_only_seventy_b_with_layers("every-layer-tables", &m, false, 6);
+        let p = ModelProcessPool::new(dir.clone());
+        p.test_card_in_play.store(true, Ordering::Relaxed);
+        p.set_gpu_layers(-1);
+        p.set_ram_budget_mb(100_000);
+        let segment = (0, 8);
+        let (inputs, layers) = p.segment_geometry(&m, Some(segment)).unwrap();
+        let at_home = with_the_table_at_home(&inputs, layers.token_table);
+        let needs = a_whole_placement_needs_bytes(&at_home, &layers.weights, 4_096, false);
+        let room_mb = needs.div_ceil(MIB) + 384;
+        let least_mb = free_that_holds(needs, EveryLayer).div_ceil(MIB);
+        // For a prompt of 8,192: a forward's buffers off the room and off the
+        // reading, once each.
+        let long_needs =
+            |buffers| a_whole_placement_needs_bytes(&at_home, &layers.weights, 8_192, buffers);
+        let least_long_mb = free_that_holds(long_needs(true), EveryLayer).div_ceil(MIB);
+        let room_long_mb = long_needs(false).div_ceil(MIB) + 384;
+        let (typical, long) = (KvCharge::Typical, KvCharge::LongPrompt(8_192));
+        let holds_long = |room_mb: u64, read_mb: u64| {
+            p.every_layer_beside_its_table_at_home(&m, segment, long, room_mb, read_mb * MIB)
+                .is_some()
+        };
+        assert!(holds_long(room_long_mb, least_long_mb));
+        assert!(!holds_long(room_long_mb - 2, least_long_mb));
+        assert!(!holds_long(room_long_mb, least_long_mb - 2));
+        for (read_mb, budget_mb, room_for, every) in [
+            (least_mb - 2, room_mb, typical, false),
+            (least_mb, room_mb - 2, typical, false),
+            // The reload a longer prompt asked for.
+            (least_mb, room_mb, long, false),
+            (least_mb, room_mb, typical, true),
+        ] {
+            p.set_vram_budget_mb(budget_mb);
+            let (mut h, mut worker_end, first, refit, charged) =
+                split_spawned(&p, &m, segment, budget_mb).await;
+            assert!(first.is_short_of_the_card(), "fixture: {first:?}");
+            h.room_sized_for = Some(room_for);
+            let (card_mb, machine_mb) = p
+                .refit_split_to_the_load(
+                    &m,
+                    segment,
+                    &mut h,
+                    // The load's own reading is Windows' 750 MB higher.
+                    SplitRefit {
+                        load_reads_free_bytes: (read_mb + 750) * MIB,
+                        a_whole_run_reads_bytes: read_mb * MIB,
+                        ..refit
+                    },
+                    charged,
+                )
+                .await;
+            let Some(CardSplit::Layers { on_card, total: 8 }) = h.card_split else {
+                panic!("{:?}", h.card_split);
+            };
+            assert_eq!(on_card == 8, every, "{read_mb} MB read: {on_card} layers");
+            assert_eq!(p.vram_reserved_mb.get(&m).map(|v| *v), Some(card_mb));
+            assert_eq!(p.ram_reserved_mb.get(&m).map(|v| *v), Some(machine_mb));
+            assert!(card_mb <= budget_mb, "{card_mb} of {budget_mb}");
+            p.after_worker_gone_charge(&m, DepartedWorker::from(&h), WorkerGone::Stopped);
+            if !every {
+                continue;
+            }
+            let told = placement_told(&mut worker_end).await;
+            assert_eq!(
+                told.and_then(|(_, placement)| placement?.gpu_layers),
+                Some(8)
+            );
+            assert!(!h.short_of_the_card(), "nothing to promote");
+            let h = Arc::new(h);
+            p.workers.insert(m.clone(), h.clone());
+            assert!(
+                p.make_room_for_a_longer_prompt(&m, h, Uuid::new_v4(), segment, 7_500)
+                    .await
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A split spawn as `get_or_spawn` leaves it before the refit: placed by
     /// the pool's room, both shares charged, its worker's handle in hand with
     /// the worker's end of the socket.
@@ -32235,6 +32525,7 @@ mod admission_tests {
             estimated_mb: estimated,
             budget_mb,
             load_reads_free_bytes: 0,
+            a_whole_run_reads_bytes: u64::MAX,
             kv: KvCharge::Typical,
         };
         (handle, worker_end, first, refit, (card_mb, machine_mb))
@@ -33072,6 +33363,106 @@ mod admission_tests {
         assert_eq!(p.ram_reserved_mb.get(&m).map(|v| *v).unwrap_or(0), 0);
     }
 
+    /// **A whole model short by less than its word table keeps every layer on
+    /// the card and the table in memory, and its worker is told so**
+    /// (2027-01-01). Taken for rounding, that answer was dropped: the model
+    /// loaded whole with no room for a conversation, where it used to give up a
+    /// layer. A tied model has no table to move and still gives one up. Weighed
+    /// as a load of every layer, on a card of 12 GB too: a part's line keeps
+    /// more free there than the table weighs, and a layer went with it.
+    #[tokio::test]
+    async fn a_whole_placement_short_by_less_than_its_word_table_moves_the_table() {
+        use crate::inference::split::kv_budget::CardHolds::EveryLayer;
+        // The last: an owner who named 7 of the 8 layers keeps their count.
+        for (tied, times, owner) in [(false, 1, -1), (true, 1, -1), (false, 6, -1), (false, 1, 7)] {
+            let m = ModelId(format!("seventy-b-table-moves-{tied}-{times}-{owner}"));
+            let tag = format!("table-moves-{tied}-{times}-{owner}");
+            let data_dir = super::tests::header_only_seventy_b_with_layers(&tag, &m, tied, times);
+            let p = ModelProcessPool::new(data_dir.clone());
+            p.test_card_in_play.store(true, Ordering::Relaxed);
+            p.set_vram_budget_mb(100_000);
+            p.set_ram_budget_mb(100_000);
+            let segment = (0, 8);
+            let (inputs, layers) = p.segment_geometry(&m, Some(segment)).unwrap();
+            let is_short = |read_mb: u64| {
+                let read = read_mb * MIB;
+                whole_placement_short_by_bytes(
+                    &inputs,
+                    &layers.weights,
+                    4_096,
+                    read,
+                    EveryLayer,
+                    false,
+                ) > 0
+            };
+            let read_mb = (1..60_000).rev().find(|&mb| is_short(mb)).unwrap();
+            assert_eq!(read_mb > 11_000, times == 6, "{read_mb} MB");
+            p.set_gpu_layers(owner);
+            let estimated = p.estimate_gpu_footprint_mb(&m, Some(segment), KvCharge::Typical);
+            add_reserved(&p.vram_reserved_mb, &m, estimated);
+            let (h, mut worker_end) = super::tests::fake_worker_handle_split_with_its_end(
+                false,
+                None,
+                false,
+                std::time::Instant::now(),
+                None,
+            )
+            .await;
+            let Ok(mut h) = Arc::try_unwrap(h) else {
+                panic!("a fresh handle has one owner");
+            };
+            h.charged_mb.store(estimated, Ordering::Release);
+
+            let (card_mb, machine_mb) = p
+                .fit_whole_placement_to_the_load(
+                    &m,
+                    segment,
+                    &mut h,
+                    whole_refit(read_mb),
+                    (estimated, 0),
+                )
+                .await;
+            if owner == 7 {
+                assert_eq!(h.card_split, None, "the owner's 7 layers");
+                assert_eq!((card_mb, machine_mb), (estimated, 0));
+                let _ = std::fs::remove_dir_all(&data_dir);
+                continue;
+            }
+            let Some(CardSplit::Layers { on_card, total: 8 }) = h.card_split else {
+                panic!("tied {tied}: {:?}", h.card_split);
+            };
+            assert_eq!(on_card == 8, !tied, "tied {tied}: {on_card} layers");
+            let told = placement_told(&mut worker_end).await;
+            assert_eq!(
+                told.and_then(|(_, placement)| placement?.gpu_layers),
+                Some(on_card),
+                "tied {tied}: the worker is told before its load"
+            );
+            assert!(card_mb < estimated && machine_mb > 0, "tied {tied}");
+            if !tied {
+                assert_eq!(card_mb, estimated - layers.token_table / MIB);
+                assert!(machine_mb >= layers.token_table / MIB, "{machine_mb}");
+            }
+            // A prompt longer than that load was weighed for asks for its room.
+            h.room_sized_for = Some(KvCharge::Typical);
+            let h = Arc::new(h);
+            p.workers.insert(m.clone(), h.clone());
+            assert!(
+                p.make_room_for_a_longer_prompt(&m, h, Uuid::new_v4(), segment, 7_500)
+                    .await,
+                "tied {tied}"
+            );
+
+            // The owner's own count: every layer of the model is all of it, not
+            // that split, whose table the loader keeps in memory.
+            for (named, passed_on) in [(-1, -1), (0, 0), (7, 7), (8, -1), (99, -1)] {
+                p.set_gpu_layers(named);
+                assert_eq!(p.layers_the_owner_named(&m), passed_on, "{named}");
+            }
+            let _ = std::fs::remove_dir_all(&data_dir);
+        }
+    }
+
     /// The controls: a load that reads enough keeps the model whole, and so
     /// does a machine that cannot take the layers that would move — each
     /// charge as admitted, nothing told, nothing recorded.
@@ -33560,6 +33951,7 @@ mod admission_tests {
                 let answer = WorkerMsg::CardFree {
                     free_bytes,
                     reusable_bytes: None,
+                    by_the_driver_bytes: Some(7_114 * MIB),
                 };
                 send_worker(&mut end, &answer, &[]).await.expect("sent");
                 std::future::pending::<()>().await;
@@ -33569,12 +33961,14 @@ mod admission_tests {
             let (mut daemon, worker_end) = tokio::io::duplex(1 << 16);
             worker(worker_end, Some(answer));
             let (mut r, mut w) = tokio::io::split(&mut daemon);
-            assert_eq!(
-                read_card_free_before_the_load(&mut r, &mut w, &m)
-                    .await
-                    .expect("connected"),
-                answer
-            );
+            let read = read_card_free_before_the_load(&mut r, &mut w, &m)
+                .await
+                .expect("connected");
+            assert_eq!(read.map(|r| r.free_bytes), answer);
+            // Windows keeps some of the card for the desktop: a run wholly on
+            // it goes by the driver's word.
+            let whole = read.map(CardRead::for_a_whole_run);
+            assert_eq!(whole, answer.map(|_| 7_114 * MIB));
         }
         let (mut daemon, worker_end) = tokio::io::duplex(1 << 16);
         worker(worker_end, None);

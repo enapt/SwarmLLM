@@ -320,7 +320,9 @@ fn describe_worker(w: &serde_json::Value) -> String {
         (_, Some(reason), _) => format!("processor ({})", cpu_reason_in_words(reason)),
         // A hybrid split: the part on the card is the part worth naming,
         // because the rest is what makes it slower than "graphics card" reads.
-        (d, None, (Some(on), Some(total))) => {
+        // With every layer there (its word table or experts in memory) no
+        // layer is the processor's.
+        (d, None, (Some(on), Some(total))) if on < total => {
             format!("{d} ({on} of {total} layers; the rest on the processor)")
         }
         (d, None, _) => d.to_string(),
@@ -536,6 +538,10 @@ mod tests {
             "gpu_layers_on_card": null, "layers_total": null
         });
         assert!(!describe_worker(&whole).contains("layers"));
+        // Nor one whose word table alone is in memory.
+        let mut table = w.clone();
+        table["gpu_layers_on_card"] = serde_json::json!(28);
+        assert!(!describe_worker(&table).contains("layers"));
     }
 
     /// A node the swarm will not serve says why and what lifts it; one it will
