@@ -471,6 +471,7 @@ pub(super) fn make_deepseek_test_model(hidden_dim: usize) -> SplitModel {
         selection_bias: None,
         router_bias: None,
         expert_biases: None,
+        gate_up_scales: None,
         beside: None,
     };
 

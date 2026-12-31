@@ -223,12 +223,13 @@ fn answer_picks(
                 // SAFETY: pick `p`'s outputs `at..at + len`, this task's alone.
                 let a = unsafe { acts.span(p * width + at, len) };
                 use crate::inference::fast_math::{
-                    gelu_mul_into, silu_mul_into, swiglu_oai_mul_into,
+                    gelu_mul_into, silu_mul_into, situ_mul_into, swiglu_oai_mul_into,
                 };
                 match ffn.activation {
                     Activation::SiLU => silu_mul_into(&g[..len], &u[..len], a),
                     Activation::Gelu => gelu_mul_into(&g[..len], &u[..len], a),
                     Activation::SwigluOai => swiglu_oai_mul_into(&g[..len], &u[..len], a),
+                    Activation::Situ => situ_mul_into(&g[..len], &u[..len], a),
                 }
             }
         });
@@ -1068,6 +1069,7 @@ mod tests {
                 selection_bias: None,
                 router_bias: None,
                 expert_biases: None,
+                gate_up_scales: None,
                 beside: None,
             };
             let rows = |width: usize, seed: f32| {

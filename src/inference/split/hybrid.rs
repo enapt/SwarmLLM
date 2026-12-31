@@ -572,6 +572,11 @@ pub(crate) fn arch_supports_hybrid(arch: &crate::inference::model_arch::ModelArc
         // shadowed `device`, and the rows read off the disk go to the device
         // of the hidden state they join (`WordGroups::join`).
         A::Qwen4 => true,
+        // Its own loader (`loader::inkling2`) asks the placement for each of the
+        // file's layers and its experts; what the runs hand on beside the hidden
+        // state crosses with it (`layers::inkling2::Carried::follow`), and a
+        // looped layer's passes all run where it lies (`file_layer`).
+        A::Inkling2 => true,
         // gpt-oss, read 2026-11-02 (#390 item 2, step 7): the standard loops
         // (the parallel whole-file one too), its own tensors loaded through
         // the shadowed `device` (attention sinks, the output bias, the router
@@ -854,11 +859,10 @@ impl LayerPlacement {
         }
     }
 
-    /// Per-layer devices, in segment order, for the model to keep.
-    pub(crate) fn devices(&self, layer_count: usize) -> Vec<Device> {
-        (0..layer_count)
-            .map(|i| self.device_for(self.layer_start + i))
-            .collect()
+    /// The device of each of `layers` — the file's numbers, in the order they
+    /// run — for the model to keep.
+    pub(crate) fn devices(&self, layers: impl Iterator<Item = usize>) -> Vec<Device> {
+        layers.map(|layer| self.device_for(layer)).collect()
     }
 
     /// Is this segment of `layer_count` layers actually split across two
@@ -1107,7 +1111,7 @@ mod tests {
         assert!(!p.on_gpu(13), "boundary is off by one");
         // And a layer before this segment's start must never read as on-card.
         assert!(!p.on_gpu(9), "index below layer_start wrapped");
-        assert_eq!(p.devices(5).len(), 5);
+        assert_eq!(p.devices(10..15).len(), 5);
     }
 
     /// #138 (3): the experts of the first n CARD-held layers go to the
@@ -1260,7 +1264,7 @@ mod tests {
             !p.is_hybrid(32),
             "a single-device model must not take the transition path"
         );
-        assert!(p.devices(32).iter().all(|d| !d.is_cuda()));
+        assert!(p.devices(0..32).iter().all(|d| !d.is_cuda()));
     }
 
     #[test]

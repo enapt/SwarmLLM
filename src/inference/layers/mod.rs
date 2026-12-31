@@ -1048,6 +1048,7 @@ impl Mlp {
                 Activation::SiLU => crate::inference::fast_math::silu_mul(&gate, &up)?,
                 Activation::Gelu => crate::inference::fast_math::gelu_mul(&gate, &up)?,
                 Activation::SwigluOai => crate::inference::fast_math::swiglu_oai_mul(&gate, &up)?,
+                Activation::Situ => crate::inference::fast_math::situ_mul(&gate, &up)?,
             };
             crate::inference::prof::add(P::FfnAct, __act_t.elapsed().as_nanos() as u64);
             __prod
@@ -1058,8 +1059,9 @@ impl Mlp {
                 Activation::Gelu => up.gelu()?,
                 // llama.cpp aborts here too (`LLM_FFN_SWIGLU_OAI_MOE` with no
                 // gate): the activation is defined on a gate and an `up`.
-                Activation::SwigluOai => candle_core::bail!(
-                    "gpt-oss's activation needs a gate projection, and this layer has none"
+                Activation::SwigluOai | Activation::Situ => candle_core::bail!(
+                    "{:?} needs a gate projection, and this layer has none",
+                    self.activation
                 ),
             }
         };
@@ -1400,6 +1402,12 @@ pub(crate) struct MoeFfn {
     /// the expert's down projection by it before the routing weight
     /// (`build_moe_ffn`'s `down_exps_s`), the same product. `None`: unscaled.
     pub(crate) expert_scales: Option<ExpertScales>,
+    /// Each expert's scale on its gate AND up outputs, before the activation
+    /// (Inkling 2's `ffn_gate_up_exps.scale`; llama.cpp `build_moe_ffn`'s
+    /// `up_exps_s` on a fused stack). Unlike [`Self::expert_scales`] no later
+    /// figure can carry it: every path multiplies by it where it would add
+    /// [`Self::expert_biases`]. `None`: unscaled.
+    pub(crate) gate_up_scales: Option<Box<ExpertScales>>,
     /// A per-expert bias added to each expert's GATED score to CHOOSE the
     /// experts, never to weigh them — DeepSeek-V3's and GLM-4.5's
     /// `exp_probs_b` (llama.cpp `build_moe_ffn`: "leave probs unbiased as it's
@@ -1594,18 +1602,31 @@ fn expert_bias_rows(
     source: ExpertSource<'_>,
     ids: &Tensor,
 ) -> CandleResult<Tensor> {
-    let named;
-    let experts = match source {
-        ExpertSource::Picked(_, experts) => {
-            named = experts.index_select(ids, 0)?;
-            &named
-        }
-        _ => ids,
-    };
+    let experts = experts_named(source, ids)?;
     match rows.on(ids.device()) {
-        Some(rows) => rows.index_select(experts, 0),
-        None => (rows.device.to_device(ids.device())?).index_select(experts, 0),
+        Some(rows) => rows.index_select(&experts, 0),
+        None => (rows.device.to_device(ids.device())?).index_select(&experts, 0),
     }
+}
+
+/// The layer's experts that the picks `ids` of `source` name.
+fn experts_named(source: ExpertSource<'_>, ids: &Tensor) -> CandleResult<Tensor> {
+    match source {
+        ExpertSource::Picked(_, experts) => experts.index_select(ids, 0),
+        _ => Ok(ids.clone()),
+    }
+}
+
+/// Each pair's `scales` figure ([`MoeFfn::gate_up_scales`]), `[pairs, 1]`, as
+/// [`expert_bias_rows`] finds a pair's bias.
+fn expert_scale_rows(
+    scales: &ExpertScales,
+    source: ExpertSource<'_>,
+    ids: &Tensor,
+) -> CandleResult<Tensor> {
+    (scales.device.to_device(ids.device())?)
+        .index_select(&experts_named(source, ids)?, 0)?
+        .unsqueeze(1)
 }
 
 /// Gemma 4's MoE layer (llama.cpp `gemma4.cpp`, read 2026-10-16): with `h`
@@ -3044,6 +3065,7 @@ fn gated(activation: Activation, gate: &Tensor, up: &Tensor) -> CandleResult<Ten
         Activation::SiLU => crate::inference::fast_math::silu_mul(gate, up),
         Activation::Gelu => crate::inference::fast_math::gelu_mul(gate, up),
         Activation::SwigluOai => crate::inference::fast_math::swiglu_oai_mul(gate, up),
+        Activation::Situ => crate::inference::fast_math::situ_mul(gate, up),
     }
 }
 
@@ -3062,11 +3084,13 @@ fn gated(activation: Activation, gate: &Tensor, up: &Tensor) -> CandleResult<Ten
 ///
 /// `bias`: the expert's gate, up and down rows ([`ExpertBiases::rows_of`]),
 /// added where llama.cpp adds them — gate and up before the activation, down
-/// on its output (the caller weighs it after).
+/// on its output (the caller weighs it after). `scale`: its
+/// [`MoeFfn::gate_up_scales`] figure, on gate and up before their biases.
 fn expert_ffn(
     batch_input: &Tensor,
     expert: &ExpertFfn,
     activation: Activation,
+    scale: Option<f32>,
     bias: Option<&[Tensor; 3]>,
 ) -> CandleResult<Tensor> {
     let tokens = batch_input.dim(0)?;
@@ -3081,7 +3105,12 @@ fn expert_ffn(
     let run = |input: &Tensor| -> CandleResult<Tensor> {
         // Gate and up read the same activation: quantize it once, as the
         // dense `Mlp` does (`QMatMul::forward_shared`).
-        let gate_up = QMatMul::forward_shared(input, &[&expert.gate, &expert.up])?;
+        let mut gate_up = QMatMul::forward_shared(input, &[&expert.gate, &expert.up])?;
+        if let Some(scale) = scale {
+            for out in &mut gate_up {
+                *out = (&*out * f64::from(scale))?;
+            }
+        }
         let combined = match bias {
             Some([g, u, _]) => gated(
                 activation,
@@ -3762,6 +3791,17 @@ impl MoeFfn {
         }
         matmul_many(jobs)?;
         drop(inputs);
+        // Inkling 2's scale on both, an expert at a time.
+        if let Some(scales) = &self.gate_up_scales {
+            let mut first = 0;
+            for (&e, (_, pairs)) in chosen_experts.iter().zip(&chosen) {
+                let block = first * intermediate..(first + pairs.len()) * intermediate;
+                for v in [&mut gate_out[block.clone()], &mut up_out[block]] {
+                    v.iter_mut().for_each(|v| *v *= scales.host[e]);
+                }
+                first += pairs.len();
+            }
+        }
         // gpt-oss's gate and up biases, before the activation.
         if let Some(b) = biases {
             let mut first = 0;
@@ -3783,6 +3823,7 @@ impl MoeFfn {
             Activation::SiLU => crate::inference::fast_math::silu_mul_into(g, u, a),
             Activation::Gelu => crate::inference::fast_math::gelu_mul_into(g, u, a),
             Activation::SwigluOai => crate::inference::fast_math::swiglu_oai_mul_into(g, u, a),
+            Activation::Situ => crate::inference::fast_math::situ_mul_into(g, u, a),
         };
         if split {
             act_cols
@@ -4004,6 +4045,22 @@ impl MoeFfn {
         Ok((routed.to_dtype(x_flat.dtype())?, widest))
     }
 
+    /// The pairs' gate and up outputs, each times its expert's figure where the
+    /// layer scales them ([`Self::gate_up_scales`]).
+    fn scaled(
+        &self,
+        gate_up: [Tensor; 2],
+        source: ExpertSource<'_>,
+        ids: &Tensor,
+    ) -> CandleResult<[Tensor; 2]> {
+        let Some(scales) = &self.gate_up_scales else {
+            return Ok(gate_up);
+        };
+        let rows = expert_scale_rows(scales, source, ids)?;
+        let [gate, up] = gate_up;
+        Ok([gate.broadcast_mul(&rows)?, up.broadcast_mul(&rows)?])
+    }
+
     /// Tokens `start..start + len` of a prompt through llama.cpp's MMQ, the
     /// picks grouped by expert on the card (`moe_card::MmqPairs`): `None`
     /// where it takes no part of them (no room, a refusal) — the caller runs
@@ -4053,6 +4110,7 @@ impl MoeFfn {
         let Some(up) = mmq.product(&x, PairRows::Token, source.weights(1))? else {
             return Ok(None);
         };
+        let [gate, up] = self.scaled([gate, up], source, &ids)?;
         let gate = with_bias(gate, biases.map(|b| &b.gate))?; // [len * k, intermediate]
         let up = with_bias(up, biases.map(|b| &b.up))?;
         let act = own_storage(gated(self.activation, &gate, &up)?)?;
@@ -4157,6 +4215,7 @@ impl MoeFfn {
         let on_card = biases.map(|b| b.on(x.device()).filter(|_| source.picks_name_experts()));
         let bias = |p: usize| on_card.map(|b| b.map(|rows| rows[p]));
         let fused = match (bias(0), bias(1)) {
+            _ if self.gate_up_scales.is_some() => None,
             (None, None) if one_launch => Some(None),
             (Some(Some(g)), Some(Some(u))) if one_launch => Some(Some((g, u))),
             _ => None,
@@ -4175,8 +4234,10 @@ impl MoeFfn {
         let act = match fused {
             Some(act) => act,
             None => {
-                let gate = with_bias(gemm(&x, 0, None, k)?, biases.map(|b| &b.gate))?; // [len * k, intermediate]
-                let up = with_bias(gemm(&x, 1, None, k)?, biases.map(|b| &b.up))?;
+                let made = [gemm(&x, 0, None, k)?, gemm(&x, 1, None, k)?];
+                let [gate, up] = self.scaled(made, source, &ids)?; // [len * k, intermediate]
+                let gate = with_bias(gate, biases.map(|b| &b.gate))?;
+                let up = with_bias(up, biases.map(|b| &b.up))?;
                 own_storage(gated(self.activation, &gate, &up)?)?
             }
         };
@@ -4325,15 +4386,17 @@ impl MoeFfn {
                 .map(|b| b.rows_of(eidx))
                 .transpose()?;
             let bias = bias.as_ref();
+            let scale = self.gate_up_scales.as_ref().map(|s| s.host[eidx]);
             let weighted = if self.routing.weight_before_ffn {
                 expert_ffn(
                     &batch_input.broadcast_mul(&weight_tensor)?,
                     expert,
                     act,
+                    scale,
                     bias,
                 )?
             } else {
-                expert_ffn(&batch_input, expert, act, bias)?.broadcast_mul(&weight_tensor)?
+                expert_ffn(&batch_input, expert, act, scale, bias)?.broadcast_mul(&weight_tensor)?
             }; // [batch_tokens, hidden]
             weighted_parts.push(weighted);
             routed_rows.extend(batch.iter().map(|&(pos, _)| pos as i64));
@@ -4422,12 +4485,16 @@ pub(crate) enum LayerVariant {
         attention_norm: LayerInput,
         post_attention_norm: LayerInput,
     },
+    /// One pass of one Inkling 2 layer: a layer the model runs three times over
+    /// stands here three times ([`inkling2::schedule`]), sharing its weights.
+    Inkling2(Box<inkling2::Run>),
 }
 
 impl LayerVariant {
     /// The layer's feed-forward, whichever kind of layer holds it.
     pub(crate) fn ffn(&self) -> &FfnVariant {
         match self {
+            LayerVariant::Inkling2(run) => &run.ffn,
             LayerVariant::Dense(w) => &w.ffn,
             LayerVariant::DeepSeek { ffn, .. }
             | LayerVariant::Qwen35Attn { ffn, .. }
@@ -4440,7 +4507,29 @@ impl LayerVariant {
         match self {
             LayerVariant::Qwen35Attn { attention_norm, .. }
             | LayerVariant::Qwen35Ssm { attention_norm, .. } => attention_norm.as_norm().is_none(),
-            LayerVariant::Dense(_) | LayerVariant::DeepSeek { .. } => false,
+            // Its streams are the forward's own, never a row between layers.
+            LayerVariant::Dense(_) | LayerVariant::DeepSeek { .. } | LayerVariant::Inkling2(_) => {
+                false
+            }
+        }
+    }
+
+    /// Does this layer keep more of a conversation than its attention cache — a
+    /// recurrent state, or its convolutions' last inputs — which is taken back
+    /// only into the last check (`SsmState::rewind_to`)?
+    pub(crate) fn keeps_state_beside_its_cache(&self) -> bool {
+        matches!(
+            self,
+            LayerVariant::Qwen35Ssm { .. } | LayerVariant::Inkling2(_)
+        )
+    }
+
+    /// The layer of the file this one runs, where that is not its own place
+    /// among the layers: a looped model's.
+    pub(crate) fn file_layer(&self) -> Option<usize> {
+        match self {
+            LayerVariant::Inkling2(run) => Some(run.place.layer),
+            _ => None,
         }
     }
 
@@ -4452,6 +4541,7 @@ impl LayerVariant {
 
     pub(crate) fn ffn_mut(&mut self) -> &mut FfnVariant {
         match self {
+            LayerVariant::Inkling2(run) => &mut run.ffn,
             LayerVariant::Dense(w) => &mut w.ffn,
             LayerVariant::DeepSeek { ffn, .. }
             | LayerVariant::Qwen35Attn { ffn, .. }
@@ -4501,6 +4591,9 @@ impl LayerVariant {
                 held.extend(post_attention_norm.projections_mut());
                 (held, ffn)
             }
+            // Shared by every pass of a looped layer, so never handed out to
+            // be changed: such a model runs on one device.
+            LayerVariant::Inkling2(run) => (Vec::new(), &mut run.ffn),
             LayerVariant::Qwen35Ssm {
                 weights: w,
                 words,
@@ -4552,6 +4645,7 @@ impl LayerVariant {
             LayerVariant::DeepSeek { attention, .. } => &attention.q_a,
             LayerVariant::Qwen35Attn { weights, .. } => &weights.wq_gate,
             LayerVariant::Qwen35Ssm { weights, .. } => &weights.wqkv,
+            LayerVariant::Inkling2(run) => &run.weights.q,
         };
         match self.ffn() {
             FfnVariant::MoE(m) => m.prompt_card.is_some(),
@@ -9409,6 +9503,7 @@ fn fills_the_stack<'a>(
 mod answer_team;
 #[cfg_attr(not(feature = "candle-cuda"), allow(dead_code))] // run by the card build only
 pub(crate) mod bank_answers;
+pub(crate) mod inkling2;
 mod key_index;
 pub(crate) mod moe_bank;
 pub(crate) mod moe_card;
@@ -11058,7 +11153,7 @@ mod blocked_expert_ffn_tests {
             up: QMatMul::from_dense(u.clone()),
             down: QMatMul::from_dense(d.clone()),
         };
-        let blocked = expert_ffn(&input, &expert, Activation::SiLU, None).unwrap();
+        let blocked = expert_ffn(&input, &expert, Activation::SiLU, None, None).unwrap();
         let whole = {
             let gate_out = input.matmul(&g.t().unwrap()).unwrap();
             let up_out = input.matmul(&u.t().unwrap()).unwrap();
@@ -11097,7 +11192,7 @@ mod blocked_expert_ffn_tests {
             up: QMatMul::from_dense(u),
             down: QMatMul::from_dense(d),
         };
-        let out = expert_ffn(&input, &expert, Activation::SiLU, None).unwrap();
+        let out = expert_ffn(&input, &expert, Activation::SiLU, None, None).unwrap();
         assert_eq!(out.dims(), &[tokens, hidden]);
     }
 }
@@ -12614,6 +12709,7 @@ mod card_quantized_products {
             selection_bias: None,
             router_bias: None,
             expert_biases: None,
+            gate_up_scales: None,
             beside: None,
         };
         let x =

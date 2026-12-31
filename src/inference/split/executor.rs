@@ -502,6 +502,9 @@ impl SplitModel {
                     }
                 }
                 LayerVariant::DeepSeek { .. } => return Some("its attention is MLA"),
+                LayerVariant::Inkling2(_) => {
+                    return Some("its layers read the words just before each one")
+                }
                 LayerVariant::Qwen35Ssm { words: Some(_), .. } => {
                     return Some("a layer reads a table of word groups")
                 }
@@ -1503,7 +1506,12 @@ impl SplitModel {
     /// attention layers call the same `run_attention`, and its DeltaNet layers
     /// read no mask at all — leaving them out kept every Qwen 3.5 check of
     /// several positions off the graph, at 2-3× a captured step.
+    ///
+    /// An Inkling 2 run tells what a row reads from the positions
+    /// (`inkling2::Weights::attend`), on every device.
     pub(super) fn mask_is_read(&self) -> bool {
+        let positions_tell =
+            (self.layers.iter()).all(|layer| matches!(layer, LayerVariant::Inkling2(_)));
         #[cfg(feature = "flash-attn")]
         {
             let flash_takes_it = self.device.is_cuda()
@@ -1511,11 +1519,11 @@ impl SplitModel {
                 && self.layers.iter().all(LayerVariant::flash_may_attend)
                 && !crate::inference::attn_kernel::is_force_standard_attn()
                 && crate::inference::layers::flash_handles_offset_causal();
-            !flash_takes_it
+            !flash_takes_it && !positions_tell
         }
         #[cfg(not(feature = "flash-attn"))]
         {
-            true
+            !positions_tell
         }
     }
 
@@ -1568,7 +1576,7 @@ impl SplitModel {
                 LayerVariant::Qwen35Ssm { weights, .. } => {
                     flows && weights.flowing_level_may_be_captured()
                 }
-                LayerVariant::DeepSeek { .. } => false,
+                LayerVariant::DeepSeek { .. } | LayerVariant::Inkling2(_) => false,
             })
     }
 
@@ -1608,7 +1616,7 @@ impl SplitModel {
                 LayerVariant::Qwen35Attn { ffn, .. } | LayerVariant::Qwen35Ssm { ffn, .. } => {
                     matches!(ffn, FfnVariant::Dense(_))
                 }
-                LayerVariant::DeepSeek { .. } => false,
+                LayerVariant::DeepSeek { .. } | LayerVariant::Inkling2(_) => false,
             })
     }
 
@@ -1689,6 +1697,9 @@ impl SplitModel {
                 }
                 LayerVariant::DeepSeek { .. } => {
                     return Some("a layer type the capture has not been checked on (MLA)")
+                }
+                LayerVariant::Inkling2(_) => {
+                    return Some("a layer that mixes several residual streams (#390)")
                 }
             };
             if let Some(why) = ffn_capture_ineligibility(ffn) {
@@ -2804,6 +2815,8 @@ impl SplitModel {
         // The residual stream, carried between norm points so each layer's
         // closing add can be fused into the next norm (`inference::residual_norm`).
         let mut hidden = Residual::Ready(layer_in);
+        // What Inkling 2's runs hand on beside it.
+        let mut carried = crate::inference::layers::inkling2::Carried::default();
 
         // Run through our layers. A step that fails part-way comes back
         // through ONE place, which puts the caches back (below).
@@ -3056,6 +3069,28 @@ impl SplitModel {
                             .forward(&normed, joins.before(), None)
                             .map_err(|e| SwarmError::Internal(format!("q35_ssm_ffn: {e}")))?;
                         hidden = joins.with(ffn_out).map_err(SwarmError::internal)?;
+                    }
+                    LayerVariant::Inkling2(run) => {
+                        let step = crate::inference::layers::inkling2::Step {
+                            index_pos,
+                            max_seq_len,
+                            kv_reserve,
+                        };
+                        let out = hidden
+                            .into_tensor()
+                            .and_then(|h| {
+                                run.forward(
+                                    &h,
+                                    &mut carried,
+                                    &mut layer_kv_caches[layer_idx],
+                                    &mut layer_ssm_states[layer_idx],
+                                    step,
+                                )
+                            })
+                            .map_err(|e| {
+                                SwarmError::Internal(format!("inkling run {layer_idx}: {e}"))
+                            })?;
+                        hidden = Residual::Ready(out);
                     }
                 }
                 if let Some(start) = layer_start_time {
@@ -3611,7 +3646,8 @@ impl SplitModel {
         // One request has nothing to share. It goes via `forward`, so it picks
         // up the phase pool at the usual choke point — and its own run again
         // after the card's saved prompts go.
-        if items.len() < 2 || every_request_by_itself() {
+        let by_itself = |layer: &LayerVariant| matches!(layer, LayerVariant::Inkling2(_));
+        if items.len() < 2 || every_request_by_itself() || self.layers.iter().any(by_itself) {
             return items
                 .iter()
                 .map(|i| self.forward_one_of_a_batch(i, kv_cache_store, capture, every_row))
@@ -4111,6 +4147,11 @@ impl SplitModel {
                             .forward(&normed2, joins.before(), None)
                             .map_err(|e| SwarmError::Internal(format!("q35b_ssm_ffn: {e}")))?;
                         hidden = joins.with(ffn_out).map_err(SwarmError::internal)?;
+                    }
+                    LayerVariant::Inkling2(_) => {
+                        return Err(SwarmError::Internal(
+                            "several conversations in one pass of an Inkling layer".into(),
+                        ))
                     }
                 }
                 // As the single path keeps them (`forward_inner_body`).

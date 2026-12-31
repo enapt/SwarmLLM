@@ -1699,6 +1699,7 @@ impl SplitModel {
                 LayerVariant::Dense(lw) => {
                     Some(lw.cache_layout_on(self.layer_devices.get(i).unwrap_or(&self.device)))
                 }
+                LayerVariant::Inkling2(run) => Some(run.cache_layout_on(&self.device)),
                 _ => None,
             })
             .collect()
@@ -1843,7 +1844,8 @@ impl SplitModel {
     }
 
     /// Does this model carry RECURRENT state between forwards — state a later
-    /// token cannot be taken back out of? Qwen 3.5's DeltaNet layers do. The
+    /// token cannot be taken back out of? Qwen 3.5's DeltaNet layers do, and
+    /// Inkling 2's, whose convolutions keep the last words' inputs. The
     /// KV cache of an attention layer can be truncated after a rejected
     /// speculative draft; a recurrent state only back to where its last step
     /// started, or into that step by replaying the rows it kept
@@ -1854,7 +1856,7 @@ impl SplitModel {
     pub fn carries_recurrent_state(&self) -> bool {
         self.layers
             .iter()
-            .any(|l| matches!(l, super::LayerVariant::Qwen35Ssm { .. }))
+            .any(super::LayerVariant::keeps_state_beside_its_cache)
     }
 
     /// Can a layer's cache drop positions its window no longer reads while a

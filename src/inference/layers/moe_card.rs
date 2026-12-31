@@ -534,7 +534,7 @@ pub(crate) fn gate_and_up(
     let oai_limit = match activation {
         Activation::SiLU => 0.0,
         Activation::SwigluOai => crate::inference::fast_math::SWIGLU_OAI_LIMIT,
-        Activation::Gelu => return Ok(None),
+        Activation::Gelu | Activation::Situ => return Ok(None),
     };
     let (gate_bias, up_bias) = match biases {
         None => (0, 0),

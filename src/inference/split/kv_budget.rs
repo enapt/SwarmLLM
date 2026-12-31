@@ -267,6 +267,9 @@ pub(crate) struct KvLayout {
     /// (`layers::flow_room_reserved`), 0 where it keeps no recurrent state —
     /// what a PART of the model reserves at load ([`KvPrice::flow_room`]).
     flow_room: Vec<u64>,
+    /// The layers a model runs several times over, each pass with a cache of
+    /// its own (`gguf_meta::looped_layers`).
+    looped: Option<crate::inference::layers::inkling2::Loop>,
 }
 
 /// Is a range the whole model, or a part of it a flow may cross
@@ -290,6 +293,14 @@ impl Holding {
 }
 
 impl KvLayout {
+    /// How many times a forward runs layer `layer`, and so how many caches it
+    /// keeps and how often its weights are read.
+    pub(crate) fn passes(&self, layer: usize) -> usize {
+        self.looped
+            .filter(|l| (l.start..l.end).contains(&layer))
+            .map_or(1, |l| l.count)
+    }
+
     /// The layout `ct` describes, for caches sized to `context_length`.
     pub(crate) fn read(
         ct: &candle_core::quantized::gguf_file::Content,
@@ -333,7 +344,16 @@ impl KvLayout {
                 }
             })
             .collect();
-        let mut layers = vec![None; shapes.len()];
+        let mut layout = Self {
+            layers: vec![None; shapes.len()],
+            attention: crate::inference::layers::KvAttention::of(&model_arch),
+            head_count: meta.head_count,
+            window: window.as_ref().map_or(0, |w| w.size),
+            windows_here: super::gguf_meta::windows_attended(),
+            quantum: crate::inference::layers::kv_growth_quantum(context_length),
+            flow_room,
+            looped: super::gguf_meta::looped_layers(ct),
+        };
         for layer in super::kv_layers(ct, 0, shapes.len()) {
             let shape = shapes[layer];
             let (k_elems, v_elems) =
@@ -343,23 +363,16 @@ impl KvLayout {
                 .map_err(crate::error::SwarmError::Inference)?;
             let k_elems =
                 k_elems + index.map_or(0, |i| i.kept_heads(shape.head_dim) * shape.head_dim);
-            layers[layer] = Some(LayerKvShape {
-                k_elems,
-                v_elems,
+            let passes = layout.passes(layer);
+            layout.layers[layer] = Some(LayerKvShape {
+                k_elems: k_elems * passes,
+                v_elems: v_elems * passes,
                 n_kv_head: shape.n_kv_head,
                 head_dim: shape.head_dim,
                 window: window.as_ref().and_then(|w| w.for_layer(layer)),
             });
         }
-        Ok(Self {
-            layers,
-            attention: crate::inference::layers::KvAttention::of(&model_arch),
-            head_count: meta.head_count,
-            window: window.map_or(0, |w| w.size),
-            windows_here: super::gguf_meta::windows_attended(),
-            quantum: crate::inference::layers::kv_growth_quantum(context_length),
-            flow_room,
-        })
+        Ok(layout)
     }
 
     /// What a conversation's cache costs as it grows over layers `from..to`
@@ -2094,6 +2107,7 @@ mod tests {
             windows_here: false,
             quantum: 256,
             flow_room,
+            looped: None,
         };
         assert_eq!(layout.price(0, 8, 128, Holding::Whole).flow_room, 0);
         assert_eq!(layout.price(0, 8, 128, Holding::Part).flow_room, 6_000);

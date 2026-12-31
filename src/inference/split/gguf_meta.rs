@@ -610,6 +610,8 @@ impl SlidingWindow {
             // Muse Glimmer: `load_swa_pattern(ml, 4)`, every fourth layer
             // attends everything; the file must name the window.
             "muse-glimmer" => (0, 4),
+            // Inkling 2 names both, a flag a layer (`inkling2.cpp`).
+            "inkling2" | "inkling2_loop" => (0, 6),
             _ => return None,
         };
         let size = ct
@@ -658,6 +660,93 @@ impl AttentionShape {
     }
 }
 
+/// A count stored as any integer type: llama.cpp's `get_arr` takes signed and
+/// unsigned alike, and gguf-py writes a Python list as INT32.
+fn count(v: &gguf_file::Value) -> Option<usize> {
+    match *v {
+        gguf_file::Value::U8(n) => Some(n as usize),
+        gguf_file::Value::U16(n) => Some(n as usize),
+        gguf_file::Value::U32(n) => Some(n as usize),
+        gguf_file::Value::U64(n) => usize::try_from(n).ok(),
+        gguf_file::Value::I8(n) => usize::try_from(n).ok(),
+        gguf_file::Value::I16(n) => usize::try_from(n).ok(),
+        gguf_file::Value::I32(n) => usize::try_from(n).ok(),
+        gguf_file::Value::I64(n) => usize::try_from(n).ok(),
+        _ => None,
+    }
+}
+
+/// The model's query heads (`attention.head_count`): one count, or one a layer
+/// where all agree (Inkling 2's files). `None` where they differ — no family
+/// here runs such a model — and where the file names none.
+pub(crate) fn head_count_of(ct: &gguf_file::Content) -> Option<usize> {
+    let key = format!("{}.attention.head_count", gguf_arch_str(ct));
+    match ct.metadata.get(&key)? {
+        gguf_file::Value::Array(per_layer) => {
+            let first = count(per_layer.first()?)?;
+            (per_layer.iter())
+                .all(|n| count(n) == Some(first))
+                .then_some(first)
+        }
+        one => count(one),
+    }
+}
+
+/// The layers Inkling-2-Mini runs several times over (`inkling2_loop.loop.*`);
+/// `None` for every other model.
+pub(crate) fn looped_layers(
+    ct: &gguf_file::Content,
+) -> Option<crate::inference::layers::inkling2::Loop> {
+    if gguf_arch_str(ct) != "inkling2_loop" {
+        return None;
+    }
+    let figure = |key: &str| count(ct.metadata.get(&format!("inkling2_loop.loop.{key}"))?);
+    Some(crate::inference::layers::inkling2::Loop {
+        start: figure("start")?,
+        end: figure("end")?,
+        count: figure("count")?,
+    })
+}
+
+/// The part of an Inkling 2 file this build does not run, or `None`: what
+/// `layers::inkling2` takes as given, each a key llama.cpp's loader checks or
+/// reads too (`inkling2.cpp`, `inkling2-loop.cpp` `load_arch_hparams`).
+fn unbuilt_inkling_part(ct: &gguf_file::Content) -> Option<&'static str> {
+    use crate::inference::fast_math::{SITU_BETA, SITU_LINEAR_BETA};
+    let arch = gguf_arch_str(ct);
+    if !matches!(arch.as_str(), "inkling2" | "inkling2_loop") {
+        return None;
+    }
+    let value = |key: &str| ct.metadata.get(&format!("{arch}.{key}"));
+    let figure = |key: &str| value(key).and_then(count).unwrap_or(0);
+    let number = |key: &str| value(key).and_then(|v| v.to_f32().ok());
+    let (layers, block) = (figure("block_count"), figure("attn_res.block_size"));
+    if number("activation.situ_beta") != Some(SITU_BETA)
+        || number("activation.situ_linear_beta") != Some(SITU_LINEAR_BETA)
+    {
+        return Some("another activation");
+    }
+    if block == 0 || !(2..=64).contains(&figure("shortconv.l_cache")) {
+        return Some("residual blocks or convolutions of no size");
+    }
+    if arch == "inkling2" {
+        return None;
+    }
+    if value("loop.varying").and_then(|v| v.to_bool().ok()) == Some(true) {
+        return Some("a loop whose passes differ");
+    }
+    // llama.cpp runs at least two passes, over whole blocks, behind the first.
+    let whole = looped_layers(ct).is_some_and(|l| {
+        (2..=16).contains(&l.count)
+            && l.start > 0
+            && l.start < l.end
+            && l.end <= layers
+            && l.start.is_multiple_of(block)
+            && l.end.is_multiple_of(block)
+    });
+    (!whole).then_some("a loop this build cannot follow")
+}
+
 /// Every layer's [`AttentionShape`], read as llama.cpp reads it for every
 /// family (`llama_hparams::n_head_kv(il)`, `n_embd_head_k(il)`, `n_rot(il)`):
 /// `attention.head_count_kv` is one count or one per layer, and a windowed
@@ -676,22 +765,8 @@ pub(crate) fn attention_shapes(ct: &gguf_file::Content) -> Result<Vec<AttentionS
     };
     let bad = |what: &str| SwarmError::Inference(format!("GGUF metadata error: {arch}.{what}"));
     let n_layer = u32_of("block_count").ok_or_else(|| bad("block_count is missing"))?;
-    let n_head =
-        u32_of("attention.head_count").ok_or_else(|| bad("attention.head_count is missing"))?;
+    let n_head = head_count_of(ct).ok_or_else(|| bad("attention.head_count is missing"))?;
     let embd = u32_of("embedding_length").ok_or_else(|| bad("embedding_length is missing"))?;
-    // A count stored as any integer type: llama.cpp's `get_arr` takes signed
-    // and unsigned alike, and gguf-py writes a Python list as INT32.
-    let count = |v: &gguf_file::Value| match *v {
-        gguf_file::Value::U8(n) => Some(n as usize),
-        gguf_file::Value::U16(n) => Some(n as usize),
-        gguf_file::Value::U32(n) => Some(n as usize),
-        gguf_file::Value::U64(n) => usize::try_from(n).ok(),
-        gguf_file::Value::I8(n) => usize::try_from(n).ok(),
-        gguf_file::Value::I16(n) => usize::try_from(n).ok(),
-        gguf_file::Value::I32(n) => usize::try_from(n).ok(),
-        gguf_file::Value::I64(n) => usize::try_from(n).ok(),
-        _ => None,
-    };
     let n_kv: Vec<usize> = match key("attention.head_count_kv") {
         Some(gguf_file::Value::Array(per_layer)) => {
             let counts: Vec<usize> = per_layer
@@ -960,13 +1035,14 @@ pub(crate) fn segment_tensor(name: &str) -> SegmentTensor {
         SegmentTensor::TokenTable
     } else if name == "output.weight"
         || name == "output_norm.weight"
+        || name == "output_res_query.weight"
         || name.starts_with("output_hc_")
     {
         SegmentTensor::OutputHead
     } else if host_resident(name) {
         // Before the `per_layer_` prefix: the per-layer TABLE shares it.
         SegmentTensor::HostResident
-    } else if name.starts_with("per_layer_") {
+    } else if name.starts_with("per_layer_") || name == "token_embd_norm.weight" {
         SegmentTensor::BesideEmbedding
     } else {
         SegmentTensor::Shared
@@ -1363,8 +1439,18 @@ impl GgufTensorMeta {
     ///
     /// Not Qwen4, whose table of the same name one early layer reads: it splits
     /// behind that layer ([`Self::first_cut`]).
+    ///
+    /// Inkling 2: a layer reads every residual block before it and, in a later
+    /// pass of the loop, what the pass before made of them
+    /// (`layers::inkling2::Carried`), none of which crosses between computers
+    /// yet.
     pub fn runs_only_whole(&self) -> bool {
-        self.shared_kv_layers > 0
+        let hands_on_more_than_a_row = matches!(
+            super::ModelArch::from_gguf_arch(&self.architecture),
+            super::ModelArch::Inkling2
+        );
+        hands_on_more_than_a_row
+            || self.shared_kv_layers > 0
             || (self.tensors.contains_key(PER_LAYER_TOKEN_TABLE)
                 && self.word_groups_layer().is_none())
     }
@@ -1535,7 +1621,11 @@ impl GgufTensorMeta {
                 as usize)
         };
 
-        let head_count = md_u32("attention.head_count")?;
+        let head_count = head_count_of(ct).ok_or_else(|| {
+            SwarmError::Inference(format!(
+                "GGUF metadata error: {arch}.attention.head_count is missing or differs by layer"
+            ))
+        })?;
         if head_count == 0 {
             return Err(SwarmError::Inference(
                 "GGUF metadata error: attention.head_count is zero".into(),
@@ -1669,6 +1759,7 @@ impl GgufTensorMeta {
             kv_layout: None,
             unbuilt_part: unbuilt_granite_part(ct)
                 .or_else(|| unbuilt_qwen4_part(ct))
+                .or_else(|| unbuilt_inkling_part(ct))
                 .map(str::to_string),
         };
         meta.kv_layout =
@@ -1789,9 +1880,16 @@ impl GgufTensorMeta {
             return None;
         }
         let tied = !self.tensors.contains_key("output.weight");
+        // A layer the model runs several times is read as many times a token.
+        let passes = |name: &str| match (segment_tensor(name), &self.kv_layout) {
+            (SegmentTensor::Layer(layer), Some(layout)) if routed_share_only => {
+                layout.passes(layer) as f64
+            }
+            _ => 1.0,
+        };
         let mut bytes = 0.0_f64;
         for (name, loc) in &self.tensors {
-            let size = loc.size as f64;
+            let size = loc.size as f64 * passes(name);
             if name.starts_with("blk.") {
                 if name.contains("_exps") && routed_share_only {
                     if self.expert_count == 0 || self.expert_used_count == 0 {

@@ -603,6 +603,18 @@ pub(crate) enum Plane<'a> {
     Q8(&'a [u8]),
 }
 
+impl Plane<'_> {
+    /// Rows `keys` of these, `d` values each.
+    pub(crate) fn rows(self, keys: Range<usize>, d: usize) -> Self {
+        let wide = |row: usize| keys.start * row..keys.end * row;
+        match self {
+            Plane::F32(x) => Plane::F32(&x[wide(d)]),
+            Plane::F16(x) => Plane::F16(&x[wide(d)]),
+            Plane::Q8(x) => Plane::Q8(&x[wide(q8_row_len(d))]),
+        }
+    }
+}
+
 /// [`chunk_partials`], [`chunk_partials_half`] or the 8-bit cache's
 /// [`chunk_partials_at`], as `k` and `v` are stored.
 #[allow(clippy::too_many_arguments)]

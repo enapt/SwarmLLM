@@ -4427,8 +4427,9 @@ fn runs_another_part(
 /// asks the same question of its loaded model
 /// (`SplitModel::carries_recurrent_state`).
 pub(super) fn speculation_can_roll_back(architecture: Option<&str>) -> bool {
-    !architecture
-        .is_some_and(|a| crate::inference::split::ModelArch::from_gguf_arch(a).is_hybrid_ssm())
+    !architecture.is_some_and(|a| {
+        crate::inference::split::ModelArch::from_gguf_arch(a).keeps_state_beside_its_caches()
+    })
 }
 
 #[cfg(test)]
@@ -4438,6 +4439,7 @@ mod recurrent_state_tests {
         use super::speculation_can_roll_back as ok;
         assert!(!ok(Some("qwen35")));
         assert!(!ok(Some("qwen35moe")));
+        assert!(!ok(Some("inkling2_loop")));
         assert!(ok(Some("qwen3")));
         assert!(ok(Some("llama")));
         assert!(ok(None));

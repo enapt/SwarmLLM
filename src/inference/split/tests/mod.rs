@@ -23,6 +23,7 @@ pub(crate) mod gemma2;
 mod gqa;
 pub(crate) mod guess_head_copy;
 mod image_spans;
+mod inkling2;
 mod kv_refresh;
 mod learned_probe;
 mod llama4_glm4;

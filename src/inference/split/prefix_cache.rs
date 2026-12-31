@@ -371,7 +371,7 @@ fn frees_now(bucket: &[Entry], i: usize, also: &HeldRuns, m: Measure) -> usize {
     bucket[i].snapshot.bytes_past(m, &mut held)
 }
 
-/// Every tensor of layer `i` of a snapshot: its K and V in each run, or its
+/// Every tensor of layer `i` of a snapshot: its K and V in each run, and its
 /// recurrent state.
 fn layer_tensors(s: &KvSnapshot, i: usize) -> impl Iterator<Item = &Tensor> {
     s.segments
@@ -627,7 +627,8 @@ pub struct KvSnapshot {
     pub serves_from: usize,
     /// Each recurrent layer's state after `token_count` tokens (Qwen 3.5's
     /// DeltaNet: `(conv_state, recurrent_state)`), by layer like `layers` —
-    /// a layer holds a KV pair or a state, never both. A copy, never the live
+    /// one of its layers holds a KV pair or a state; Inkling 2's hold both, the
+    /// state their convolutions' last inputs. A copy, never the live
     /// buffers, which a card's next steps write into (`SsmState`). Kept in
     /// host RAM with `restore_to` saying where it goes back, as for KV. Empty
     /// for a model without recurrent layers and for every snapshot read off
@@ -4351,14 +4352,10 @@ fn snapshot_at(
     };
     for (i, kv_opt) in layers.iter().enumerate() {
         let layer_started = Instant::now();
-        let Some(kv) = kv_opt else {
-            let state = ssm_states.get(i).and_then(Option::as_ref);
-            let Some(state) = state else {
-                out.push(None);
-                restore_to.push(None);
-                held_from.push(0);
-                continue;
-            };
+        // A layer keeps a cache (attention), a state (a recurrent one) or both
+        // (Inkling 2's convolutions beside its attention).
+        let mut state_from = None;
+        if let Some(state) = ssm_states.get(i).and_then(Option::as_ref) {
             if state.positions() != pos {
                 return Err(SwarmError::Internal(format!(
                     "snapshot_at: layer {i}'s recurrent state is at {} positions, not {pos}",
@@ -4373,11 +4370,16 @@ fn snapshot_at(
                 .map_err(|e| SwarmError::Internal(format!("snapshot recurrent state: {e}")))?;
             ssm.resize_with(i, || None);
             ssm.push(Some((conv, rec)));
-            out.push(None);
-            parts.note_layer(!slot.conv_state.device().is_cpu(), layer_started);
-            restore_to.push(card);
-            held_from.push(0);
+            state_from = card;
             serves_from = pos;
+            if kv_opt.is_none() {
+                parts.note_layer(!slot.conv_state.device().is_cpu(), layer_started);
+            }
+        }
+        let Some(kv) = kv_opt else {
+            out.push(None);
+            restore_to.push(state_from);
+            held_from.push(0);
             continue;
         };
         let cur = kv.current_seq_len();

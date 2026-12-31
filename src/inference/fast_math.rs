@@ -54,6 +54,103 @@ pub fn exp_inplace(xs: &mut [f32]) {
     }
 }
 
+/// `xs[i] = tanh(xs[i])` on [`exp_inplace`]'s lanes, as Cephes's `tanhf` has it:
+/// a polynomial below 0.625, where `1 − 2 / (e^(2|x|) + 1)` would cancel, that
+/// past it. Within 2e-7 of the exact function (`tanh_tracks_the_exact_function`).
+#[inline]
+pub fn tanh_inplace(xs: &mut [f32]) {
+    const AT_ONCE: usize = 64;
+    let mut powers = [0f32; AT_ONCE];
+    for xs in xs.chunks_mut(AT_ONCE) {
+        let powers = &mut powers[..xs.len()];
+        for (p, x) in powers.iter_mut().zip(&*xs) {
+            *p = 2.0 * x.abs();
+        }
+        exp_inplace(powers);
+        for (x, p) in xs.iter_mut().zip(&*powers) {
+            let z = *x * *x;
+            let bend = (((-5.704_988_7e-3 * z + 2.063_909e-2) * z - 5.373_971_6e-2) * z
+                + 1.333_144_2e-1)
+                * z
+                - 3.333_328e-1;
+            let near = *x + *x * z * bend;
+            let far = (1.0 - 2.0 / (p + 1.0)).copysign(*x);
+            *x = if x.abs() < 0.625 { near } else { far };
+        }
+    }
+}
+
+/// Inkling 2's `beta` for the gate and for `up` in [`situ_mul_into`] (llama.cpp
+/// `LLM_FFN_SITU_MOE`, `inkling2.activation.situ_beta` and `situ_linear_beta`;
+/// a file naming others is refused, `layers::inkling2::Described::read`).
+pub const SITU_BETA: f32 = 4.0;
+/// See [`SITU_BETA`].
+pub const SITU_LINEAR_BETA: f32 = 25.0;
+
+/// `out[i] = β·tanh(gate[i] / β) · sigmoid(gate[i]) · λ·tanh(up[i] / λ)` —
+/// Inkling 2's activation: a SiLU and an `up` that level off, at
+/// [`SITU_BETA`] and [`SITU_LINEAR_BETA`].
+#[inline]
+pub fn situ_mul_into(gate: &[f32], up: &[f32], out: &mut [f32]) {
+    debug_assert_eq!(gate.len(), up.len());
+    debug_assert_eq!(gate.len(), out.len());
+    const AT_ONCE: usize = 64;
+    let (mut bent, mut shut) = ([0f32; AT_ONCE], [0f32; AT_ONCE]);
+    for ((gate, up), out) in gate
+        .chunks(AT_ONCE)
+        .zip(up.chunks(AT_ONCE))
+        .zip(out.chunks_mut(AT_ONCE))
+    {
+        let (bent, shut) = (&mut bent[..gate.len()], &mut shut[..gate.len()]);
+        for ((b, s), g) in bent.iter_mut().zip(&mut *shut).zip(gate) {
+            (*b, *s) = (g / SITU_BETA, -g);
+        }
+        tanh_inplace(bent);
+        exp_inplace(shut);
+        for (o, u) in out.iter_mut().zip(up) {
+            *o = u / SITU_LINEAR_BETA;
+        }
+        tanh_inplace(out);
+        for ((o, b), s) in out.iter_mut().zip(&*bent).zip(&*shut) {
+            *o *= SITU_LINEAR_BETA * SITU_BETA * b / (1.0 + s);
+        }
+    }
+}
+
+/// [`situ_mul_into`] over two tensors of one shape: one pass on the processor,
+/// candle's composition on a card.
+pub fn situ_mul(gate: &Tensor, up: &Tensor) -> Result<Tensor> {
+    let on_the_processor = gate.device().is_cpu()
+        && up.device().is_cpu()
+        && gate.dims() == up.dims()
+        && gate.dtype() == DType::F32
+        && up.dtype() == DType::F32;
+    if !on_the_processor {
+        let (beta, linear) = (f64::from(SITU_BETA), f64::from(SITU_LINEAR_BETA));
+        let bent = ((gate / beta)?.tanh()? * (beta * linear))?;
+        let opened = (bent * candle_nn::ops::sigmoid(gate)?)?;
+        return opened * (up / linear)?.tanh()?;
+    }
+    let (g, u) = (gate.contiguous()?, up.contiguous()?);
+    let ((g_store, g_at), (u_store, u_at)) = (g.storage_and_layout(), u.storage_and_layout());
+    let (
+        candle_core::Storage::Cpu(CpuStorage::F32(g_all)),
+        candle_core::Storage::Cpu(CpuStorage::F32(u_all)),
+    ) = (&*g_store, &*u_store)
+    else {
+        candle_core::bail!("situ-mul: f32 only");
+    };
+    let count = gate.elem_count();
+    let g = &g_all[g_at.start_offset()..][..count];
+    let u = &u_all[u_at.start_offset()..][..count];
+    let mut out = vec![0f32; count];
+    out.par_chunks_mut(1024)
+        .zip(g.par_chunks(1024))
+        .zip(u.par_chunks(1024))
+        .for_each(|((o, g), u)| situ_mul_into(g, u, o));
+    Tensor::from_vec(out, gate.shape(), gate.device())
+}
+
 /// `out[i] = gate[i] / (1 + exp(-gate[i])) * up[i]` — SiLU(gate) × up in one pass.
 #[inline]
 pub fn silu_mul_into(gate: &[f32], up: &[f32], out: &mut [f32]) {
@@ -1269,6 +1366,58 @@ mod tests {
             full.narrow(1, 1000, 1000).unwrap(),
         );
         assert!(!processor_rows_in_place(gate.layout(), up.layout()));
+    }
+
+    /// The vector `tanh` against f64's across its whole range, its two halves'
+    /// meeting point and its limits, wherever a slice is cut; and Inkling's
+    /// activation on it against its definition, on slices and as candle's ops.
+    #[test]
+    fn tanh_tracks_the_exact_function() {
+        let mut xs: Vec<f32> = (0..40_001).map(|i| -20.0 + i as f32 * 0.001).collect();
+        xs.extend([
+            0.0,
+            1e-20,
+            -1e-7,
+            0.625,
+            -0.625,
+            0.624_999_9,
+            60.0,
+            -1e6,
+            1e30,
+        ]);
+        for cut in [xs.len(), 64, 7] {
+            let mut out = xs.clone();
+            out.chunks_mut(cut).for_each(tanh_inplace);
+            for (&x, &got) in xs.iter().zip(&out) {
+                let want = f64::from(x).tanh();
+                assert!(
+                    (f64::from(got) - want).abs() <= 2e-7 * want.abs().max(1e-3),
+                    "tanh({x}) = {got} against {want}, cut every {cut}"
+                );
+            }
+        }
+        let up: Vec<f32> = xs
+            .iter()
+            .rev()
+            .map(|x| x.clamp(-90.0, 90.0) * 3.0)
+            .collect();
+        let exact = |g: f32, u: f32| {
+            let (g, u) = (f64::from(g), f64::from(u));
+            4.0 * (g / 4.0).tanh() / (1.0 + (-g).exp()) * 25.0 * (u / 25.0).tanh()
+        };
+        let shape = (xs.len(),);
+        let (g, u) = (
+            Tensor::from_slice(&xs, shape, &Device::Cpu).unwrap(),
+            Tensor::from_slice(&up, shape, &Device::Cpu).unwrap(),
+        );
+        let got = situ_mul(&g, &u).unwrap().to_vec1::<f32>().unwrap();
+        for ((&g, &u), &got) in xs.iter().zip(&up).zip(&got) {
+            let want = exact(g, u);
+            assert!(
+                (f64::from(got) - want).abs() <= 1e-6 * want.abs() + 1e-6,
+                "situ({g}, {u}) = {got} against {want}"
+            );
+        }
     }
 
     /// The processor's GELU product tracks the exact tanh form (f64) to ~2e-6

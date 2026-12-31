@@ -82,6 +82,14 @@ pub enum ModelArch {
     /// they read of a long conversation (`layers::KeyIndex`) and a table of word
     /// groups (`split::word_groups`, #788).
     Qwen4,
+    /// Inkling 2 (`inkling2`, and `inkling2_loop`: Inkling-2-Mini, whose middle
+    /// layers run three times over; llama.cpp `inkling2.cpp`,
+    /// `inkling2-loop.cpp`): experts in every layer, each layer reading a mix of
+    /// residual blocks, positions told by a learned bias in place of a rotation,
+    /// short convolutions behind the keys, the values and both halves' outputs
+    /// (`layers::inkling2`, #390). Runs whole on one computer. Refused until a
+    /// real file's reply is checked ([`Self::is_supported`]).
+    Inkling2,
     /// Architecture not recognized — falls back to Llama-like behavior
     Unknown(String),
 }
@@ -126,6 +134,7 @@ impl ModelArch {
             "qwen35moe" | "qwen3_5moe" => ModelArch::Qwen35Moe,
             "qwen3next" => ModelArch::Qwen3Next,
             "qwen4exp" => ModelArch::Qwen4,
+            "inkling2" | "inkling2_loop" => ModelArch::Inkling2,
             "gpt-oss" => ModelArch::GptOss,
             "muse-glimmer" => ModelArch::MuseGlimmer,
             other => ModelArch::Unknown(other.to_string()),
@@ -209,6 +218,7 @@ impl ModelArch {
             | ModelArch::Gemma4
             | ModelArch::Starcoder2 => Activation::Gelu,
             ModelArch::GptOss => Activation::SwigluOai,
+            ModelArch::Inkling2 => Activation::Situ,
             _ => Activation::SiLU,
         }
     }
@@ -297,13 +307,16 @@ impl ModelArch {
     /// A family whose loader matched llama.cpp on test files only — see
     /// [`Self::is_supported`].
     fn awaits_a_real_check(&self) -> bool {
-        matches!(self, ModelArch::Qwen3Next | ModelArch::Glm4Moe)
+        matches!(
+            self,
+            ModelArch::Qwen3Next | ModelArch::Glm4Moe | ModelArch::Inkling2
+        )
     }
 
     /// Every architecture this build knows by name, `Unknown` aside — what
     /// [`Self::manifest_architecture_is_refused`] reads a manifest's coarse
     /// variant against.
-    const NAMED: [ModelArch; 19] = [
+    const NAMED: [ModelArch; 20] = [
         ModelArch::Llama,
         ModelArch::Qwen2,
         ModelArch::Gemma,
@@ -323,6 +336,7 @@ impl ModelArch {
         ModelArch::GptOss,
         ModelArch::MuseGlimmer,
         ModelArch::Qwen4,
+        ModelArch::Inkling2,
     ];
 
     /// Does a manifest that says `arch` describe a model this build refuses?
@@ -388,6 +402,14 @@ impl ModelArch {
             self,
             ModelArch::Qwen35 | ModelArch::Qwen35Moe | ModelArch::Qwen3Next | ModelArch::Qwen4
         )
+    }
+
+    /// Whether a conversation keeps more than its attention caches: a recurrent
+    /// layer's state ([`Self::is_hybrid_ssm`]), or the last words' inputs of
+    /// Inkling 2's convolutions. Taken back only into the last check
+    /// (`layers::SsmState::rewind_to`).
+    pub fn keeps_state_beside_its_caches(&self) -> bool {
+        self.is_hybrid_ssm() || matches!(self, ModelArch::Inkling2)
     }
 
     /// Whether a split of this family is sent trees of guesses (#134): plain
@@ -517,6 +539,7 @@ impl ModelArch {
             | Self::Llama4
             | Self::GptOss
             | Self::MuseGlimmer
+            | Self::Inkling2
             | Self::Unknown(_) => ModelArchitecture::Llama,
         }
     }
@@ -544,6 +567,7 @@ impl std::fmt::Display for ModelArch {
             ModelArch::GptOss => write!(f, "gpt-oss"),
             ModelArch::MuseGlimmer => write!(f, "muse-glimmer"),
             ModelArch::Qwen4 => write!(f, "qwen4exp"),
+            ModelArch::Inkling2 => write!(f, "inkling2"),
             ModelArch::Unknown(s) => write!(f, "{s}"),
         }
     }
@@ -601,6 +625,9 @@ pub(crate) enum Activation {
     /// [`crate::inference::fast_math::swiglu_oai_mul`]. A gated activation
     /// only: llama.cpp aborts without a gate, and so does this engine.
     SwigluOai,
+    /// Inkling 2's: a SiLU gate and an `up` that both level off
+    /// ([`crate::inference::fast_math::situ_mul`]). A gated activation only.
+    Situ,
 }
 
 #[cfg(test)]
@@ -661,6 +688,7 @@ mod tests {
                 ModelArch::GptOss => Some(16),
                 ModelArch::MuseGlimmer => Some(17),
                 ModelArch::Qwen4 => Some(18),
+                ModelArch::Inkling2 => Some(19),
                 ModelArch::Unknown(_) => None,
             }
         }

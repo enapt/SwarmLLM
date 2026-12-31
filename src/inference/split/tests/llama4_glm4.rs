@@ -315,6 +315,7 @@ fn test_ffn_variant_moe_forward() {
         selection_bias: None,
         router_bias: None,
         expert_biases: None,
+        gate_up_scales: None,
         beside: None,
     };
 
@@ -390,6 +391,7 @@ fn test_llama4_moe_layer_forward() {
                 selection_bias: None,
                 router_bias: None,
                 expert_biases: None,
+                gate_up_scales: None,
                 beside: None,
             })
         } else {

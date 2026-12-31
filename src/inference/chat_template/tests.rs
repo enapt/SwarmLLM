@@ -3390,6 +3390,65 @@ fn muse_glimmer_renders_as_jinja2_renders_it() {
     assert!(!extract_stop_strings(Some(template)).contains(&"<|eom|>".to_string()));
 }
 
+/// Inkling 2's own template (bartowski's `Inkling-2-Mini-Q2_K.gguf`, 2027-01-01)
+/// against jinja2's render of the same conversations, byte for byte
+/// (`fixtures/inkling2_renders.json`): bare, with a system turn, with tools, a
+/// call and its answer, and at each effort. It hands the model no opening of
+/// its own, takes a call's arguments only as an object, and knows "none" and
+/// "minimal" for efforts.
+#[test]
+fn inkling_2_renders_as_jinja2_renders_it() {
+    let template = include_str!("fixtures/inkling2_gguf_shipped.jinja");
+    let expected: std::collections::HashMap<String, String> =
+        serde_json::from_str(include_str!("fixtures/inkling2_renders.json")).unwrap();
+    let render = |messages: &[ChatMessage],
+                  tools: Option<&[serde_json::Value]>,
+                  vars: Option<&TemplateVars>| {
+        super::build_prompt_with_model(
+            messages,
+            Some(template),
+            "",
+            "<|content_model_end_sampling|>",
+            None,
+            tools,
+            vars,
+        )
+    };
+    assert_eq!(render(&bare_user(), None, None), expected["plain"]);
+    let mut with_system = bare_user();
+    with_system.insert(
+        0,
+        ChatMessage {
+            role: Role::System,
+            content: "You are helpful.".into(),
+            images: vec![],
+            tool: Default::default(),
+        },
+    );
+    assert_eq!(render(&with_system, None, None), expected["system"]);
+    let (messages, tools) = weather_tool_conversation();
+    assert_eq!(render(&messages, Some(&tools), None), expected["tools"]);
+    for effort in ["none", "minimal", "low", "high"] {
+        let vars = super::vars::from_openai(None, Some(&serde_json::json!(effort))).unwrap();
+        assert_eq!(
+            render(&bare_user(), None, vars.as_ref()),
+            expected[effort],
+            "{effort}"
+        );
+    }
+    for name in ["plain", "tools"] {
+        assert_eq!(
+            crate::inference::PromptOpened::of(&expected[name]),
+            crate::inference::PromptOpened::Harmony,
+            "{name}"
+        );
+    }
+    // Its messages end inside a reply: no stop string may cut one there.
+    assert!(!extract_stop_strings(Some(template))
+        .iter()
+        .any(|stop| stop.contains("_message") || stop.contains("message_")));
+}
+
 /// `{% generation %}` renders its body with the tag's own whitespace marks,
 /// and nothing else that names the word is touched.
 #[test]

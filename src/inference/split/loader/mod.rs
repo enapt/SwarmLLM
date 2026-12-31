@@ -4,6 +4,7 @@
 
 // ── Split model: loads only a range of layers from a GGUF ──
 
+mod inkling2;
 mod shards;
 pub(crate) use shards::take_last_shard_load;
 
@@ -389,14 +390,19 @@ fn load_moe_ffn<R: std::io::Read + std::io::Seek>(
     let device = &placement.device_for(layer_idx);
     let experts_device = &placement.experts_device_for(layer_idx);
     let name = |t: &str| format!("{prefix}.{t}.weight");
-    // llama.cpp also reads a scale on a separate gate or up stack (and on the
-    // fused one, as `up_exps_s`); no file this build has met carries one, and
-    // answering without it would be silently wrong.
+    // llama.cpp also reads a scale on a separate gate or up stack, and on the
+    // fused one (`up_exps_s`): Inkling 2's files carry the last
+    // (`MoeFfn::gate_up_scales`). No file of another family this build has met
+    // carries any, and answering without it would be silently wrong.
+    let scales_both = activation == Activation::Situ;
     for t in [
         "ffn_gate_exps.scale",
         "ffn_up_exps.scale",
         "ffn_gate_up_exps.scale",
     ] {
+        if scales_both && t == "ffn_gate_up_exps.scale" {
+            continue;
+        }
         if ct.tensor_infos.contains_key(&format!("{prefix}.{t}")) {
             return Err(SwarmError::Internal(format!(
                 "{prefix}.{t}: an expert scale on the gate or up projection is not supported"
@@ -437,6 +443,10 @@ fn load_moe_ffn<R: std::io::Read + std::io::Seek>(
     let expert_scales = expert_scales
         .map(|host| super::ExpertScales::new(host, device).map_err(SwarmError::internal))
         .transpose()?;
+    let gate_up_scales = per_expert("ffn_gate_up_exps.scale", reader)?
+        .map(|host| super::ExpertScales::new(host, experts_device).map(Box::new))
+        .transpose()
+        .map_err(SwarmError::internal)?;
     // DeepSeek-V3's and GLM-4.5's `exp_probs_b`: added to the gated scores to
     // CHOOSE the experts, never to weigh them (`MoeFfn::selection_bias`).
     let selection_bias = per_expert("exp_probs_b.bias", reader)?
@@ -461,7 +471,10 @@ fn load_moe_ffn<R: std::io::Read + std::io::Seek>(
     // them on the card (#366 (5)): every expert read straight into pinned
     // memory the card reads in place, the processor's experts viewing it.
     let slots = placement.expert_slots_for(layer_idx);
-    let banked = if slots > 0 && device.is_cuda() && experts_device.is_cpu() {
+    let banked = if gate_up_scales.is_some() {
+        // The bank's kernels multiply no scale in before the activation.
+        None
+    } else if slots > 0 && device.is_cuda() && experts_device.is_cpu() {
         // The pool placed a bank by the same answer (`split::bank_shape`):
         // a stack the card's kernel reads.
         if super::bank_shape(ct, layer_idx).is_none() {
@@ -544,6 +557,7 @@ fn load_moe_ffn<R: std::io::Read + std::io::Seek>(
         routing,
         activation,
         expert_scales,
+        gate_up_scales,
         selection_bias,
         router_bias,
         expert_biases,
@@ -1386,9 +1400,10 @@ fn moe_renormalizes_by_default(arch: &str) -> bool {
 
 /// The gating a family's router uses when the GGUF does not say
 /// (`{arch}.expert_gating_func` absent, or llama.cpp's `NONE`, 0): sigmoid for
-/// GLM-4.5 (`glm4-moe.cpp` sets it), softmax for every other family here.
+/// GLM-4.5 (`glm4-moe.cpp` sets it) and Inkling 2 (`inkling2.cpp` asks for it
+/// by name), softmax for every other family here.
 fn moe_gating_by_default(arch: &str) -> MoeGatingFunc {
-    if arch == "glm4moe" {
+    if matches!(arch, "glm4moe" | "inkling2" | "inkling2_loop") {
         MoeGatingFunc::Sigmoid
     } else {
         MoeGatingFunc::Softmax
@@ -1398,12 +1413,18 @@ fn moe_gating_by_default(arch: &str) -> MoeGatingFunc {
 /// The number a family multiplies its picked experts' weights by
 /// (`{arch}.expert_weights_scale`, HF's `routed_scaling_factor`), from the
 /// file's figure `read`. Only the families whose llama.cpp loader READS the
-/// key take it — DeepSeek-2 and GLM-4.5 among those here (`deepseek2.cpp`,
-/// `glm4-moe.cpp`, master read 2026-11-02); every other graph is handed
+/// key take it — DeepSeek-2, GLM-4.5 and Inkling 2 among those here
+/// (`deepseek2.cpp`, `glm4-moe.cpp`, master read 2026-11-02; `inkling2.cpp`,
+/// 2026-12-31); every other graph is handed
 /// llama.cpp's default 0, which `build_moe_ffn` skips, as it skips 1.
 fn moe_weights_scale(arch: &str, read: Option<f32>) -> f32 {
     match read {
-        Some(s) if matches!(arch, "deepseek2" | "glm4moe") && s != 0.0 => s,
+        Some(s)
+            if matches!(arch, "deepseek2" | "glm4moe" | "inkling2" | "inkling2_loop")
+                && s != 0.0 =>
+        {
+            s
+        }
         _ => 1.0,
     }
 }
@@ -1586,21 +1607,24 @@ fn suppressed_token_ids(
 /// suppressed tokens are never chosen (`SplitModel::suppressed_logits`, #282):
 /// [`SUPPRESSED_LOGIT`](super::executor::SUPPRESSED_LOGIT) at each listed id, 0
 /// elsewhere, built once on the head's device — so a captured decode step adds
-/// it without a copy from the host. `None` when the file lists none.
+/// it without a copy from the host — and at each of `padded`, the rows a head
+/// holds past its vocabulary (`inkling2::padded_tokens`). `None` when the file
+/// lists none and pads nothing.
 fn suppressed_logits_row(
     metadata: &std::collections::HashMap<String, gguf_file::Value>,
+    padded: std::ops::Range<usize>,
     vocab: usize,
     device: &Device,
 ) -> Result<Option<candle_core::Tensor>, SwarmError> {
     let ids = suppressed_token_ids(metadata, vocab);
-    if ids.is_empty() {
+    if ids.is_empty() && padded.is_empty() {
         return Ok(None);
     }
     let mut row = vec![0f32; vocab];
-    for &id in &ids {
+    for id in ids.iter().copied().chain(padded.clone()) {
         row[id] = super::executor::SUPPRESSED_LOGIT;
     }
-    tracing::debug!(tokens = ?ids, "The model file's suppressed tokens are never sampled");
+    tracing::debug!(tokens = ?ids, ?padded, "The model file's suppressed tokens are never sampled");
     candle_core::Tensor::from_vec(row, vocab, device)
         .map(Some)
         .map_err(|e| SwarmError::Internal(format!("suppressed_tokens row: {e}")))
@@ -2643,7 +2667,9 @@ impl SplitModel {
                 super::rope::tables_for(dim, base, scaling, factors, 0..context_length, &device)
                     .map_err(SwarmError::internal)
             };
-        let (cos, sin) = rope_table(rope_dim, rope_freq_base, &layer_rope.scaling, true)?;
+        // A family that turns nothing (Inkling 2) names 0: its layers read no
+        // table, and the smallest there is stands for it.
+        let (cos, sin) = rope_table(rope_dim.max(2), rope_freq_base, &layer_rope.scaling, true)?;
         let windowed_rope = match layer_rope.windowed {
             Some(w) => {
                 tracing::info!(
@@ -2859,14 +2885,22 @@ impl SplitModel {
             .transpose()?
             .map(|streams| streams as usize);
         let figures = super::model::FamilyFigures {
-            embedding_norm: model_arch
-                .norms_its_embeddings()
-                .then(|| {
+            embedding_norm: if model_arch.norms_its_embeddings() {
+                let ones =
                     candle_core::Tensor::ones(embedding_length, candle_core::DType::F32, &device)
-                        .map(|ones| RmsNorm::new(ones, rms_norm_eps))
-                })
-                .transpose()
-                .map_err(SwarmError::internal)?,
+                        .map_err(SwarmError::internal)?;
+                Some(RmsNorm::new(ones, rms_norm_eps))
+            } else if is_first && matches!(model_arch, ModelArch::Inkling2) {
+                Some(inkling2::embedding_norm(
+                    ct,
+                    &mut file,
+                    &device,
+                    embedding_length,
+                    rms_norm_eps,
+                )?)
+            } else {
+                None
+            },
             logit_scale: matches!(model_arch, ModelArch::MuseGlimmer)
                 .then(|| md_get("logit_scale").ok())
                 .flatten()
@@ -2931,7 +2965,8 @@ impl SplitModel {
         let suppressed_logits = match &output {
             Some(head) => {
                 let vocab = head.out_features().map_err(SwarmError::internal)?;
-                suppressed_logits_row(&ct.metadata, vocab, &device)?
+                let padded = inkling2::padded_tokens(ct, vocab);
+                suppressed_logits_row(&ct.metadata, padded, vocab, &device)?
             }
             None => None,
         };
@@ -3342,6 +3377,12 @@ impl SplitModel {
                     kv_source: None,
                 }));
             }
+        } else if matches!(model_arch, ModelArch::Inkling2) {
+            // Every layer, always: such a model is refused in parts above
+            // (`runs_only_whole`).
+            let used = md_get("expert_used_count")
+                .and_then(|v| v.to_u32().map_err(SwarmError::internal))?;
+            layers = inkling2::read_runs(ct, &mut file, &placement, (used as usize, moe_routing))?;
         } else if model_arch.is_hybrid_ssm() {
             // ── Qwen 3.5: Gated DeltaNet layers + a full-attention layer every
             // `full_attention_interval`-th — written against llama.cpp's
@@ -4509,8 +4550,11 @@ impl SplitModel {
             // Where each layer actually went. Empty when the segment is on one
             // device, which is what the forward loop checks before it does any
             // per-layer device work at all — an unsplit model pays nothing.
-            layer_devices: if placement.is_hybrid(layers.len()) {
-                placement.devices(layers.len())
+            layer_devices: if placement.is_hybrid(segment_layer_count) {
+                let file_layer = |(at, layer): (usize, &LayerVariant)| {
+                    layer.file_layer().unwrap_or(layer_start + at)
+                };
+                placement.devices(layers.iter().enumerate().map(file_layer))
             } else {
                 Vec::new()
             },
@@ -6312,16 +6356,24 @@ mod suppressed_token_tests {
         );
         assert_eq!(suppressed_token_ids(&md, 10), vec![7, 2, 4]);
 
-        let row = suppressed_logits_row(&md, 10, &Device::Cpu)
+        let row = suppressed_logits_row(&md, 0..0, 10, &Device::Cpu)
             .unwrap()
             .unwrap()
             .to_vec1::<f32>()
             .unwrap();
         let low = super::super::executor::SUPPRESSED_LOGIT;
         assert_eq!(row, [0., 0., low, 0., low, 0., 0., low, 0., 0.]);
-        assert!(suppressed_logits_row(&HashMap::new(), 10, &Device::Cpu)
+        let none = HashMap::new();
+        assert!(suppressed_logits_row(&none, 0..0, 10, &Device::Cpu)
             .unwrap()
             .is_none());
+        // A head padded past its vocabulary: its last rows name no token.
+        let row = suppressed_logits_row(&none, 8..10, 10, &Device::Cpu)
+            .unwrap()
+            .unwrap()
+            .to_vec1::<f32>()
+            .unwrap();
+        assert_eq!(row, [0., 0., 0., 0., 0., 0., 0., 0., low, low]);
     }
 }
 

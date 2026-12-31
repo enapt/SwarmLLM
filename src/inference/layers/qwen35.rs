@@ -1728,6 +1728,14 @@ pub(super) fn replay_rows(
     rows: usize,
     into: Option<&SsmSlot>,
 ) -> CandleResult<SsmSlot> {
+    // Inkling 2's layers keep their convolutions' last inputs here and no
+    // recurrent state (`inkling2::Past`).
+    if read.recurrent_state.rank() == 1 {
+        return Ok(SsmSlot {
+            conv_state: window_after(read, kept, rows)?,
+            recurrent_state: read.recurrent_state.clone(),
+        });
+    }
     // On a card, two launches a layer — the step's kernel needs the
     // one-pass rule, as here (`delta_rule_into`).
     #[cfg(feature = "candle-cuda")]
@@ -1737,6 +1745,16 @@ pub(super) fn replay_rows(
         }
     }
     replay_rows_composed(read, kept, rows, into)
+}
+
+/// The convolution's window after the first `rows` rows of a step that read
+/// `read` and kept `kept`.
+fn window_after(read: &SsmSlot, kept: &SsmRows, rows: usize) -> CandleResult<Tensor> {
+    let inputs = kept.mixed.narrow(1, 0, rows)?.contiguous()?;
+    let inputs = inputs.transpose(1, 2)?.contiguous()?; // [b, C, rows]
+    Tensor::cat(&[&read.conv_state, &inputs], 2)?
+        .narrow(2, rows, read.conv_state.dim(2)?)?
+        .contiguous()
 }
 
 /// [`replay_rows`] as candle ops: the processor's, and on a card the A/B arm
@@ -1749,11 +1767,7 @@ fn replay_rows_composed(
     into: Option<&SsmSlot>,
 ) -> CandleResult<SsmSlot> {
     let first = |t: &Tensor| t.narrow(1, 0, rows)?.contiguous();
-    let pad = read.conv_state.dim(2)?;
-    let inputs = first(&kept.mixed)?.transpose(1, 2)?.contiguous()?; // [b, C, rows]
-    let conv_state = Tensor::cat(&[&read.conv_state, &inputs], 2)?
-        .narrow(2, rows, pad)?
-        .contiguous()?;
+    let conv_state = window_after(read, kept, rows)?;
     let qk = first(&kept.qk)?;
     let nk = qk.dim(2)? / 2;
     let (_, recurrent_state, written) = delta_rule_into(

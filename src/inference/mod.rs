@@ -711,7 +711,8 @@ pub enum PromptOpened {
     /// The prompt ends on this block's opener: the reply starts inside it.
     Inside(ReasoningBlock),
     /// The prompt handed the model a harmony turn (`<|start|>assistant`,
-    /// gpt-oss): the reply is channels, rewritten by [`harmony::Reply`] into
+    /// gpt-oss; Inkling's ends on `<|end_message|>` and opens its own): the
+    /// reply is channels, rewritten by [`harmony::Reply`] into
     /// a leading `<think>` block, content and Hermes calls BEFORE anything
     /// else reads it (#390) — by [`finalize_reply_text`] and by
     /// `api::tool_parse::StreamingToolText` alike.
@@ -727,7 +728,7 @@ impl PromptOpened {
     /// reads it before the append), which ends mid-reply, not on the opener.
     pub fn of(prompt: &str) -> Self {
         let end = prompt.trim_end();
-        if end.ends_with(harmony::TURN) {
+        if end.ends_with(harmony::TURN) || end.ends_with(harmony::INKLING_TURN) {
             return Self::Harmony;
         }
         REASONING_BLOCKS

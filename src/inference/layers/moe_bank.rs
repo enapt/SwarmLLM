@@ -911,8 +911,12 @@ impl ExpertBank {
             b.on(&self.device).is_some()
                 && self.projections[0] == self.projections[1]
                 && super::moe_card::gate_up_fused()
-                && ffn.activation != super::Activation::Gelu
-        }) && !ffn.routing.weight_before_ffn
+                && matches!(
+                    ffn.activation,
+                    super::Activation::SiLU | super::Activation::SwigluOai
+                )
+        }) && ffn.gate_up_scales.is_none()
+            && !ffn.routing.weight_before_ffn
             && ffn.experts.len() == self.n_experts
             && dims.1 == hidden
             && super::moe_card::down_sums_for_a_step(down, dims, ffn.n_experts_used)

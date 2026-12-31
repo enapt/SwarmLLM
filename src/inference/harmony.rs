@@ -34,16 +34,30 @@
 //! call written in its ATEM markup ([`atem_call`]); the model's own template
 //! adds `commentary`, said to the person between calls. `<|eom|>` ends a
 //! message, `<|eot|>` the turn (a stop token).
+//!
+//! **And Inkling's**, 1 and 2, whose prompt hands the model no opening at all:
+//! it ends on the last message's `<|end_message|>`, and the model writes every
+//! header itself — `<|message_model|><|content_thinking|>…<|end_message|>
+//! <|message_model|><|content_text|>…<|end_message|>`, a call
+//! `<|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{…}}
+//! <|end_message|>` ([`json_call`]) — until `<|content_model_end_sampling|>`,
+//! its stop token. llama.cpp master (`common/parsers/inkling.cpp`, read
+//! 2027-01-01) takes the call's name from the JSON; so does this.
 
 /// The turn a harmony prompt hands the model: what [`super::PromptOpened::of`]
 /// recognises at a rendered prompt's end.
 pub(crate) const TURN: &str = "<|start|>assistant";
 
+/// What an Inkling prompt ends on: the last message's own end. The model opens
+/// its turn itself.
+pub(crate) const INKLING_TURN: &str = "<|end_message|>";
+
 /// Such a reply's scratchpad as `scratchpad_budget` holds it (#587): the
 /// reasoning message's header, the marker that closes it, and the header of
 /// the answer written after it when the budget is spent — so the model answers
-/// rather than opening a second reasoning message. gpt-oss's, then Muse's.
-pub(crate) const SCRATCHPADS: [(&str, &str, &str); 2] = [
+/// rather than opening a second reasoning message. gpt-oss's, Muse's, then
+/// Inkling's.
+pub(crate) const SCRATCHPADS: [(&str, &str, &str); 3] = [
     (
         "<|channel|>analysis<|message|>",
         END,
@@ -53,6 +67,11 @@ pub(crate) const SCRATCHPADS: [(&str, &str, &str); 2] = [
         " to=self<|message|>",
         EOM,
         "<|start|>assistant to=user<|message|>",
+    ),
+    (
+        "<|message_model|><|content_thinking|>",
+        END_MESSAGE,
+        "<|message_model|><|content_text|>",
     ),
 ];
 
@@ -66,14 +85,32 @@ const CALL: &str = "<|call|>";
 /// Muse's end of a message, and of its turn.
 const EOM: &str = "<|eom|>";
 const EOT: &str = "<|eot|>";
+/// Inkling's start of a message, its end, what ends its turn, and what kind of
+/// body follows — which also ends the header.
+const MODEL: &str = "<|message_model|>";
+const END_MESSAGE: &str = INKLING_TURN;
+const END_SAMPLING: &str = "<|content_model_end_sampling|>";
+const THINKING: &str = "<|content_thinking|>";
+const TEXT: &str = "<|content_text|>";
+const INVOKE: &str = "<|content_invoke_tool_json|>";
 
 /// What ends a message's body. `<|start|>` without an `<|end|>` before it
 /// opens the next header all the same.
-const BODY_ENDS: [&str; 6] = [END, START, RETURN, CALL, EOM, EOT];
+const BODY_ENDS: &[&str] = &[END, START, RETURN, CALL, EOM, EOT];
+
+/// The same in an Inkling reply. A list each, so that an answer may quote the
+/// other's markers.
+const INKLING_BODY_ENDS: &[&str] = &[END_MESSAGE, MODEL, END_SAMPLING];
+
+/// What ends a header and begins its body.
+const HEADER_ENDS: [&str; 4] = [MESSAGE, THINKING, TEXT, INVOKE];
 
 /// What a header can open with: after the prompt's `<|start|>assistant`, a
-/// channel or a recipient; after an `<|end|>`, the next `<|start|>`.
-const HEADER_OPENERS: [&str; 5] = [CHANNEL, START, " to=", CONSTRAIN, MESSAGE];
+/// channel or a recipient; after an `<|end|>`, the next `<|start|>`. An
+/// Inkling reply opens with a header of its own.
+const HEADER_OPENERS: [&str; 9] = [
+    CHANNEL, START, " to=", CONSTRAIN, MESSAGE, MODEL, THINKING, TEXT, INVOKE,
+];
 
 /// A "header" longer than this with no `<|message|>` is not one. Real headers
 /// are a few dozen characters (`<|start|>assistant to=functions.get_weather
@@ -112,6 +149,9 @@ pub(crate) struct Reply {
     /// Still before the first header: whether the reply is harmony at all is
     /// decided there.
     first: bool,
+    /// What ends a body here: the reply's own family's markers, known from
+    /// its first header.
+    ends: &'static [&'static str],
     /// The call being read: its function's name and its arguments so far.
     call: Option<(String, String)>,
     /// `<think>` written, `</think>` not yet.
@@ -135,6 +175,7 @@ impl Reply {
             state: State::Header,
             held: String::new(),
             first: true,
+            ends: BODY_ENDS,
             call: None,
             thinking: false,
             reasoning_ended: false,
@@ -157,11 +198,17 @@ impl Reply {
                     return out;
                 }
                 State::Header => {
-                    if let Some(at) = self.held.find(MESSAGE) {
+                    let end = HEADER_ENDS
+                        .iter()
+                        .filter_map(|m| self.held.find(m).map(|at| (at, *m)))
+                        .min();
+                    if let Some((at, marker)) = end {
                         let header = self.held[..at].to_string();
-                        self.held.drain(..at + MESSAGE.len());
-                        self.first = false;
-                        self.open(&header, &mut out);
+                        self.held.drain(..at + marker.len());
+                        if std::mem::replace(&mut self.first, false) && marker != MESSAGE {
+                            self.ends = INKLING_BODY_ENDS;
+                        }
+                        self.open(read_header(&header, marker), &mut out);
                         continue;
                     }
                     // As written (` to=` opens with its space) and past any
@@ -182,11 +229,12 @@ impl Reply {
                     } else {
                         // Text after an `<|end|>` with no header: the model
                         // went on writing — read it as content.
-                        self.open("", &mut out);
+                        self.open(Header::Content, &mut out);
                     }
                 }
                 State::Body(kind) => {
-                    let end = BODY_ENDS
+                    let end = self
+                        .ends
                         .iter()
                         .filter_map(|m| self.held.find(m).map(|at| (at, *m)))
                         .min();
@@ -194,18 +242,18 @@ impl Reply {
                         Some((at, marker)) => {
                             let body = self.held[..at].to_string();
                             // `<|start|>` stays: it opens the next header.
-                            let consumed = if marker == START {
+                            let consumed = if marker == START || marker == MODEL {
                                 at
                             } else {
                                 at + marker.len()
                             };
                             self.held.drain(..consumed);
                             self.write(kind, &body, &mut out);
-                            self.close(kind, matches!(marker, END | EOM), &mut out);
+                            self.close(kind, matches!(marker, END | EOM | END_MESSAGE), &mut out);
                             self.state = State::Header;
                         }
                         None => {
-                            let keep = marker_prefix_len(&self.held);
+                            let keep = marker_prefix_len(&self.held, self.ends);
                             let ready = self.held.len() - keep;
                             let body = self.held[..ready].to_string();
                             self.held.drain(..ready);
@@ -251,10 +299,10 @@ impl Reply {
         out
     }
 
-    /// A header has ended at its `<|message|>`: begin its body.
-    fn open(&mut self, header: &str, out: &mut String) {
+    /// A header has ended, at its `<|message|>` or its like: begin its body.
+    fn open(&mut self, header: Header, out: &mut String) {
         self.fresh = true;
-        let kind = match read_header(header) {
+        let kind = match header {
             Header::Reasoning if self.answered => Body::Unseen,
             Header::Reasoning => {
                 self.reasoning_ended = false;
@@ -341,6 +389,10 @@ impl Reply {
             atem_call(args, &name, out);
             return;
         }
+        if self.ends == INKLING_BODY_ENDS {
+            json_call(args, &name, reply_ended, out);
+            return;
+        }
         let name = serde_json::Value::String(name).to_string();
         let arguments = match serde_json::from_str::<serde_json::Value>(args) {
             Ok(_) => args.to_string(),
@@ -376,8 +428,16 @@ enum Header {
 /// Read one header — everything between the previous body's end and
 /// `<|message|>`: an optional `<|start|>ROLE`, a recipient (` to=…`) in the
 /// role part or after the channel, the channel (the LAST `<|channel|>`, past a
-/// stray `<|channel|>commentary`), an optional `<|constrain|>TYPE`.
-fn read_header(header: &str) -> Header {
+/// stray `<|channel|>commentary`), an optional `<|constrain|>TYPE`. An Inkling
+/// header says what it is with the marker that ended it, and holds a name at
+/// most.
+fn read_header(header: &str, ended_by: &str) -> Header {
+    match ended_by {
+        THINKING => return Header::Reasoning,
+        TEXT => return Header::Content,
+        INVOKE => return Header::Call(header.trim().trim_start_matches(MODEL).trim().to_string()),
+        _ => {}
+    }
     if let Some(after) = header.strip_prefix(START) {
         let role_end = after
             .find(|c: char| c.is_whitespace() || c == '<')
@@ -420,6 +480,45 @@ fn read_header(header: &str) -> Header {
         Header::Reasoning
     } else {
         Header::Content
+    }
+}
+
+/// Inkling's call, `{"name":"get_weather","args":{…}}`, rewritten as Hermes' into
+/// `out`. `named` is the header's, for a body that gives none. A call the reply
+/// was cut off inside (`reply_ended`) is left as open as it was, like a harmony
+/// one ([`Reply::write_call`]).
+fn json_call(body: &str, named: &str, reply_ended: bool, out: &mut String) {
+    use serde_json::{Map, Value};
+    const ARGS: &str = "\"args\":";
+    let quoted = |s: &str| Value::String(s.to_string()).to_string();
+    let call = |name: &str, arguments: &str| {
+        format!(
+            "<tool_call>\n{{\"name\": {}, \"arguments\": {arguments}",
+            quoted(name)
+        )
+    };
+    if let Ok(whole) = serde_json::from_str::<Map<String, Value>>(body) {
+        let name = whole.get("name").and_then(Value::as_str).unwrap_or(named);
+        let arguments = whole
+            .get("args")
+            .map_or_else(|| "{}".to_string(), Value::to_string);
+        out.push_str(&call(name, &arguments));
+        out.push_str("}\n</tool_call>");
+        return;
+    }
+    let (head, arguments) = body.split_once(ARGS).unwrap_or((body, ""));
+    let name = head
+        .split_once("\"name\":")
+        .and_then(|(_, rest)| rest.trim_start().strip_prefix('"')?.split_once('"'))
+        .map_or(named, |(name, _)| name);
+    let arguments = arguments.trim();
+    if !reply_ended {
+        out.push_str(&call(name, &quoted(arguments)));
+        out.push_str("}\n</tool_call>");
+    } else if arguments.is_empty() {
+        out.push_str(&call(name, "{"));
+    } else {
+        out.push_str(&call(name, arguments));
     }
 }
 
@@ -521,14 +620,15 @@ fn unescaped(name: &str) -> String {
         .replace("&amp;", "&")
 }
 
-/// How much of `text`'s end may be the start of a marker that ends a body.
-fn marker_prefix_len(text: &str) -> usize {
-    let longest = BODY_ENDS.iter().map(|m| m.len()).max().unwrap_or(0);
+/// How much of `text`'s end may be the start of one of the markers that end a
+/// body, `ends`.
+fn marker_prefix_len(text: &str, ends: &[&str]) -> usize {
+    let longest = ends.iter().map(|m| m.len()).max().unwrap_or(0);
     (1..longest.min(text.len() + 1))
         .rev()
         .find(|&k| {
             let at = text.len() - k;
-            text.is_char_boundary(at) && BODY_ENDS.iter().any(|m| m.starts_with(&text[at..]))
+            text.is_char_boundary(at) && ends.iter().any(|m| m.starts_with(&text[at..]))
         })
         .unwrap_or(0)
 }
@@ -780,6 +880,82 @@ mod tests {
         assert_eq!(
             both_ways("<|channel|>commentary to=browser.search<|message|>{\"q\":1}"),
             ""
+        );
+    }
+
+    /// Inkling opens every message itself, its first too, and names its kind
+    /// with the marker its header ends on.
+    #[test]
+    fn inkling_opens_its_own_turn() {
+        assert_eq!(
+            both_ways(
+                "<|message_model|><|content_thinking|>The user greets.<|end_message|>\
+                 <|message_model|><|content_text|>Hello!<|end_message|>"
+            ),
+            "<think>The user greets.</think>\n\nHello!"
+        );
+        assert_eq!(
+            both_ways(
+                "<|message_model|><|content_text|>Hi.<|end_message|><|content_model_end_sampling|>"
+            ),
+            "Hi."
+        );
+        assert_eq!(
+            both_ways("<|message_model|><|content_thinking|>Still thinking"),
+            "<think>Still thinking"
+        );
+        // Cut between the two, in the next header.
+        assert_eq!(
+            both_ways("<|message_model|><|content_thinking|>A.<|end_message|><|message_mo"),
+            "<think>A.</think>"
+        );
+        // An answer in two messages, and one that quotes another family's marker.
+        assert_eq!(
+            both_ways(
+                "<|message_model|><|content_text|>One <|end|> two.<|end_message|>\
+                 <|message_model|><|content_text|>Three."
+            ),
+            "One <|end|> two.\n\nThree."
+        );
+    }
+
+    /// Its calls carry their name twice, and the JSON's is the one that counts.
+    #[test]
+    fn inkling_calls_become_hermes_calls() {
+        let call =
+            |body: &str| format!("<|message_model|>get_weather<|content_invoke_tool_json|>{body}");
+        let one = r#"{"name":"get_weather","args":{"city":"Paris","days":3}}"#;
+        let hermes = "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": \
+                      {\"city\":\"Paris\",\"days\":3}}\n</tool_call>";
+        assert_eq!(
+            both_ways(&format!(
+                "<|message_model|><|content_thinking|>Look.<|end_message|>{}<|end_message|>{}<|end_message|>",
+                call(one),
+                call(one)
+            )),
+            format!("<think>Look.</think>\n\n{hermes}{hermes}")
+        );
+        // The turn ended on its stop token, which never reaches the text.
+        assert_eq!(both_ways(&call(one)), hermes);
+        assert_eq!(
+            both_ways(
+                "<|message_model|><|content_invoke_tool_json|>{\"name\":\"now\",\"args\":{}}"
+            ),
+            "<tool_call>\n{\"name\": \"now\", \"arguments\": {}}\n</tool_call>"
+        );
+        // Cut inside its arguments, and before them.
+        assert_eq!(
+            both_ways(&call(r#"{"name":"get_weather","args":{"city":"Par"#)),
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\":\"Par"
+        );
+        assert_eq!(
+            both_ways(&call(r#"{"na"#)),
+            "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {"
+        );
+        // Closed by its marker but not JSON: a call all the same.
+        assert_eq!(
+            both_ways(&call(r#"{"name":"run","args":ls -la<|end_message|>"#)),
+            "<tool_call>\n{\"name\": \"run\", \"arguments\": \"ls -la\"}\n</tool_call>"
         );
     }
 }

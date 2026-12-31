@@ -226,6 +226,7 @@ fn test_moe_forward_single_expert() {
         selection_bias: None,
         router_bias: None,
         expert_biases: None,
+        gate_up_scales: None,
         beside: None,
     };
 
@@ -271,6 +272,7 @@ fn test_moe_forward_multi_expert() {
         selection_bias: None,
         router_bias: None,
         expert_biases: None,
+        gate_up_scales: None,
         beside: None,
     };
 
@@ -326,6 +328,7 @@ fn test_shared_expert_integration() {
         selection_bias: None,
         router_bias: None,
         expert_biases: None,
+        gate_up_scales: None,
         beside: None,
     };
 
@@ -352,6 +355,7 @@ fn test_shared_expert_integration() {
         selection_bias: None,
         router_bias: None,
         expert_biases: None,
+        gate_up_scales: None,
         beside: None,
     };
 
@@ -774,6 +778,7 @@ fn the_batched_moe_forward_is_bit_identical_to_routing_token_by_token() {
                     selection_bias: None,
                     router_bias: None,
                     expert_biases: None,
+                    gate_up_scales: None,
                     beside: None,
                 };
                 // A prompt-sized batch, a single decode token, and two sequences.
@@ -877,6 +882,7 @@ fn one_region_experts_are_bit_identical_to_one_at_a_time() {
                     selection_bias: None,
                     router_bias: None,
                     expert_biases: None,
+                    gate_up_scales: None,
                     beside: None,
                 };
                 for tokens in [1usize, 3, 8, 37, 100] {
@@ -1781,6 +1787,7 @@ fn a_llama4_expert_is_weighted_on_its_input() {
             selection_bias: None,
             router_bias: None,
             expert_biases: None,
+            gate_up_scales: None,
             beside: None,
         };
         let llama4 = moe(MoeRoutingConfig {
@@ -1909,6 +1916,7 @@ fn a_prompts_processor_experts_go_to_the_card_only_where_it_can_take_them() {
         selection_bias: None,
         router_bias: None,
         expert_biases: None,
+        gate_up_scales: None,
         beside: None,
     };
     let llama4 = MoeRoutingConfig {
@@ -2059,6 +2067,7 @@ fn a_card_segment_keeping_its_experts_in_ram_works_on_the_processor_for_them() {
         selection_bias: None,
         router_bias: None,
         expert_biases: None,
+        gate_up_scales: None,
         beside: None,
     };
     let mut model = make_test_split_model(2, hidden);
@@ -2141,6 +2150,7 @@ fn gelu_moe(
         selection_bias: None,
         router_bias: None,
         expert_biases: None,
+        gate_up_scales: None,
         beside: None,
     }
 }

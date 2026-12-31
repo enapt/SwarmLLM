@@ -135,10 +135,12 @@ pub fn from_anthropic(thinking: Option<&Value>) -> Option<TemplateVars> {
 /// before a global, so `{"namespace": 1}` would fail every template that
 /// calls `namespace()` (security review of #391).
 ///
-/// A template that takes an effort and has no switch (gpt-oss, Muse Glimmer)
-/// is asked for its least where the caller asked for none or `"minimal"`: left
-/// out, `"none"` was read as the template's own default — Muse's is its MOST —
-/// and `"minimal"`, a word Muse does not know, fails its whole render.
+/// A template that takes an effort and has no switch (gpt-oss, Muse Glimmer,
+/// Inkling 2) is asked for its least where the caller asked for none or
+/// `"minimal"`: left out, `"none"` was read as the template's own default —
+/// Muse's is its MOST — and `"minimal"`, a word Muse does not know, fails its
+/// whole render. Its least is the caller's own word where the template names it
+/// (Inkling's `{"none": 0.0, "minimal": 0.1, …}`), `"low"` otherwise.
 pub(super) fn for_render(
     vars: &TemplateVars,
     template: &str,
@@ -153,12 +155,14 @@ pub(super) fn for_render(
         .collect();
     let takes = ThinkingControl::of(template);
     if takes.effort && !takes.switch {
-        let least = match theirs.get(REASONING_EFFORT) {
-            Some(effort) => effort == "minimal",
-            None => theirs.get(ENABLE_THINKING) == Some(&Value::Bool(false)),
+        let asked = match theirs.get(REASONING_EFFORT) {
+            Some(effort) => (effort == "minimal").then_some("minimal"),
+            None => (theirs.get(ENABLE_THINKING) == Some(&Value::Bool(false))).then_some("none"),
         };
-        if least {
-            theirs.insert(REASONING_EFFORT.into(), "low".into());
+        if let Some(asked) = asked {
+            let named = template.contains(&format!("\"{asked}\""));
+            let least = if named { asked } else { "low" };
+            theirs.insert(REASONING_EFFORT.into(), least.into());
         }
     }
     (!theirs.is_empty()).then(|| minijinja::Value::from_serialize(&theirs))
