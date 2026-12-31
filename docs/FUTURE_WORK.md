@@ -48,7 +48,7 @@ and a model-independent speed lever every night that reaches processors and the 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
 - **Owed from v0.3.370, first**: on somebody else's computer, a mixture beside a card (#366 (5): `a bank's step timed both ways`), a long question beside one (#829) and a chat's next turn (#830).
-- **Owed from v0.3.369**: the long question to Australia once that card is free (#816); #827 on a Windows computer short of memory; a mixture
+- **Owed from v0.3.369**: #827 on a Windows computer short of memory; a mixture
   beside a card on Linux (#663's log line, #824's `registered_mb`).
 - **Owed from v0.3.367/.368**: #809 (a split's part back on the card), #808 (`near_sat_out`), #642 (3) (a part upload's loss).
 - **Owed from v0.3.366**: a Mac or another ARM computer timed (#459, #424), #790's "saved prompts given back" in a log.
@@ -2519,7 +2519,8 @@ the weight read (7B: 13.6 ms of kernels, ~82% of bandwidth).
 **Next:** (5)(f): gpt-oss in banks shipped 12-31 (25.7 to 56.4 tok/s); its 13 MB experts answered by every core but one
 for the owner's own replies since 12-31 (four before: 14% more in the mean, 7% on a cool laptop, `answer_threads`, `threads_beside_a_step`); left: that on a computer with more cores or slower ones among them. (5)(h) counted 12-31, not a lever: beside a processor BY LAYER
 checks of 2-16 words pay (Qwen3 14B 11-29% less time than their words one by one, Gemma 4 12B 19%), in a bank under the slots' cap they cost 2-4% (`n1231/wide.py`). (5)(C)(a): price a banked placement from its hit rate once a peer's banked decode is measured (planner now
-prices it as the by-layer share, ~1.3x slow). Item 2: measure a split card share at P0 vs P3 before building a
+prices it as the by-layer share, ~1.3x slow); a peer that serves a split's part could not tell of its banks before 12-31 (`WorkerMsg::ExpertBanks`), so
+read `resident.expert_banks` once it runs a release with that. Item 2: measure a split card share at P0 vs P3 before building a
 keep-awake kernel (a split that cannot guess runs the card at 435 MHz, 6.6 vs 15.4 tok/s). Item 3: capture the split's
 guess forward as a graph. Across computers: (a) a tree of the head's guesses, (c) choose stand-in vs drafter by kept
 per round.
@@ -4606,7 +4607,9 @@ a step 31 / 29 ms without the move, 8 / 8 with it, one 1.1 s load. **Next:** the
   `SWARMLLM_EXPERT_SLOTS` 40 / 30 / 40 says what a copy costs now. Not a lever either way: which expert to drop. On the recorded trace
   (`examples/expert_locality.py`'s, 40 slots) decayed frequency saves 4% of LRU's misses, 8% at 24 slots; a rule that knew the future 47%.
   At 7,000 MB the slots fall under the threshold and it places
-  by layer, as before. Not seen on Australia's computer yet.
+  by layer, as before. Read on Australia's computer 2026-12-31 (v0.3.370, `[4..30)`, 11,946 MB free at the load): `card_layers` 13 of 26, which is what
+  13 whole layers read as and what a bank of half the experts does too, and no bank told of: a worker told of one only at the end of a reply it WROTE, and a
+  split's part writes none. Fixed 12-31 (`WorkerMsg::ExpertBanks`); which of the two it is shows once that computer runs a release with it.
 - Left: a far computer that two shapes use in turn reloads at each switch (2.4 s on the 7B); their union would serve
   both as views, but `view_of` refuses Gemma 4 E2B/E4B.
 - A/B `SWARMLLM_PROCESSOR_RUN_FIRST=0`, `SWARMLLM_REPLACEMENT_KEEPS_CARD=0`,
@@ -5115,14 +5118,11 @@ ask for".
 **Left:** `ModelProcessPool::weigh_peer_prompt` answers "fits" where no worker runs, having weighed the load and never the conversation
 (`peer_load_refusal`): weigh the prompt over the placement that load would make. The prompt's length is a peer's word, so a security review goes with it.
 **Not explained:** 110-140 MB more are gone after that card's load than the helper's file weighs.
-**Read on the real line, v0.3.369 at both ends (2026-12-30, 03:49Z):** Gemma 4 26B, layers 4-29 on the 12 GB card in Australia, four questions of ~4,450
-tokens, a size it refused on v0.3.367 and v0.3.368: all accepted and answered, the helper attached. First word 40.5 s (the load in it), then 15.0, 14.6 and 14.6 s.
-**That is slow, and why is open.** The card had 5,446 MB free when the model loaded, where it had 12,038 to 12,040 on v0.3.368 (10,355 once), so every layer's
-experts stayed in the machine's memory (`card_layers` 0, 11 to 14 before) and a piece of 512 positions took 1.3 s there instead of 0.6. About 1 s of it does not
-depend on the piece's length. The other ~6.5 GB stay taken with no model of ours loaded there (5,567 MB free at 03:56Z), and an update is not what took them:
-v0.3.368 on Linux, a model on its card, updated itself to v0.3.369 and the card was back at 587 MiB as it restarted (2,840 before). Most likely a program of
-that computer's owner. Next: time it again when `gpu_vram_available_mb` there is back near 12,000.
-Not read yet: a question of 5,600 tokens.
+**Read on the real line (Gemma 4 26B, layers 4-29 on the 12 GB card in Australia, questions of ~4,450 tokens, a size it refused on v0.3.367 and .368):**
+all accepted and answered, the helper attached. v0.3.369, 2026-12-30, another program of that computer holding 6.5 GB of the card: 14.6-15.0 s to the
+first word (no expert on the card, 7.4 s a piece there). v0.3.370, 2026-12-31, the card free (11,946 MB at the load, 13 layers' experts on it): **5.4-6.0 s**,
+1.8-2.1 s a piece; 5,300-5,800 tokens 5.9-6.5 s. The first question after a load took 36 s, the load in it. Both the card's room and the release changed between the
+two reads (#829 is in .370), so neither is shown to be the whole of it (`n1231/realline`, `realline56`).
 
 #### #810 — A model held here as two runs with a gap between them never moves onto the card
 `P3` · worker memory / splits · **OPEN** — 2026-12-29 · found reading #809; related: #461, #571, #809

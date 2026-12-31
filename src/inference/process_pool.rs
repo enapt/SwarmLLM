@@ -1903,9 +1903,10 @@ struct WorkerHandle {
     /// later range growth placed partly on the processor (#265); 0 for a worker
     /// on one device. Released with the worker.
     host_share_mb: AtomicU64,
-    /// Its expert banks' totals as its last reply reported them (#366 (5)),
-    /// for `/v1/status`; `None` before one, or where its model keeps none.
-    expert_bank: std::sync::Mutex<Option<crate::inference::worker_ipc::ExpertBankTotals>>,
+    /// Its expert banks' totals as its last reply, or the last conversation it
+    /// served in forwards, reported them (#366 (5)), for `/v1/status` and for
+    /// peers; `None` before one, or where its model keeps none.
+    expert_bank: Arc<std::sync::Mutex<Option<crate::inference::worker_ipc::ExpertBankTotals>>>,
     /// The longest conversation the model this worker holds whole admits, as
     /// the worker last reported it (`WorkerMsg::ContextFits`); 0 = no figure.
     /// Written by the reader actor, read by [`ModelProcessPool::context_fits`].
@@ -2160,6 +2161,7 @@ fn worker_msg_request_id(msg: &WorkerMsg) -> Option<Uuid> {
         | WorkerMsg::ModelLoadTimed { .. }
         | WorkerMsg::ContextFits { .. }
         | WorkerMsg::CardBeside { .. }
+        | WorkerMsg::ExpertBanks(_)
         // Read by the spawn before the reader starts, or answered to a
         // growth's question by the reader (`card_free_asked`).
         | WorkerMsg::CardFree { .. }
@@ -2332,6 +2334,8 @@ struct SideBand {
     card_beside: Arc<CardBeside>,
     /// This worker's `WorkerHandle::card_free_asked`.
     card_free_asked: CardFreeAsked,
+    /// This worker's `WorkerHandle::expert_bank`.
+    expert_bank: Arc<std::sync::Mutex<Option<crate::inference::worker_ipc::ExpertBankTotals>>>,
     /// This worker's `WorkerHandle::asked_to_load`, set on a reported load.
     asked_to_load: Arc<AtomicBool>,
     /// This worker's `WorkerHandle::has_loaded`, set on a reported load.
@@ -2387,6 +2391,7 @@ async fn reader_actor(
         context_fits,
         card_beside,
         card_free_asked,
+        expert_bank,
         asked_to_load,
         has_loaded,
         daemon_stopping,
@@ -2516,6 +2521,14 @@ async fn reader_actor(
                     if let Some(answer) = asked {
                         let _ = answer.send(reusable_bytes);
                     }
+                    continue;
+                }
+                // What its expert banks did, after a conversation it served in
+                // forwards (#366 (5)).
+                if let WorkerMsg::ExpertBanks(totals) = msg {
+                    *expert_bank
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(totals);
                     continue;
                 }
                 // What its guessers keep on the card, and the head it would
@@ -16688,6 +16701,8 @@ impl ModelProcessPool {
         command.env(crate::inference::worker_ipc::DAEMON_READS_CARD_BESIDE, "1");
         // ...and its card steps that stalled (#146 (4)).
         command.env(crate::inference::worker_ipc::DAEMON_READS_CARD_STALL, "1");
+        // ...and what a split's part did with its expert banks (#366 (5)).
+        command.env(crate::inference::worker_ipc::DAEMON_READS_EXPERT_BANKS, "1");
         // The pace it starts at (#440 step 4): a worker spawned while the
         // computer is hot is paced from its first step.
         let pace_at_spawn = self.pace_permille.load(Ordering::Acquire);
@@ -16835,6 +16850,7 @@ impl ModelProcessPool {
         let context_fits = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let card_beside = Arc::new(CardBeside::default());
         let card_free_asked: CardFreeAsked = Arc::default();
+        let expert_bank = Arc::default();
         let asked_to_load = Arc::new(AtomicBool::new(false));
         let has_loaded = Arc::new(AtomicBool::new(false));
         let reader_handle = tokio::spawn(reader_actor(
@@ -16851,6 +16867,7 @@ impl ModelProcessPool {
                 context_fits: context_fits.clone(),
                 card_beside: card_beside.clone(),
                 card_free_asked: card_free_asked.clone(),
+                expert_bank: Arc::clone(&expert_bank),
                 asked_to_load: asked_to_load.clone(),
                 has_loaded: has_loaded.clone(),
                 daemon_stopping: self.daemon_stopping.get().cloned(),
@@ -16885,7 +16902,7 @@ impl ModelProcessPool {
             charged_segments: std::sync::Mutex::new(Vec::new()),
             charged_against_ram: charge.against_ram,
             host_share_mb: AtomicU64::new(charge.host_share_mb),
-            expert_bank: std::sync::Mutex::new(None),
+            expert_bank,
             gpu_estimate_mb,
             // Only a split is worth recording; a worker wholly on the card
             // says so through `placed_on_cpu_because: None` alone.
@@ -26993,6 +27010,7 @@ mod tests {
                 context_fits: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 card_beside: Arc::new(CardBeside::default()),
                 card_free_asked: Arc::default(),
+                expert_bank: Arc::default(),
                 asked_to_load: asked_to_load.clone(),
                 has_loaded: has_loaded.clone(),
                 daemon_stopping: None,
@@ -27119,7 +27137,7 @@ mod tests {
             placed_on_cpu_because,
             charged_against_ram,
             host_share_mb: AtomicU64::new(0),
-            expert_bank: std::sync::Mutex::new(None),
+            expert_bank: Arc::default(),
             gpu_estimate_mb: 0,
             card_split,
             split_by_the_load: None,
@@ -28980,6 +28998,7 @@ mod tests {
                 context_fits: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 card_beside: card_beside.clone(),
                 card_free_asked: Arc::default(),
+                expert_bank: Arc::default(),
                 asked_to_load: Arc::new(AtomicBool::new(false)),
                 has_loaded: Arc::new(AtomicBool::new(false)),
                 daemon_stopping: None,
@@ -29020,6 +29039,57 @@ mod tests {
             Some(swarmllm_types::BlockDrafterState::Attached),
             "and the word on what guesses where a split ends"
         );
+        reader.abort();
+        let _ = std::fs::remove_file(&name);
+    }
+
+    /// A worker that serves a split's part writes no reply, so it tells of its
+    /// expert banks when a conversation ends: the reader keeps the figures
+    /// where peers and `/v1/status` read a reply's (#366 (5)).
+    #[tokio::test]
+    async fn banks_told_of_without_a_reply_reach_the_workers_figures() {
+        let (name, daemon_end, mut worker_end) = test_socket_pair().await;
+        let (read_half, _write_half) = split_ipc(daemon_end);
+        let p = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-expert-banks-read"));
+        let expert_bank: Arc<
+            std::sync::Mutex<Option<crate::inference::worker_ipc::ExpertBankTotals>>,
+        > = Arc::default();
+        let reader = tokio::spawn(reader_actor(
+            read_half,
+            Arc::new(DashMap::new()),
+            Arc::new(AtomicBool::new(false)),
+            ModelId("banked".into()),
+            SideBand {
+                prefix_manifest_tx: None,
+                prefix_probe_tx: None,
+                progress_tx: None,
+                slow_card: p.slow_card.clone(),
+                load_rate: p.load_rate.clone(),
+                context_fits: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+                card_beside: Arc::new(CardBeside::default()),
+                card_free_asked: Arc::default(),
+                expert_bank: Arc::clone(&expert_bank),
+                asked_to_load: Arc::new(AtomicBool::new(false)),
+                has_loaded: Arc::new(AtomicBool::new(false)),
+                daemon_stopping: None,
+            },
+        ));
+        let told = crate::inference::worker_ipc::ExpertBankTotals {
+            banked_layers: 26,
+            slots: 64,
+            found: 910,
+            copied: 80,
+            read_in_place: 10,
+            ..Default::default()
+        };
+        send_worker(&mut worker_end, &WorkerMsg::ExpertBanks(told), &[])
+            .await
+            .expect("send");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while expert_bank.lock().unwrap().is_none() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(*expert_bank.lock().unwrap(), Some(told));
         reader.abort();
         let _ = std::fs::remove_file(&name);
     }
@@ -29114,6 +29184,7 @@ mod tests {
                 context_fits: Arc::new(std::sync::atomic::AtomicU32::new(0)),
                 card_beside: card_beside.clone(),
                 card_free_asked: card_free_asked.clone(),
+                expert_bank: Arc::default(),
                 asked_to_load: Arc::new(AtomicBool::new(false)),
                 has_loaded: Arc::new(AtomicBool::new(false)),
                 daemon_stopping: None,

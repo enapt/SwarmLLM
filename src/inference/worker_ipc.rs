@@ -245,6 +245,20 @@ pub(crate) const DAEMON_READS_CARD_BESIDE: &str = "SWARMLLM_DAEMON_READS_CARD_BE
 /// [`DAEMON_READS_LOAD_TIMING`].
 pub(crate) const DAEMON_READS_CARD_STALL: &str = "SWARMLLM_DAEMON_READS_CARD_STALL";
 
+/// Set by the daemon in every worker's environment: this daemon decodes
+/// `WorkerMsg::ExpertBanks` (#366 (5)). Gated like
+/// [`DAEMON_READS_LOAD_TIMING`].
+pub(crate) const DAEMON_READS_EXPERT_BANKS: &str = "SWARMLLM_DAEMON_READS_EXPERT_BANKS";
+
+/// Whether the daemon that spawned this worker reads
+/// `WorkerMsg::ExpertBanks`. Read once, where a conversation ends.
+pub(crate) fn daemon_reads_expert_banks() -> bool {
+    static READS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READS.get_or_init(|| {
+        daemon_reads_card_probe(std::env::var_os(DAEMON_READS_EXPERT_BANKS).as_deref())
+    })
+}
+
 /// Whether the daemon that spawned this worker reads
 /// `WorkerMsg::PromptRoomWanted`. Read once, where a refusal is sent.
 pub(crate) fn daemon_reads_prompt_room() -> bool {
@@ -526,6 +540,16 @@ pub enum WorkerMsg {
         #[serde(default)]
         lent_bytes: u64,
     },
+    /// What this worker's expert banks have done since its model loaded, told
+    /// when a conversation it served in FORWARDS is over (#366 (5)). A reply
+    /// written here carries the same figures in its [`Self::GenerateDone`], but
+    /// a worker serving a split's part writes none, so a peer's banks could
+    /// never be read: Australia's 12 GB card served Gemma 4 26B's layers 4-29
+    /// for seven long questions and told of no bank (2026-12-31).
+    ///
+    /// ⚠ Sent only when the daemon said it reads it
+    /// ([`DAEMON_READS_EXPERT_BANKS`]) — see `CardAllocationProbe`.
+    ExpertBanks(ExpertBankTotals),
     /// Error for a specific request.
     ///
     /// `fatal` marks a failure that corrupted or exhausted the worker's device
@@ -1520,6 +1544,7 @@ enum WorkerMsgTag {
     CardFree,
     PromptRoomWanted,
     CardBeside,
+    ExpertBanks,
     Error,
     PrefixManifestUpdate,
     PrefixFetchProbe,
@@ -1905,6 +1930,7 @@ mod tests {
                 WorkerMsg::CardFree { .. } => WorkerMsgTag::CardFree,
                 WorkerMsg::PromptRoomWanted { .. } => WorkerMsgTag::PromptRoomWanted,
                 WorkerMsg::CardBeside { .. } => WorkerMsgTag::CardBeside,
+                WorkerMsg::ExpertBanks(_) => WorkerMsgTag::ExpertBanks,
                 WorkerMsg::Error { .. } => WorkerMsgTag::Error,
                 WorkerMsg::PrefixManifestUpdate { .. } => WorkerMsgTag::PrefixManifestUpdate,
                 WorkerMsg::PrefixFetchProbe { .. } => WorkerMsgTag::PrefixFetchProbe,
@@ -1948,6 +1974,15 @@ mod tests {
                 end_guesser: Some(swarmllm_types::BlockDrafterState::NotHeld),
                 lent_bytes: 358 << 20,
             },
+            WorkerMsg::ExpertBanks(ExpertBankTotals {
+                banked_layers: 26,
+                slots: 64,
+                found: 910,
+                copied: 80,
+                read_in_place: 10,
+                prompt_from_slots: 5,
+                prompt_from_host: 7,
+            }),
             WorkerMsg::Drafted {
                 request_id: Uuid::nil(),
                 tokens: vec![],

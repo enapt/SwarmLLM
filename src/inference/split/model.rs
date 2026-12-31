@@ -827,7 +827,7 @@ impl SplitModel {
     }
 
     /// Does a layer of this segment keep an expert bank (#366 (5))?
-    fn keeps_expert_banks(&self) -> bool {
+    pub(crate) fn keeps_expert_banks(&self) -> bool {
         self.layers
             .iter()
             .any(|l| matches!(l.ffn(), super::FfnVariant::MoE(m) if m.bank.is_some()))

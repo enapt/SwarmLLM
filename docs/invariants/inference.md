@@ -5190,6 +5190,12 @@ forward of at most `BANK_MOST_TOKENS` = 8 (= `cuda_graph::MAX_POSITIONS`, const
 assert); a wider forward leaves its slots as they are. A model that keeps banks
 is not "entirely on the card" (`SplitModel::runs_entirely_on_card`).
 
+**A split's part tells of its banks when a conversation ends (2026-12-31).** The totals went to the daemon in `GenerateDone` alone, at the end of a
+reply the worker wrote. A worker serving a split's part writes none, so no peer ever told of a bank (`ResidentModelLayers::expert_banks`), the figure
+the planner's price of a banked peer waits for. `model_worker::tell_of_expert_banks` sends them (`WorkerMsg::ExpertBanks`, only to a daemon that reads it)
+once a conversation whose cache lived there is released or kept: a copy back from the card, so never per forward. Test
+`banks_told_of_without_a_reply_reach_the_workers_figures`.
+
 **A wider forward stacks its picks from the bank.** Offered a prompt card, a
 banked layer's forward of 9 tokens or more (`ExpertBank::card_for`) builds a
 COMPACT stack of only the experts its tokens picked (`ExpertBank::stack_for_prompt`,

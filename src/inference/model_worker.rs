@@ -12842,6 +12842,28 @@ fn expert_bank_report(
     })
 }
 
+/// Tell the daemon what the expert banks here did, a conversation served in
+/// forwards being over (`WorkerMsg::ExpertBanks`): the widest range that keeps
+/// any speaks for the worker. A copy back from the card, so never per forward.
+async fn tell_of_expert_banks(
+    writer: &mut IpcWriter,
+    models: &HashMap<(usize, usize, usize, usize), SplitModel>,
+) {
+    if !crate::inference::worker_ipc::daemon_reads_expert_banks() {
+        return;
+    }
+    let widest = models
+        .iter()
+        .filter(|(_, model)| model.keeps_expert_banks())
+        .max_by_key(|((first, end, ..), _)| end.saturating_sub(*first));
+    let Some(totals) = widest.and_then(|(_, model)| expert_bank_report(model)) else {
+        return;
+    };
+    if let Err(e) = send_worker(writer, &WorkerMsg::ExpertBanks(totals), &[]).await {
+        tracing::debug!(error = %e, "model-worker: could not report its expert banks");
+    }
+}
+
 /// The least a reply's reserve leaves for a speculative round to write past
 /// the reply before it is truncated back — n-gram drafts
 /// (`--ngram-pred-tokens`, 10 by default) and SWIFT's gamma (4) fit with room.
@@ -20266,6 +20288,7 @@ async fn handle_daemon_msg(
                     freed_mb = (before - after) / (1024 * 1024),
                     "model-worker: released a finished request's KV cache"
                 );
+                tell_of_expert_banks(writer, models).await;
             }
         }
         DaemonMsg::KeepReply(keep) => {
@@ -20276,6 +20299,7 @@ async fn handle_daemon_msg(
             // the reader marks at once, a keep comes in order: a forward
             // queued ahead of it runs first, and the store sees its mark.
             let request_id = keep.request_id;
+            let before = kv_store.occupancy().allocated_bytes;
             let kept = keep_finished_reply(&keep, models, kv_store, prefix_cache);
             far_runs
                 .tables
@@ -20289,6 +20313,9 @@ async fn handle_daemon_msg(
                 send_worker(writer, &WorkerMsg::ReplyKept { request_id, kept }, &[]).await
             {
                 tracing::warn!(%request_id, error = %e, "model-worker: could not answer a reply's keep");
+            }
+            if kv_store.occupancy().allocated_bytes < before {
+                tell_of_expert_banks(writer, models).await;
             }
         }
         DaemonMsg::Unload {
