@@ -291,6 +291,15 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# A Mac's graphics multiply a prompt's rows (`inference::apple_graphics`, off
+# unless asked for). Metal itself, not candle's `metal` feature: that adds a
+# device to every choice and an output pool, where a kernel that did not run hands
+# back the last product. Only the types used are generated.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "block2", "MTLAllocation", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLDevice", "MTLLibrary", "MTLResource", "MTLTypes"] }
+
 # Windows: start an update's replacement process WITHOUT our inheritable handles
 # (update_restart::spawn_without_inherited_handles). std's Command passes every
 # inheritable handle, and on Windows that included the old version's QUIC socket,

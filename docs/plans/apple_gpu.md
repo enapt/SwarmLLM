@@ -59,6 +59,21 @@ runs and is right to 5-8e-3 of the processor's; Q4_K, 3 processor threads agains
 | 64 | 14.9 | 3.3 |
 | 512 | 155.8 | 15.9 |
 
+**Our own layout read in place (2026-12-31, run 52905125419, macOS 15 and 26, the virtual M1's three cores beside its graphics).**
+Q4_K and Q6_K, weights of 8,192 x 3,072, 3,072 x 8,192 and 1,540 x 2,048: every one of the 25 million weights unpacked to the
+processor's very bits; no product wrong. How many times the graphics' time the processor took:
+
+| rows | the two large shapes | the small one |
+|---|---|---|
+| 1 | 0.08-0.14 | 0.04-0.10 |
+| 33 | 0.8-1.3 | 0.3-0.4 |
+| 67 | 1.4-2.2 | 0.6-0.8 |
+| 256 | 2.5-3.3 | 1.1-1.5 |
+| 512 | 2.6-4.1 | 1.4-2.2 |
+
+Weights unpacked to float are as fast as to half (0.85-1.14 of the time) and 50 times nearer the exact product; the copies in and
+out are 4-7% of a 512-row product. This chip has no i8mm, so a newer one's processor is a better match for its graphics.
+
 Good for: does it compile, is it right, does a failure fall back. Not for: speed on a real chip, the two-row instruction
 (an M1 has none), or ggml's own gate (it wants family Apple7). Speed is a Mac owner's figure after a release that has
 the switch off by default.
@@ -68,8 +83,8 @@ the switch off by default.
 1. **Where:** a branch in `layers::QMatMul::forward` / `forward_shared_as`, ahead of the processor's product, for a
    prompt's rows. Not `prompt_card`: that copies the weight, un-interleaving it for each call.
 2. **The weight stays where it is, in the layout the processor's kernels read** (`BlockQ4KR4`, `BlockQ6KR4`), wrapped by
-   Metal without a copy (`newBufferWithBytesNoCopy`: page-aligned, so `Repacked`'s blocks need an aligned allocation on a
-   Mac). Only ggml's dequantize function changes; its tile code stays (`kernels/mul_mm.metal`, simdgroup matrices).
+   Metal without a copy (`newBufferWithBytesNoCopy`: whole pages, so the pages a weight lies in, bound where it starts in the
+   first, as llama.cpp's `ggml_metal_buffer_map` does; no allocation of our own). Only ggml's dequantize function changes; its tile code stays (`kernels/mul_mm.metal`, simdgroup matrices).
    Holding a second plain copy would double a model's memory; giving up the repacked one slows every short check.
 3. **Activations in f32, not half:** ggml casts them to half (`S1 = half`), where a value past 65,504 becomes infinite.
 4. **`objc2-metal` directly**, in a module compiled for macOS alone. candle's `metal` feature adds a crate we do not
@@ -78,23 +93,25 @@ the switch off by default.
 5. **In the model worker only, never the node**: a crash there costs a reply, not the start.
 
 **Metal fails without saying so** (candle #4105: wrong rows for an input at an offset; #3705: an error dropped). So:
-- each weight's dequantize compared with the processor's `Kind::unpack`, bit for bit, on sampled rows at load;
-- each weight multiplied once at 67 rows (past a tile's edge) against the processor's kernel. The same run times both
-  and sets the fewest rows that go to the graphics on THIS Mac;
-- every product: the command buffer's status, a time limit, a scan for values that are not numbers, a few outputs
-  recomputed on the processor, the last row and column among them;
-- one miss: that product is done again on the processor, the graphics are off for the process, and a marker (build,
-  macOS, chip) keeps them off.
+- every product: the command buffer's status, a time limit, and **every row of the answer checked** (2026-12-31, in place of
+  sampled outputs and a comparison at load): a random number `r_c` an output, `s = Σ r_c·w_c` once a weight by the PROCESSOR's
+  own reading of it, then `Σ r_c·y_c = x·s` for each row `y` of a product with `x` (Freivalds 1977; Slalom, ICLR 2019, checks a
+  graphics card's products so). `n + k` multiplications a row beside the product's `n·k`, done as the answer is copied out. A
+  few outputs recomputed, eight say, see one missing tile of 2,048 once in 250 products; this sees it at once;
+- both sides timed on the prompt itself, three products each of a kind (shapes, types, rows to within two), then the faster:
+  the line in rows depends on the chip and the shape, and a model's layers ask for the same few again and again;
+- one miss: that product is done again on the processor and the graphics are off for the process. Before it is on by default,
+  a marker (build, macOS, chip) keeps them off.
 
 ## 4. The order
 
 | # | Step | Stops if |
 |---|---|---|
 | 1 | DONE 2026-12-31 (§ 1): where a prompt's time goes on ARM with the new kernels, 512 and 8K tokens (`SWARMLLM_PROFILE=1`, `prefill_bench`, GitHub's Neoverse N2; then a Mac owner's figures of the released kernels) | products under 40% at 8K: go to attention first |
-| 2 | The module: device, queue, a wait with a limit and its error read; off by default | |
-| 3 | Dequantize for Q4_K and Q6_K, bit-exact test on GitHub's Mac | |
-| 4 | The product, the aligned blocks, the branch | slower than the processor at 512 rows there |
-| 5 | The checks of § 3, with faults planted: a tile left out, a block shifted, a buffer never committed. Metal must switch itself off and the reply equal the processor's | any fault not seen |
+| 2 | BUILT 2026-12-31 (`inference::apple_graphics`): device, queue, a wait with a limit and its error read; off unless `SWARMLLM_APPLE_GRAPHICS=1` | |
+| 3 | DONE 2026-12-31 (§ 2): dequantize for Q4_K and Q6_K, the same bits on GitHub's Mac | |
+| 4 | BUILT 2026-12-31: the product, the branch (`layers::multiplied`) | slower than the processor at 512 rows there |
+| 5 | BUILT 2026-12-31: the checks of § 3, nine faults planted on every system (`apple_graphics::tests`) | any fault not seen |
 | 6 | A release with the switch off; a Mac owner tries it | under 1.2x on a real chip |
 | 7 | A prompt's attention there too | |
 

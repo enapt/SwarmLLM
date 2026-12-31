@@ -1,0 +1,284 @@
+//! An Apple chip's graphics as a multiplier: the device, its queue, our layouts'
+//! kernels (`product.metal`) and a wait that ends. Every command's status and
+//! error are read here; whether an answer is RIGHT is asked in `mod.rs`.
+
+use super::{Fault, Multiplier, Shape};
+use candle_core::quantized::{GgmlDType, QTensor};
+use objc2::rc::{autoreleasepool, Retained};
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::NSString;
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLLibrary, MTLResourceOptions, MTLSize,
+};
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::time::{Duration, Instant};
+
+type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+type Kernel = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+
+/// An Apple Silicon Mac's page.
+const PAGE: usize = 16 * 1024;
+
+/// `product.metal`'s `Shape`.
+#[repr(C)]
+struct Sizes {
+    outputs: u32,
+    inputs: u32,
+    rows: u32,
+    pad: u32,
+}
+
+/// A weight's own memory as the graphics read it: the pages it lies in, and where
+/// in the first of them it starts (llama.cpp's `ggml_metal_buffer_map`). Read
+/// only; dropped before that memory is (`repack::Repacked::beside`).
+pub(crate) struct Laid {
+    pages: Buffer,
+    from: usize,
+    kernel: Kernel,
+}
+// SAFETY: Metal's buffers and pipelines may be used from any thread (Apple,
+// "Metal Programming Guide": only encoders and command buffers may not); this one
+// is only ever read.
+unsafe impl Send for Laid {}
+unsafe impl Sync for Laid {}
+
+pub(crate) struct Metal {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    q4k: Kernel,
+    q6k: Kernel,
+    /// The rows' buffer, then an answer's for each weight of a command, kept from
+    /// one product to the next.
+    kept: Vec<Buffer>,
+}
+// SAFETY: as `Laid`; the queue is documented to be shared between threads, and
+// one product at a time is made (`&mut self`).
+unsafe impl Send for Metal {}
+
+impl Metal {
+    /// `any` takes a device without asking its family: GitHub's virtual Macs call
+    /// themselves Apple5 and have the matrix instructions all the same.
+    pub(crate) fn new(any: bool) -> Result<Self, Fault> {
+        autoreleasepool(|_| {
+            let device = MTLCreateSystemDefaultDevice()
+                .ok_or_else(|| Fault::None("no Metal device".into()))?;
+            if !any && !device.supportsFamily(MTLGPUFamily::Apple7) {
+                return Err(Fault::None(format!(
+                    "{} is older than the M1's",
+                    device.name()
+                )));
+            }
+            let queue = device
+                .newCommandQueue()
+                .ok_or_else(|| Fault::Refused("no command queue".into()))?;
+            let source = NSString::from_str(include_str!("product.metal"));
+            let library = device
+                .newLibraryWithSource_options_error(&source, Some(&MTLCompileOptions::new()))
+                .map_err(|e| {
+                    Fault::Refused(format!(
+                        "the kernels do not compile: {}",
+                        e.localizedDescription()
+                    ))
+                })?;
+            let kernel = |name: &str| {
+                let function = library
+                    .newFunctionWithName(&NSString::from_str(name))
+                    .ok_or_else(|| Fault::Refused(format!("no kernel {name}")))?;
+                device
+                    .newComputePipelineStateWithFunction_error(&function)
+                    .map_err(|e| Fault::Refused(format!("{name}: {}", e.localizedDescription())))
+            };
+            let (q4k, q6k) = (kernel("product_q4k")?, kernel("product_q6k")?);
+            Ok(Self {
+                device,
+                queue,
+                q4k,
+                q6k,
+                kept: Vec::new(),
+            })
+        })
+    }
+
+    pub(crate) fn name(&self) -> String {
+        self.device.name().to_string()
+    }
+
+    /// Buffer `which` of [`Self::kept`], at least `bytes` long.
+    fn keep(&mut self, which: usize, bytes: usize) -> Result<(), Fault> {
+        if self.kept.get(which).is_some_and(|b| b.length() >= bytes) {
+            return Ok(());
+        }
+        let made = self
+            .device
+            .newBufferWithLength_options(bytes, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| Fault::Refused(format!("no buffer of {bytes} bytes")))?;
+        if which < self.kept.len() {
+            self.kept[which] = made;
+        } else {
+            self.kept.push(made);
+        }
+        Ok(())
+    }
+}
+
+impl Multiplier for Metal {
+    type Weight = Laid;
+
+    fn reads(&self, dtype: GgmlDType) -> bool {
+        matches!(dtype, GgmlDType::Q4K | GgmlDType::Q6K)
+    }
+
+    fn weight(&self, q: &QTensor) -> Result<Laid, Fault> {
+        let four = q
+            .four_rows()
+            .ok_or_else(|| Fault::Refused("a weight in the file's layout".into()))?;
+        let kernel = match four.dtype {
+            GgmlDType::Q4K => &self.q4k,
+            GgmlDType::Q6K => &self.q6k,
+            other => return Err(Fault::Refused(format!("no kernel reads {other:?}"))),
+        };
+        let at = four.bytes.as_ptr() as usize;
+        let from = at % PAGE;
+        let bytes = (from + four.bytes.len()).next_multiple_of(PAGE);
+        let first = NonNull::new((at - from) as *mut c_void)
+            .ok_or_else(|| Fault::Refused("an empty weight".into()))?;
+        // SAFETY: whole pages, each holding a part of the weight, so they stay
+        // mapped as long as it lives, and it outlives this buffer
+        // (`repack::Repacked` drops what is beside it first). The kernels only
+        // read, and only the weight's own bytes.
+        let pages = autoreleasepool(|_| unsafe {
+            self.device
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    first,
+                    bytes,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+        });
+        let pages = pages
+            .ok_or_else(|| Fault::Refused(format!("no buffer over a weight of {bytes} bytes")))?;
+        Ok(Laid {
+            pages,
+            from,
+            kernel: kernel.clone(),
+        })
+    }
+
+    fn multiply(
+        &mut self,
+        asked: &[(&Laid, Shape)],
+        lhs: &[f32],
+        limit: Duration,
+    ) -> Result<Vec<&[f32]>, Fault> {
+        self.keep(0, std::mem::size_of_val(lhs))?;
+        for (i, (_, shape)) in asked.iter().enumerate() {
+            if lhs.len() != shape.rows * shape.inputs
+                || shape.inputs % 256 != 0
+                || shape.outputs % 4 != 0
+            {
+                return Err(Fault::Refused(format!(
+                    "{shape:?} of {} numbers",
+                    lhs.len()
+                )));
+            }
+            self.keep(
+                i + 1,
+                shape.rows * shape.outputs * std::mem::size_of::<f32>(),
+            )?;
+        }
+        // SAFETY: the buffer is at least that long and shared, and no command of
+        // ours runs: each was waited for, or was the last ever made.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                lhs.as_ptr(),
+                self.kept[0].contents().as_ptr().cast(),
+                lhs.len(),
+            );
+        }
+        autoreleasepool(|_| {
+            let refused = |what: &str| Fault::Refused(what.to_string());
+            let commands = self
+                .queue
+                .commandBuffer()
+                .ok_or_else(|| refused("no command buffer"))?;
+            let encoder = commands
+                .computeCommandEncoder()
+                .ok_or_else(|| refused("no encoder"))?;
+            for ((weight, shape), answer) in asked.iter().zip(&self.kept[1..]) {
+                let narrow =
+                    |n: usize| u32::try_from(n).map_err(|_| refused("a size past 32 bits"));
+                let sizes = Sizes {
+                    outputs: narrow(shape.outputs)?,
+                    inputs: narrow(shape.inputs)?,
+                    rows: narrow(shape.rows)?,
+                    pad: 0,
+                };
+                encoder.setComputePipelineState(&weight.kernel);
+                // SAFETY: `sizes` is copied by the call; a command buffer keeps
+                // the buffers bound to it until it ends.
+                unsafe {
+                    encoder.setBytes_length_atIndex(
+                        NonNull::from(&sizes).cast(),
+                        std::mem::size_of::<Sizes>(),
+                        0,
+                    );
+                    encoder.setBuffer_offset_atIndex(Some(&weight.pages), weight.from, 1);
+                    encoder.setBuffer_offset_atIndex(Some(&self.kept[0]), 0, 2);
+                    encoder.setBuffer_offset_atIndex(Some(answer), 0, 3);
+                    // A tile of the weight (64 x 32) and one of the rows (32 x 32).
+                    encoder.setThreadgroupMemoryLength_atIndex(
+                        (64 + 32) * 32 * std::mem::size_of::<f32>(),
+                        0,
+                    );
+                }
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width: shape.rows.div_ceil(32),
+                        height: shape.outputs.div_ceil(64),
+                        depth: 1,
+                    },
+                    MTLSize {
+                        width: 128,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+            }
+            encoder.endEncoding();
+            let began = Instant::now();
+            commands.commit();
+            loop {
+                match commands.status() {
+                    MTLCommandBufferStatus::Completed => return Ok(()),
+                    MTLCommandBufferStatus::Error => {
+                        let why = commands
+                            .error()
+                            .map(|e| e.localizedDescription().to_string());
+                        return Err(Fault::Failed(
+                            why.unwrap_or_else(|| "no reason given".into()),
+                        ));
+                    }
+                    _ if began.elapsed() > limit => return Err(Fault::TooLong(limit)),
+                    _ if began.elapsed() < Duration::from_micros(100) => std::hint::spin_loop(),
+                    _ => std::thread::sleep(Duration::from_micros(20)),
+                }
+            }
+        })?;
+        Ok(asked
+            .iter()
+            .zip(&self.kept[1..])
+            // SAFETY: the command ended, so nothing writes the buffer until the
+            // next product, which the borrow of `self` keeps off; it is at least
+            // that long, and any bytes are floats.
+            .map(|((_, shape), answer)| unsafe {
+                std::slice::from_raw_parts(
+                    answer.contents().as_ptr() as *const f32,
+                    shape.rows * shape.outputs,
+                )
+            })
+            .collect())
+    }
+}

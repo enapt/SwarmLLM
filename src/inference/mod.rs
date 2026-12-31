@@ -1,5 +1,8 @@
 pub mod allreduce;
 pub mod attn_kernel;
+// A Mac's alone, but its decisions and checks are tested on every system.
+#[cfg(any(test, target_os = "macos"))]
+pub mod apple_graphics;
 pub(crate) mod attn_rows;
 pub(crate) mod attn_softmax;
 pub(crate) mod cancel;

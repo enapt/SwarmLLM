@@ -1,0 +1,412 @@
+use super::*;
+use candle_core::quantized::repack::Kind;
+use candle_core::Module;
+
+/// What a chip does wrong, each of them something Metal can do without a word.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Plant {
+    Nothing,
+    /// One threadgroup's tile, 32 rows by 64 outputs, keeps what was there.
+    ATileLeftOut,
+    /// One tile of the outputs' last, narrower column.
+    TheLastTileLeftOut,
+    /// The weight read one block of 256 further on.
+    ABlockShifted,
+    /// The command never ran: an earlier product, or whatever was there.
+    NeverRan,
+    /// Two rows of the answer changed places (candle #4105's wrong rows).
+    TwoRowsSwapped,
+    /// One output is no number, or infinite.
+    NotANumber,
+    Infinite,
+    /// Metal said so.
+    SaidSo,
+    /// It had not ended in time.
+    NoEnd,
+}
+
+/// Graphics of plain arithmetic, wrong in the way it is told to be.
+struct Fake {
+    plant: Plant,
+    kept: Vec<Vec<f32>>,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Multiplier for Fake {
+    type Weight = Vec<f32>;
+
+    fn reads(&self, dtype: GgmlDType) -> bool {
+        matches!(dtype, GgmlDType::Q4K | GgmlDType::Q6K)
+    }
+
+    fn weight(&self, q: &QTensor) -> Result<Vec<f32>, Fault> {
+        let floats = q
+            .dequantize(&Device::Cpu)
+            .and_then(|t| t.flatten_all()?.to_vec1());
+        floats.map_err(|e| Fault::Refused(e.to_string()))
+    }
+
+    fn multiply(
+        &mut self,
+        asked: &[(&Vec<f32>, Shape)],
+        lhs: &[f32],
+        limit: Duration,
+    ) -> Result<Vec<&[f32]>, Fault> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
+        if self.plant == Plant::SaidSo {
+            return Err(Fault::Failed("Caused GPU Hang Error".into()));
+        }
+        if self.plant == Plant::NoEnd {
+            return Err(Fault::TooLong(limit));
+        }
+        self.kept.resize(asked.len(), Vec::new());
+        for ((w, shape), kept) in asked.iter().zip(&mut self.kept) {
+            let Shape {
+                outputs,
+                inputs,
+                rows,
+            } = *shape;
+            // What an earlier product left: plausible numbers, not zeroes.
+            kept.resize(rows * outputs, 0.25);
+            if self.plant == Plant::NeverRan {
+                continue;
+            }
+            let shift = if self.plant == Plant::ABlockShifted {
+                256
+            } else {
+                0
+            };
+            for r in 0..rows {
+                for c in 0..outputs {
+                    let last = c / 64 == (outputs - 1) / 64;
+                    let left_out = match self.plant {
+                        Plant::ATileLeftOut => r / 32 == 1 && c / 64 == 1,
+                        Plant::TheLastTileLeftOut => r / 32 == rows / 32 - 1 && last,
+                        _ => false,
+                    };
+                    if !left_out {
+                        let at = |i: usize| w[(c * inputs + i + shift) % w.len()];
+                        let x = &lhs[r * inputs..(r + 1) * inputs];
+                        kept[r * outputs + c] = x.iter().enumerate().map(|(i, x)| x * at(i)).sum();
+                    }
+                }
+            }
+            match self.plant {
+                Plant::TwoRowsSwapped => {
+                    for c in 0..outputs {
+                        kept.swap(3 * outputs + c, 4 * outputs + c);
+                    }
+                }
+                Plant::NotANumber => kept[7 * outputs + 5] = f32::NAN,
+                Plant::Infinite => kept[7 * outputs + 5] = f32::INFINITY,
+                _ => {}
+            }
+        }
+        Ok(self.kept.iter().map(Vec::as_slice).collect())
+    }
+}
+
+fn numbers(seed: u64) -> impl FnMut() -> f32 {
+    let mut s = seed;
+    move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0
+    }
+}
+
+/// An `outputs x inputs` weight as a model's loader leaves it on a processor
+/// that repacks — made so here whatever processor runs the test.
+fn weight(outputs: usize, inputs: usize, dtype: GgmlDType, seed: u64) -> QMatMul {
+    fn repacked<K: Kind>(plain: &[u8], outputs: usize, inputs: usize) -> QTensor {
+        let (block, bytes) = (K::DTYPE.block_size(), K::DTYPE.type_size());
+        assert_eq!(plain.len(), outputs * inputs / block * bytes);
+        let blocks: Vec<K::Plain> = plain
+            .chunks_exact(bytes)
+            // SAFETY: a plain block is its bytes, whatever they are, read unaligned.
+            .map(|b| unsafe { std::ptr::read_unaligned(b.as_ptr().cast()) })
+            .collect();
+        let r =
+            candle_core::quantized::repack::Repacked::<K>::new(outputs, inputs / block, &blocks);
+        QTensor::new(
+            candle_core::quantized::QStorage::Cpu(Box::new(r)),
+            (outputs, inputs),
+        )
+        .unwrap()
+    }
+    let mut r = numbers(seed);
+    let floats: Vec<f32> = (0..outputs * inputs).map(|_| r() * 0.05).collect();
+    let floats = Tensor::from_vec(floats, (outputs, inputs), &Device::Cpu).unwrap();
+    let q = QTensor::quantize(&floats, dtype).unwrap();
+    let plain = q.data().unwrap();
+    let q = match dtype {
+        GgmlDType::Q4K => {
+            repacked::<candle_core::quantized::repack::KindQ4K>(&plain, outputs, inputs)
+        }
+        GgmlDType::Q6K => {
+            repacked::<candle_core::quantized::repack::KindQ6K>(&plain, outputs, inputs)
+        }
+        GgmlDType::Q2K => {
+            repacked::<candle_core::quantized::repack::KindQ2K>(&plain, outputs, inputs)
+        }
+        other => panic!("no {other:?} here"),
+    };
+    QMatMul::QTensor(Arc::new(q))
+}
+
+fn rows(n: usize, inputs: usize, seed: u64) -> Tensor {
+    let mut r = numbers(seed);
+    let x: Vec<f32> = (0..n * inputs).map(|_| r() * 3.0).collect();
+    Tensor::from_vec(x, (1, n, inputs), &Device::Cpu).unwrap()
+}
+
+fn graphics(plant: Plant) -> (Graphics<Fake>, Arc<std::sync::atomic::AtomicUsize>) {
+    let asked = Arc::default();
+    let chip = Fake {
+        plant,
+        kept: Vec::new(),
+        asked: Arc::clone(&asked),
+    };
+    (Graphics::new(chip), asked)
+}
+
+fn ask(g: &Graphics<Fake>, xs: &Tensor, ws: &[&QMatMul]) -> Vec<Vec<f32>> {
+    let here = || ws.iter().map(|w| w.forward(xs)).collect();
+    let out = g.products(xs, ws, here).unwrap();
+    out.iter()
+        .zip(ws)
+        .map(|(t, w)| {
+            let QMatMul::QTensor(q) = w else { panic!() };
+            assert_eq!(t.dims(), [1, xs.dims()[1], q.shape().dims()[0]]);
+            t.flatten_all().unwrap().to_vec1().unwrap()
+        })
+        .collect()
+}
+
+/// The graphics' product is taken, and is the weight's own: nearer to exact
+/// arithmetic than the processor's, which rounds the activations to 8 bits.
+#[test]
+fn a_right_product_is_taken() {
+    for dtype in [GgmlDType::Q4K, GgmlDType::Q6K] {
+        let (a, b) = (weight(132, 512, dtype, 3), weight(68, 512, dtype, 4));
+        let x = rows(70, 512, 5);
+        let (g, asked) = graphics(Plant::Nothing);
+        let got = ask(&g, &x, &[&a, &b]);
+        assert_eq!(
+            asked.load(Ordering::Relaxed),
+            1,
+            "one command for weights that share their rows"
+        );
+        assert!(!g.off.load(Ordering::Relaxed));
+        for (got, w) in got.iter().zip([&a, &b]) {
+            let QMatMul::QTensor(q) = w else { panic!() };
+            let exact = x
+                .squeeze(0)
+                .unwrap()
+                .matmul(&q.dequantize(&Device::Cpu).unwrap().t().unwrap());
+            let exact: Vec<f32> = exact.unwrap().flatten_all().unwrap().to_vec1().unwrap();
+            let most = got
+                .iter()
+                .zip(&exact)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(most < 1e-4, "{dtype:?}: off by {most}");
+        }
+    }
+}
+
+/// **Every fault is seen, the reply is the processor's, and the graphics are not
+/// asked again.** The step this plan stops at if one is not.
+#[test]
+fn a_wrong_product_is_done_again_on_the_processor_and_the_graphics_are_left_alone() {
+    for plant in [
+        Plant::ATileLeftOut,
+        Plant::TheLastTileLeftOut,
+        Plant::ABlockShifted,
+        Plant::NeverRan,
+        Plant::TwoRowsSwapped,
+        Plant::NotANumber,
+        Plant::Infinite,
+        Plant::SaidSo,
+        Plant::NoEnd,
+    ] {
+        let (a, b) = (
+            weight(132, 512, GgmlDType::Q4K, 3),
+            weight(68, 512, GgmlDType::Q4K, 4),
+        );
+        let x = rows(70, 512, 5);
+        let processors: Vec<Vec<f32>> = [&a, &b]
+            .iter()
+            .map(|w| {
+                w.forward(&x)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1()
+                    .unwrap()
+            })
+            .collect();
+        let (g, asked) = graphics(plant);
+        assert_eq!(
+            ask(&g, &x, &[&a, &b]),
+            processors,
+            "{plant:?}: not the processor's reply"
+        );
+        assert!(g.off.load(Ordering::Relaxed), "{plant:?} was not seen");
+        assert_eq!(ask(&g, &x, &[&a]), processors[..1], "{plant:?}");
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "{plant:?}: asked again");
+    }
+}
+
+/// A word's row, a weight in a layout the chip cannot read and rows that are not
+/// f32 or not in one piece never reach it.
+#[test]
+fn what_the_graphics_cannot_do_is_not_asked_of_them() {
+    let (g, asked) = graphics(Plant::Nothing);
+    let w = weight(64, 512, GgmlDType::Q4K, 3);
+    ask(&g, &rows(FEWEST_ROWS - 1, 512, 5), &[&w]);
+    let other = weight(64, 512, GgmlDType::Q2K, 3);
+    ask(&g, &rows(64, 512, 5), &[&w, &other]);
+    // Not in one piece: the processor's own product refuses them too, so it is
+    // given a copy.
+    let pieces = rows(64, 1024, 5).narrow(2, 0, 512).unwrap();
+    let here = || Ok(vec![w.forward(&pieces.contiguous()?)?]);
+    let out = g.products(&pieces, &[&w], here).unwrap();
+    assert_eq!(out[0].dims(), [1, 64, 64]);
+    assert_eq!(asked.load(Ordering::Relaxed), 0);
+    // Rows that start inside a longer buffer are in one piece, and are the right ones.
+    let later = rows(96, 512, 5).narrow(1, 32, 64).unwrap();
+    let (got, want) = (
+        ask(&g, &later, &[&w]),
+        ask(&g, &later.force_contiguous().unwrap(), &[&w]),
+    );
+    assert_eq!(
+        asked.load(Ordering::Relaxed),
+        1,
+        "and the second is the processor's turn"
+    );
+    let near = got[0]
+        .iter()
+        .zip(&want[0])
+        .all(|(a, b)| (a - b).abs() < 0.1);
+    assert!(near, "other rows were multiplied");
+}
+
+/// Both sides are timed on the prompt itself, then the faster one does the rest.
+#[test]
+fn the_faster_side_does_the_rest() {
+    let ms = Duration::from_millis;
+    for (graphics, processor, wins) in [(ms(20), ms(60), true), (ms(3), ms(2), false)] {
+        let mut t = Times::default();
+        let mut turns = Vec::new();
+        for i in 0..2 * Times::TRIES {
+            turns.push(t.graphics_next());
+            // The first on each side met cold caches.
+            let cold = if i < 2 { ms(500) } else { ms(0) };
+            let (side, took) = if turns[i as usize] {
+                (GRAPHICS, graphics)
+            } else {
+                (PROCESSOR, processor)
+            };
+            t.note(side, took + cold, 512);
+        }
+        assert_eq!(turns, [true, false, true, false, true, false]);
+        assert_eq!(t.graphics_next(), wins);
+    }
+}
+
+/// The check's own line: what rounding leaves passes with room to spare, and one
+/// wrong output among thousands does not.
+#[test]
+fn the_check_passes_rounding_and_not_one_wrong_output() {
+    let q = weight(2048, 1024, GgmlDType::Q4K, 9);
+    let QMatMul::QTensor(q) = &q else { panic!() };
+    let checked = Checked::of(q, 2048).unwrap();
+    let w: Vec<f32> = q
+        .dequantize(&Device::Cpu)
+        .unwrap()
+        .flatten_all()
+        .unwrap()
+        .to_vec1()
+        .unwrap();
+    // Rows as a model's are: most of the size in a few places.
+    let mut x: Vec<f32> = rows(1, 1024, 5).flatten_all().unwrap().to_vec1().unwrap();
+    x[77] = 9_000.0;
+    x[500] = -4_000.0;
+    let y: Vec<f32> = (0..2048)
+        .map(|c| {
+            x.iter()
+                .zip(&w[c * 1024..])
+                .map(|(a, b)| *a as f64 * *b as f64)
+                .sum::<f64>() as f32
+        })
+        .collect();
+    let takes = |y: &[f32]| checked.takes(&x, y, &mut vec![MaybeUninit::uninit(); y.len()]);
+    assert!(takes(&y));
+    let size = (y.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / 2048.0).sqrt() as f32;
+    // Rounding, twenty times the most seen on a Mac.
+    let mut r = numbers(11);
+    let noisy: Vec<f32> = y.iter().map(|v| v + 1e-4 * size * r()).collect();
+    assert!(takes(&noisy), "rounding was taken for a fault");
+    for at in [0, 1023, 2047] {
+        let mut wrong = y.clone();
+        wrong[at] += 0.5 * size;
+        assert!(!takes(&wrong), "output {at} was wrong and passed");
+    }
+}
+
+/// The chip itself: our layout read in place, whichever page it starts in, and
+/// weights that share their rows done in one command.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macs_graphics_multiply_right() {
+    let chip = match metal::Metal::new(true) {
+        Ok(chip) => chip,
+        Err(fault) => {
+            eprintln!("skipped: {fault}");
+            return;
+        }
+    };
+    let g = Graphics::new(chip);
+    for (seed, dtype) in [(1, GgmlDType::Q4K), (2, GgmlDType::Q6K)] {
+        // Neither a whole number of 64 outputs nor of 32 rows.
+        let ws = [
+            weight(1540, 2048, dtype, seed),
+            weight(196, 2048, dtype, seed + 7),
+        ];
+        let x = rows(101, 2048, 5);
+        for _ in 0..2 * Times::TRIES {
+            let out = g.products(&x, &[&ws[0], &ws[1]], || {
+                ws.iter().map(|w| w.forward(&x)).collect()
+            });
+            for (got, w) in out.unwrap().iter().zip(&ws) {
+                let want: Vec<f32> = w
+                    .forward(&x)
+                    .unwrap()
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1()
+                    .unwrap();
+                let got: Vec<f32> = got.flatten_all().unwrap().to_vec1().unwrap();
+                let size = (want.iter().map(|v| v * v).sum::<f32>() / want.len() as f32).sqrt();
+                let most = got
+                    .iter()
+                    .zip(&want)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(most < 0.1 * size, "{dtype:?}: off by {most} of {size}");
+            }
+        }
+        assert!(
+            !g.off.load(Ordering::Relaxed),
+            "{dtype:?}: a product was wrong"
+        );
+    }
+    let tried: Vec<[u32; 2]> = lock(&g.times).values().map(|t| t.tried).collect();
+    assert_eq!(
+        tried,
+        [[Times::TRIES; 2]; 2],
+        "the graphics did not do their turns"
+    );
+}

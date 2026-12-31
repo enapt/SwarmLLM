@@ -436,7 +436,7 @@ pub(super) fn read_for_products<R: std::io::Read>(
             let Read { reader, rows, kb } = self;
             let blocks = read_packed::<K, R>(reader, rows / 4, kb, READ_BYTES)?;
             K::counter().fetch_add(1, Ordering::Relaxed);
-            Ok(Box::new(Repacked::<K> { blocks, rows, kb }))
+            Ok(Box::new(Repacked::<K> { beside: Beside::default(), blocks, rows, kb }))
         }
     }
     let kb = k / dtype.block_size();
@@ -1467,6 +1467,22 @@ unsafe impl Kind for KindQ80 {
     fn to_ref(r: &RepackedQ80) -> RepackedRef<'_> {
         RepackedRef::Q80(r)
     }
+}
+
+/// What another reader of a repacked weight keeps with it and loses with it: an Apple chip's
+/// buffer over its memory and the sums its products are checked by
+/// (`inference::apple_graphics` in SwarmLLM).
+pub type Beside = std::sync::OnceLock<std::sync::Arc<dyn std::any::Any + Send + Sync>>;
+
+/// A repacked weight as its kernels read it, for a kernel elsewhere that reads the same layout
+/// where it lies (`QTensor::four_rows`): `bytes` are `rows / 4` groups of `blocks_a_row`
+/// interleaved blocks (`BlockQ4KR4` and its siblings).
+pub struct FourRows<'a> {
+    pub dtype: GgmlDType,
+    pub rows: usize,
+    pub blocks_a_row: usize,
+    pub bytes: &'a [u8],
+    pub beside: &'a Beside,
 }
 
 /// A repacked storage, whichever kind (`QuantizedType::as_repacked`).
@@ -3589,6 +3605,8 @@ const COLS_A_TASK: usize = 64;
 
 /// A processor weight, `rows × kb` blocks, repacked ([`repack_rows`]).
 pub struct Repacked<K: Kind> {
+    /// Before `blocks`, so that it goes before the memory it may point into.
+    beside: Beside,
     blocks: Vec<K::Block>,
     rows: usize,
     kb: usize,
@@ -3610,7 +3628,7 @@ pub type RepackedQ5K = Repacked<KindQ5K>;
 impl<K: Kind> Repacked<K> {
     /// `rows` plain rows of `kb` blocks, repacked.
     pub fn new(rows: usize, kb: usize, plain: &[K::Plain]) -> Self {
-        Self { blocks: repack_rows::<K>(rows, kb, plain), rows, kb }
+        Self { beside: Beside::default(), blocks: repack_rows::<K>(rows, kb, plain), rows, kb }
     }
 
     /// `parts`' rows one after another, as one weight (`QTensor::rows_joined`): each part's
@@ -3626,7 +3644,7 @@ impl<K: Kind> Repacked<K> {
         for p in parts {
             blocks.extend_from_slice(&p.blocks);
         }
-        Ok(Self { blocks, rows: parts.iter().map(|p| p.rows).sum(), kb: first.kb })
+        Ok(Self { beside: Beside::default(), blocks, rows: parts.iter().map(|p| p.rows).sum(), kb: first.kb })
     }
 
     fn group(&self, g: usize) -> &[K::Block] {
@@ -3942,6 +3960,49 @@ impl<K: Kind> QuantizedType for Repacked<K> {
         Some(K::to_ref(self))
     }
 
+    fn four_rows(&self) -> Option<FourRows<'_>> {
+        Some(FourRows {
+            dtype: K::DTYPE,
+            rows: self.rows,
+            blocks_a_row: self.kb,
+            // SAFETY: an interleaved block is its four plain ones' bytes, no padding between
+            // (each kind asserts the sizes equal), so every byte is initialised.
+            bytes: unsafe { std::slice::from_raw_parts(self.as_ptr(), self.storage_size_in_bytes()) },
+            beside: &self.beside,
+        })
+    }
+
+    fn rows_summed(&self, by: &[f32]) -> Option<Vec<f32>> {
+        if by.len() != self.rows {
+            return None;
+        }
+        let of_a_block = K::Plain::BLCK_SIZE;
+        let k = self.kb * of_a_block;
+        // Sixteen groups a task: a sum of its own each, added up in order, so that the
+        // result does not depend on who ran what.
+        let parts: Vec<Vec<f32>> = self
+            .blocks
+            .par_chunks(16 * self.kb)
+            .zip(by.par_chunks(64))
+            .map(|(groups, by)| {
+                let (mut sum, mut one) = (vec![0f32; k], vec![0f32; of_a_block]);
+                for (r, &by) in by.iter().enumerate() {
+                    for (ibl, sum) in sum.chunks_exact_mut(of_a_block).enumerate() {
+                        let plain = K::unpack(&groups[(r / 4) * self.kb + ibl], r % 4);
+                        K::Plain::to_float(std::slice::from_ref(&plain), &mut one);
+                        sum.iter_mut().zip(&one).for_each(|(s, w)| *s += by * w);
+                    }
+                }
+                sum
+            })
+            .collect();
+        let mut sum = vec![0f32; k];
+        for part in parts {
+            sum.iter_mut().zip(part).for_each(|(s, p)| *s += p);
+        }
+        Some(sum)
+    }
+
     fn block_size(&self) -> usize {
         K::Plain::BLCK_SIZE
     }
@@ -4228,6 +4289,32 @@ mod tests {
         let joined = super::joined(&parts).unwrap().unwrap();
         assert_eq!(joined.dtype(), K::DTYPE);
         assert_eq!(joined.bytes().as_ref(), plain_bytes(&plain));
+    }
+
+    /// `rows_summed` is the plain rows' sum, for every kind, and the layout lent out is the
+    /// whole weight.
+    #[test]
+    fn a_repacked_weights_rows_are_summed_as_its_plain_rows_are() {
+        fn holds<K: Kind>(plain: Vec<K::Plain>, rows: usize, kb: usize) {
+            let k = kb * K::Plain::BLCK_SIZE;
+            let mut floats = vec![0f32; rows * k];
+            K::Plain::to_float(&plain, &mut floats);
+            let by: Vec<f32> = (0..rows).map(|r| ((r * 7) % 13) as f32 / 6.5 - 1.0).collect();
+            let repacked = Repacked::<K>::new(rows, kb, &plain);
+            let got = repacked.rows_summed(&by).unwrap();
+            for (i, got) in got.iter().enumerate() {
+                let each = (0..rows).map(|r| (by[r] * floats[r * k + i]) as f64);
+                let (want, size) = each.fold((0f64, 0f64), |(w, s), v| (w + v, s + v.abs()));
+                assert!((want - *got as f64).abs() <= 1e-6 * size, "{:?} column {i}: {got} for {want}", K::DTYPE);
+            }
+            assert!(repacked.rows_summed(&by[1..]).is_none());
+            let lent = repacked.four_rows().unwrap();
+            assert_eq!((lent.dtype, lent.rows, lent.blocks_a_row), (K::DTYPE, rows, kb));
+            assert_eq!(lent.bytes.len(), rows * kb * std::mem::size_of::<K::Plain>());
+        }
+        holds::<KindQ4K>(random_q4k(140 * 3, 5), 140, 3);
+        holds::<KindQ6K>(random_q6k(68 * 2, 6), 68, 2);
+        holds::<KindQ80>(random_q80(4 * 9, 7), 4, 9);
     }
 
     #[test]

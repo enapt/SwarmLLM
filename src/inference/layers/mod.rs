@@ -22,6 +22,24 @@ use crate::model::lora::LoraAdapter;
 
 // ── Quantized MatMul wrapper ──
 
+/// `ws`' products with one activation, where the weights are — on a Mac that was
+/// asked to, a prompt's rows on its graphics (`inference::apple_graphics`).
+fn multiplied(xs: &Tensor, ws: &[&candle_core::quantized::QMatMul]) -> CandleResult<Vec<Tensor>> {
+    let here = || candle_core::quantized::QMatMul::forward_shared(xs, ws);
+    #[cfg(target_os = "macos")]
+    return crate::inference::apple_graphics::products(xs, ws, here);
+    #[cfg(not(target_os = "macos"))]
+    here()
+}
+
+/// [`multiplied`] for one weight.
+fn multiplied_alone(xs: &Tensor, w: &candle_core::quantized::QMatMul) -> CandleResult<Tensor> {
+    #[cfg(target_os = "macos")]
+    return Ok(multiplied(xs, &[w])?.remove(0));
+    #[cfg(not(target_os = "macos"))]
+    w.forward(xs)
+}
+
 /// `SWARMLLM_SHARE_PROJECTIONS=0` makes [`QMatMul::forward_shared`] run a plain
 /// loop, so the sharing can be A/B'd inside ONE binary — the discipline in
 /// `.claude/rules/diagnosis.md` § 4, and the only way to attribute a decode
@@ -455,9 +473,9 @@ impl QMatMul {
     /// (`residual_norm::q8_rows`).
     fn forward_here(&self, xs: &Tensor) -> CandleResult<Tensor> {
         crate::inference::residual_norm::q8_rows::with_rows_made_for(xs, || match &self.inner {
-            QMatMulInner::Standard(m) => m.forward(xs),
+            QMatMulInner::Standard(m) => multiplied_alone(xs, m),
             QMatMulInner::FusedSlice { fused, offset, len } => {
-                let full = fused.forward(xs)?;
+                let full = multiplied_alone(xs, fused)?;
                 full.narrow(candle_core::D::Minus1, *offset, *len)?
                     .contiguous()
             }
@@ -561,7 +579,7 @@ impl QMatMul {
                     _ => false,
                 });
                 if all_same {
-                    let full = first.forward(xs)?;
+                    let full = multiplied_alone(xs, first)?;
                     // On a card each share stays a view of the one product:
                     // its readers take rows at a stride (`fast_math::RowView`
                     // — `heads_first`, `silu_mul`) or are candle's own ops,
@@ -603,7 +621,7 @@ impl QMatMul {
                 })
                 .collect();
             if let Some(inners) = inners {
-                return candle_core::quantized::QMatMul::forward_shared(xs, &inners);
+                return multiplied(xs, &inners);
             }
         }
         ws.iter().map(|w| w.forward_here(xs)).collect()

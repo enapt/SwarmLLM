@@ -47,6 +47,8 @@ pub async fn test_split_inference(
     // Q2_K, Q3_K and Q8_0 weights four rows at a time (#559) — `SWARMLLM_CPU_REPACK=0`
     // keeps the file's layout.
     swarmllm::inference::split::repack_processor_weights_here();
+    #[cfg(target_os = "macos")]
+    swarmllm::inference::apple_graphics::open_for_this_process();
     let mut model = SplitModel::load_from_gguf(&model_path, 0, 999, true, true, force_cpu)?;
     let total_layers = model.total_layers;
     println!(

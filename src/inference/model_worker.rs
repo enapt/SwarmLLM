@@ -215,6 +215,9 @@ pub async fn run_worker(
     // A model this worker loads on the processor has its Q4_K weights repacked
     // four rows at a time (#559); a load on a card turns it off (`load_device`).
     crate::inference::split::repack_processor_weights_here();
+    // On a Mac that was asked to, a prompt's rows meet them on its graphics.
+    #[cfg(target_os = "macos")]
+    crate::inference::apple_graphics::open_for_this_process();
     crate::inference::split::PROMPT_CHUNK_TOKENS.store(
         prefill_chunk_tokens as usize,
         std::sync::atomic::Ordering::Relaxed,

@@ -176,6 +176,9 @@ fn run_bench() -> anyhow::Result<()> {
     // As a model worker does: a load on the processor repacks its k-quant weights
     // four rows at a time (#559) — `SWARMLLM_CPU_REPACK=0` is the A/B.
     swarmllm::inference::split::repack_processor_weights_here();
+    // And as it does on a Mac: `SWARMLLM_APPLE_GRAPHICS=1` reads the prompt there.
+    #[cfg(target_os = "macos")]
+    swarmllm::inference::apple_graphics::open_for_this_process();
     let dir = std::env::var("SWARM_BENCH_MODEL").map_err(|_| {
         anyhow::anyhow!("set SWARM_BENCH_MODEL to a model directory holding every shard")
     })?;

@@ -520,6 +520,17 @@ pub trait QuantizedType: Send + Sync {
     fn as_repacked(&self) -> Option<repack::RepackedRef<'_>> {
         None
     }
+    /// SwarmLLM patch: this storage as [`repack::FourRows`], where it is repacked.
+    fn four_rows(&self) -> Option<repack::FourRows<'_>> {
+        None
+    }
+    /// SwarmLLM patch: the weight's rows added up, each times its own number of `by` — what one
+    /// row's product summed by the same numbers must come to (Freivalds' check). `None` where
+    /// the weight is not repacked or `by` is not one number a row.
+    fn rows_summed(&self, by: &[f32]) -> Option<Vec<f32>> {
+        let _ = by;
+        None
+    }
     /// SwarmLLM patch (#800 (d)): [`Self::matmul_t`] for a caller that reads each output row's `best`
     /// highest scores alone: those are exact, the same bits, and every other one is below them (or its
     /// own). Only an output head kept for it does less for that ([`repack::HeadInTwo`]).
@@ -1086,6 +1097,23 @@ impl QTensor {
 
     pub fn data(&self) -> Result<Cow<'_, [u8]>> {
         self.storage.data()
+    }
+
+    /// SwarmLLM patch: a processor weight as its own kernels read it, in place — `None` where it
+    /// is not repacked, or not on the processor.
+    pub fn four_rows(&self) -> Option<repack::FourRows<'_>> {
+        match &self.storage {
+            QStorage::Cpu(s) => s.four_rows(),
+            _ => None,
+        }
+    }
+
+    /// SwarmLLM patch: [`QuantizedType::rows_summed`] of a processor weight.
+    pub fn rows_summed(&self, by: &[f32]) -> Option<Vec<f32>> {
+        match &self.storage {
+            QStorage::Cpu(s) => s.rows_summed(by),
+            _ => None,
+        }
     }
 
     /// SwarmLLM patch (#559): rows `rows` of a 2-D quantized tensor, in that order, as the
