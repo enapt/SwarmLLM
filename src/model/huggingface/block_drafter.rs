@@ -136,6 +136,29 @@ const QWEN3_4B_OWN: PinnedDrafter = PinnedDrafter {
     ..QWEN3_4B
 };
 
+/// Qwen3.5 2B and Qwen3 1.7B, what a small computer runs, by the same publisher: DFlash 2, Q4_K_M (the files hashed,
+/// 2026-12-31). Timed whole, on a card and on a processor (`docs/invariants/inference.md` § "A block drafter where a split
+/// ends"), at no split's end.
+const QWEN35_2B: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3.5 2B",
+    target_architecture: "qwen35",
+    target_width: 2048,
+    repo: "oneiron-dev/Qwen3.5-2B-DFlash2-GGUF",
+    file: "qwen3.5-2b-dflash2-Q4_K_M.gguf",
+    size_bytes: 217_536_448,
+    sha256: "bd6182a556339c5a60cf61dc4b4d9c75a0a5e4220d4a18e95a5cc04c43ae6a23",
+};
+
+const QWEN3_17B: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3 1.7B",
+    target_architecture: "qwen3",
+    target_width: 2048,
+    repo: "oneiron-dev/Qwen3-1.7B-DFlash2-GGUF",
+    file: "qwen3-1.7b-dflash2-Q4_K_M.gguf",
+    size_bytes: 185_309_440,
+    sha256: "85471d2b0f78c5fdf712a98bdc434b51ed24438702d8c3db6107cc55dad4f07d",
+};
+
 /// Meta's own drafter of Muse Glimmer 1.5, a DFlash 2 (5 layers, block 16,
 /// target layers 1, 13, 25, 37 and 49 of 52; header read and the file hashed
 /// 2026-12-27) at Q4_0, the one size of its upload under the bound. It reads
@@ -201,6 +224,8 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
     QWEN3_8B,
     QWEN3_4B,
     QWEN3_4B_OWN,
+    QWEN35_2B,
+    QWEN3_17B,
     MUSE_GLIMMER_15_30B,
     ORNITH_15_9B,
     QWEN4_35B,
@@ -1096,6 +1121,20 @@ mod tests {
                 ORNITH_15_9B.sha256,
             ),
             ("qwen3-8b-ud-q4-k-xl", None, "qwen3", 4096, QWEN3_8B.sha256),
+            (
+                "qwen3-1.7b-q8-0",
+                Some("Qwen3 1.7B Instruct"),
+                "qwen3",
+                2048,
+                QWEN3_17B.sha256,
+            ),
+            (
+                "qwen3.5-2b-q8-0",
+                Some("Qwen3.5-2B"),
+                "qwen35",
+                2048,
+                QWEN35_2B.sha256,
+            ),
         ] {
             let id = ModelId(id.into());
             let found = pinned_for_model(PINNED, &id, header_name, architecture, width);

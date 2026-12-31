@@ -14985,6 +14985,19 @@ second to the 30th of 32):
 
 The DFlash 2 kept no more and takes 97 MB more, so the makers' is pinned.
 
+**Qwen3.5 2B and Qwen3 1.7B, whole, with a DFlash 2** (`oneiron-dev`'s, Q4_K_M; one binary, 2026-12-31, the i7-12700H or the 3070 alone, tokens a second, two rounds each; story / code / explanation / a long
+text summed up, listed, asked about):
+
+| | no drafter | the drafter |
+|---|---|---|
+| Qwen3 1.7B Q8_0, processor | 24 / 25 / 24 / 22 / 26 / 23 | 41 / 43 / 35 / 30 / 31 / 32 |
+| Qwen3 1.7B Q8_0, card | 151 / 153 / 139 / 137 / 157 / 133 | 170 / 218 / 154 / 179 / 165 / 144 |
+| Qwen3.5 2B Q8_0, processor | 18 / 19 / 18 / 18 / 20 / 18 | 18 / 40 / 25 / 21 / 29 / 21 |
+| Qwen3.5 2B Q8_0, card | 104 / 104 / 99 / 112 / 112 / 99 | 100 / 150 / 106 / 111 / 126 / 97 |
+
+Pinned beside a whole model only: neither is large enough to be split. For Qwen3.5 4B the same publisher's DFlash 2 was slower than the pinned DFlash on five of six prompts (143 / 179 / 145 / 160 / 219 / 134 against
+194 / 200 / 184 / 159 / 170 / 112), so that pin stays.
+
 **A model whose refusals were taken out takes the drafter of the model it was** (`huggingface::block_drafter::the_model_it_is`): the name is read up to its first word that names a quantisation or says so ("Uncensored", "Abliterated", "Heretic", "Obliterated"), Huihui's name before it left out; where the header's name finds none, or there is none (the most downloaded uncensored Muse Glimmer and Qwen 3.8 27B, 4.1 and 6.1 million), the model's id, its file's name, is read the same way. Measured on `mradermacher/Ornith-1.5-9B-uncensored-GGUF`, the end on the card as above: 5.7, 5.9 / 5.0, 5.0 s with it, 12.4, 13.7 / 12.3, 12.3 with the reply learner; it kept 59-62 of 92-136 guesses, as for the makers' own weights. Where one of them guesses badly after all, the reply is no slower for long: `whose_round` and `one_is_enough` stop asking a guesser that does not pay.
 
 **Qwen3 14B, with a DFlash 2** (`oneiron-dev/Qwen3-14B-DFlash2-GGUF`, 5 layers, block 16, reading layers 2, 11, 20, 29 and 38 of 40; the same rig, 2026-12-27, first layers on the processor, 80 words, seconds after the first word):
