@@ -36,6 +36,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+pub(crate) mod attention;
+mod mark;
 #[cfg(target_os = "macos")]
 mod metal;
 
@@ -47,6 +49,10 @@ const ASKED: &str = "SWARMLLM_APPLE_GRAPHICS";
 
 /// The fewest rows ever sent there: below a tile of them no chip gains.
 const FEWEST_ROWS: usize = 32;
+
+/// Measurement only: leave the graphics open and unasked, and count what they did.
+pub static LEFT_ASIDE: AtomicBool = AtomicBool::new(false);
+pub static DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Why the graphics did not answer. Each is a reason to do the product on the
 /// processor, and to ask them no more.
@@ -185,9 +191,19 @@ impl Times {
     /// Enough to pass over a first product that met cold caches.
     const TRIES: u32 = 3;
 
-    fn note(&mut self, side: usize, took: Duration, rows: usize) {
+    /// `true` once, as the last try is in and the faster side is known.
+    fn note(&mut self, side: usize, took: Duration, rows: usize) -> bool {
+        let known = |t: &Self| t.tried[GRAPHICS].min(t.tried[PROCESSOR]) >= Self::TRIES;
+        let before = known(self);
         self.tried[side] += 1;
         self.least[side] = self.least[side].min(took.as_nanos() as f64 / rows as f64);
+        !before && known(self)
+    }
+
+    /// Both sides' milliseconds for `rows`, in whole hundredths.
+    fn of(&self, rows: usize) -> [f64; 2] {
+        self.least
+            .map(|ns| (ns * rows as f64 / 1e4).round() / 100.0)
     }
 
     /// Turn and turn about until both were tried, then the faster.
@@ -216,16 +232,22 @@ type AKind = (u32, Vec<(usize, usize, GgmlDType)>);
 
 pub(crate) struct Graphics<M: Multiplier> {
     chip: Mutex<M>,
+    /// One switch for all they do: a command that did not end may still use the buffers the next would.
     off: AtomicBool,
+    /// What a later worker is told, where one is kept.
+    mark: Option<mark::Mark>,
     times: Mutex<HashMap<AKind, Times>>,
+    attention: attention::Attention,
 }
 
 impl<M: Multiplier> Graphics<M> {
-    pub(crate) fn new(chip: M) -> Self {
+    pub(crate) fn new(chip: M, mark: Option<mark::Mark>) -> Self {
         Self {
             chip: Mutex::new(chip),
             off: AtomicBool::new(false),
+            mark,
             times: Mutex::default(),
+            attention: attention::Attention::default(),
         }
     }
 
@@ -237,7 +259,7 @@ impl<M: Multiplier> Graphics<M> {
         ws: &[&QMatMul],
         here: impl FnOnce() -> CandleResult<Vec<Tensor>>,
     ) -> CandleResult<Vec<Tensor>> {
-        if self.off.load(Ordering::Relaxed) {
+        if self.off.load(Ordering::Relaxed) || LEFT_ASIDE.load(Ordering::Relaxed) {
             return here();
         }
         let Some((weights, kind, rows)) = self.asked(xs, ws) else {
@@ -249,7 +271,11 @@ impl<M: Multiplier> Graphics<M> {
             .graphics_next();
         let note = |side, took| {
             if let Some(t) = lock(&self.times).get_mut(&kind) {
-                t.note(side, took, rows);
+                if t.note(side, took, rows) {
+                    let [graphics_ms, processor_ms] = t.of(rows);
+                    tracing::info!(rows, weights = ?kind.1, graphics_ms, processor_ms,
+                        "A prompt's product, timed on this Mac's graphics and its processor");
+                }
             }
         };
         if !turn {
@@ -258,21 +284,33 @@ impl<M: Multiplier> Graphics<M> {
             note(PROCESSOR, began.elapsed());
             return Ok(out);
         }
-        match self.there(xs, &weights, rows) {
+        let inside = self.mark.as_ref().map(mark::Mark::inside);
+        let there = self.there(xs, &weights, rows);
+        drop(inside);
+        match there {
             Ok((out, took)) => {
                 note(GRAPHICS, took);
+                DONE.fetch_add(1, Ordering::Relaxed);
                 Ok(out)
             }
             Err(Asked::Tensor(e)) => Err(e),
             Err(Asked::Graphics(fault)) => {
-                if !self.off.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(
-                        %fault,
-                        "This Mac's graphics did not multiply right — the processor reads prompts from here on"
-                    );
-                }
+                self.no_more(&fault);
                 here()
             }
+        }
+    }
+
+    /// They failed: this process asks them nothing more, and a later one hears of it.
+    fn no_more(&self, fault: &Fault) {
+        if !self.off.swap(true, Ordering::Relaxed) {
+            if let Some(mark) = &self.mark {
+                mark.failed(fault);
+            }
+            tracing::warn!(
+                %fault,
+                "This Mac's graphics did not answer right — the processor reads prompts from here on"
+            );
         }
     }
 
@@ -354,6 +392,26 @@ impl<M: Multiplier> Graphics<M> {
             out.push(Tensor::from_vec(row, dims, &Device::Cpu)?);
         }
         Ok((out, began.elapsed()))
+    }
+}
+
+impl<M: Multiplier + attention::Attends> Graphics<M> {
+    /// `asked`'s answer, where they are the faster at it and right; `None` leaves it to the processor.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn attention(&self, asked: &attention::Asked<'_>) -> Option<Vec<f32>> {
+        if self.off.load(Ordering::Relaxed) || LEFT_ASIDE.load(Ordering::Relaxed) {
+            return None;
+        }
+        let inside = self.mark.as_ref().map(mark::Mark::inside);
+        let there = self.attention.there(&self.chip, asked);
+        drop(inside);
+        if matches!(there, Ok(Some(_))) {
+            DONE.fetch_add(100_000, Ordering::Relaxed);
+        }
+        there.unwrap_or_else(|fault| {
+            self.no_more(&fault);
+            None
+        })
     }
 }
 
@@ -442,19 +500,20 @@ static OURS: std::sync::OnceLock<Option<Graphics<metal::Metal>>> = std::sync::On
 
 /// Let this process read prompts on the Mac's graphics, where it was asked to and
 /// they can. Called by a model worker as it starts, never by the node: a crash in
-/// there costs a reply, not the computer's node.
+/// there costs a reply, not the computer's node. `data_dir`: where it hears what
+/// they did to earlier workers and leaves word for later ones ([`mark`]).
 #[cfg(target_os = "macos")]
-pub fn open_for_this_process() {
+pub fn open_for_this_process(data_dir: Option<&std::path::Path>) {
     OURS.get_or_init(|| {
         let any = match std::env::var(ASKED).as_deref() {
             Ok("1") => false,
             Ok("any") => true,
             _ => return None,
         };
-        match metal::Metal::new(any) {
-            Ok(chip) => {
+        match metal::Metal::new(any).and_then(|chip| Ok((marked(&chip, data_dir)?, chip))) {
+            Ok((mark, chip)) => {
                 tracing::info!(chip = %chip.name(), "Prompts may be read on this Mac's graphics");
-                Some(Graphics::new(chip))
+                Some(Graphics::new(chip, mark))
             }
             Err(fault) => {
                 tracing::warn!(%fault, "Prompts stay on the processor");
@@ -462,6 +521,30 @@ pub fn open_for_this_process() {
             }
         }
     });
+}
+
+#[cfg(target_os = "macos")]
+fn marked(
+    chip: &metal::Metal,
+    data_dir: Option<&std::path::Path>,
+) -> Result<Option<mark::Mark>, Fault> {
+    let Some(dir) = data_dir else { return Ok(None) };
+    // SAFETY: signal 0 asks whether the process is there and does nothing to it.
+    let alive = |pid: u32| i32::try_from(pid).is_ok_and(|pid| unsafe { libc::kill(pid, 0) } == 0);
+    let build = format!(
+        "{} on macOS {}, {}",
+        env!("CARGO_PKG_VERSION"),
+        metal::system_version(),
+        chip.name()
+    );
+    mark::Mark::open(
+        &dir.join("apple-graphics"),
+        &build,
+        std::process::id(),
+        alive,
+    )
+    .map(Some)
+    .map_err(Fault::Refused)
 }
 
 /// `ws`' products with `xs`: on a Mac's graphics where they are open and faster
@@ -475,6 +558,29 @@ pub(crate) fn products(
     match OURS.get() {
         Some(Some(graphics)) => graphics.products(xs, ws, here),
         _ => here(),
+    }
+}
+
+/// Are this Mac's graphics open to this process? Asked before a question is put together for [`attention`].
+#[cfg(target_os = "macos")]
+pub(crate) fn open_here() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // `SWARMLLM_APPLE_ATTENTION=0` leaves the graphics the products alone, for A/B inside one binary.
+    matches!(OURS.get(), Some(Some(_)))
+        && *ON.get_or_init(|| std::env::var("SWARMLLM_APPLE_ATTENTION").as_deref() != Ok("0"))
+}
+
+/// A prompt chunk's attention, where this Mac's graphics are open, faster at it and right.
+#[cfg(target_os = "macos")]
+pub(crate) fn attention(asked: &attention::Asked<'_>) -> Option<Vec<f32>> {
+    OURS.get()?.as_ref()?.attention(asked)
+}
+
+/// The processor did what [`attention`] left to it, in `took`.
+#[cfg(target_os = "macos")]
+pub(crate) fn attention_took_here(asked: &attention::Asked<'_>, took: Duration) {
+    if let Some(Some(graphics)) = OURS.get() {
+        graphics.attention.by_the_processor(asked, took);
     }
 }
 

@@ -48,7 +48,7 @@ pub async fn test_split_inference(
     // keeps the file's layout.
     swarmllm::inference::split::repack_processor_weights_here();
     #[cfg(target_os = "macos")]
-    swarmllm::inference::apple_graphics::open_for_this_process();
+    swarmllm::inference::apple_graphics::open_for_this_process(None);
     let mut model = SplitModel::load_from_gguf(&model_path, 0, 999, true, true, force_cpu)?;
     let total_layers = model.total_layers;
     println!(
@@ -91,6 +91,11 @@ pub async fn test_split_inference(
         chat_prompt.bytes().map(|b| b as i64).collect()
     };
     println!("Prompt tokens ({}): {:?}", token_ids.len(), token_ids);
+
+    #[cfg(target_os = "macos")]
+    if let Ok(rounds) = std::env::var("BENCH_WRITING") {
+        return writing_after_each_reader(&mut model, &token_ids, prompt_chunk, &rounds);
+    }
 
     // Prefill: run all tokens through
     let kv_store =
@@ -288,6 +293,64 @@ fn read_again_as_checks(
             took.len()
         );
         kv_store.clear_request(model.kv_model_key(), &request);
+    }
+    Ok(())
+}
+
+/// Measurement only: the prompt read by the processor (`P`) or with the graphics allowed (`G`), round after round in one
+/// process, and 64 words written after each, every step timed alone.
+#[cfg(target_os = "macos")]
+fn writing_after_each_reader(
+    model: &mut swarmllm::inference::split::SplitModel,
+    token_ids: &[i64],
+    chunk: usize,
+    rounds: &str,
+) -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use swarmllm::inference::apple_graphics::{DONE, LEFT_ASIDE};
+    use swarmllm::inference::split::{sample_token, KvCacheStore};
+    let cpu = candle_core::Device::Cpu;
+    let of = |ms: &[f64]| {
+        let mut ms = ms.to_vec();
+        ms.sort_by(f64::total_cmp);
+        let at = |q: f64| ms[((ms.len() - 1) as f64 * q) as usize];
+        format!("{:.1} {:.1} {:.1}", ms[0], at(0.5), at(0.9))
+    };
+    for (round, reader) in rounds.chars().enumerate() {
+        LEFT_ASIDE.store(reader == 'P', Relaxed);
+        let before = DONE.load(Relaxed);
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let input = candle_core::Tensor::from_vec(token_ids.to_vec(), &[1, token_ids.len()], &cpu)?;
+        let began = std::time::Instant::now();
+        let logits = tokio::task::block_in_place(|| {
+            model.forward_prompt_in_chunks(&input, 0, &kv, "round", None, false, chunk)
+        })
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let read = began.elapsed().as_secs_f64();
+        let mut word = sample_token(&logits, 0.0, 1.0).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let (mut steps, mut words) = (Vec::new(), vec![word]);
+        for n in 0..64 {
+            let input = candle_core::Tensor::from_vec(vec![word as i64], &[1, 1], &cpu)?;
+            let began = std::time::Instant::now();
+            let logits = tokio::task::block_in_place(|| {
+                model.reading_the_best(Some(1), |model| {
+                    model.forward(&input, token_ids.len() + n, &kv, "round")
+                })
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            steps.push(began.elapsed().as_secs_f64() * 1000.0);
+            word = sample_token(&logits, 0.0, 1.0).map_err(|e| anyhow::anyhow!("{e}"))?;
+            words.push(word);
+        }
+        println!(
+            "ROUND {round} {reader} read_s {read:.2} by_graphics {} first8 {} rest {} words {:08x}",
+            DONE.load(Relaxed) - before,
+            of(&steps[..8]),
+            of(&steps[8..]),
+            words
+                .iter()
+                .fold(0u32, |h, w| h.wrapping_mul(16_777_619) ^ w)
+        );
     }
     Ok(())
 }

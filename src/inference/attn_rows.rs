@@ -1437,6 +1437,53 @@ pub(crate) fn fold_sink(acc: &mut [f32], sink: f32) {
     }
 }
 
+/// One row's attention over the values an 8-bit cache holds (never the integer scores), by the arithmetic of every
+/// other row here: what a Mac's graphics are held to (`apple_graphics::attention`). `seen`: the keys it reads, all of them.
+#[cfg(any(test, target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn one_row_over_q8_values(
+    q: &[f32],
+    seen: Range<usize>,
+    k: &[u8],
+    v: &[u8],
+    scale: f32,
+    softcap: Option<f32>,
+    sink: Option<f32>,
+    out: &mut [f32],
+) {
+    let d = q.len();
+    let (mut acc, mut part) = (vec![0f32; partial_len(d)], vec![0f32; partial_len(d)]);
+    let mut scores = [0f32; CHUNK];
+    empty_partial(&mut acc);
+    let chunks = match seen.is_empty() {
+        true => 0..0,
+        false => chunks_spanned(seen.start, seen.len()),
+    };
+    let seen = [seen];
+    for c in chunks {
+        chunk_partials_q8(
+            q,
+            &seen,
+            k,
+            v,
+            d,
+            0,
+            c,
+            &|_| None,
+            scale,
+            softcap,
+            &mut scores,
+            &mut part,
+            false,
+        );
+        merge_into(&mut acc, &part);
+    }
+    if let Some(sink) = sink {
+        fold_sink(&mut acc, sink);
+    }
+    finish_row(&acc, out);
+}
+
 /// The row's attention from its merge: `o / Σ`, or zeros for a row that saw
 /// no key.
 pub(crate) fn finish_row(acc: &[f32], o: &mut [f32]) {

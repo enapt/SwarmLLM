@@ -178,7 +178,7 @@ fn run_bench() -> anyhow::Result<()> {
     swarmllm::inference::split::repack_processor_weights_here();
     // And as it does on a Mac: `SWARMLLM_APPLE_GRAPHICS=1` reads the prompt there.
     #[cfg(target_os = "macos")]
-    swarmllm::inference::apple_graphics::open_for_this_process();
+    swarmllm::inference::apple_graphics::open_for_this_process(None);
     let dir = std::env::var("SWARM_BENCH_MODEL").map_err(|_| {
         anyhow::anyhow!("set SWARM_BENCH_MODEL to a model directory holding every shard")
     })?;

@@ -217,7 +217,7 @@ pub async fn run_worker(
     crate::inference::split::repack_processor_weights_here();
     // On a Mac that was asked to, a prompt's rows meet them on its graphics.
     #[cfg(target_os = "macos")]
-    crate::inference::apple_graphics::open_for_this_process();
+    crate::inference::apple_graphics::open_for_this_process(Some(&data_dir));
     crate::inference::split::PROMPT_CHUNK_TOKENS.store(
         prefill_chunk_tokens as usize,
         std::sync::atomic::Ordering::Relaxed,

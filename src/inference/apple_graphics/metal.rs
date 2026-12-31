@@ -2,7 +2,9 @@
 //! kernels (`product.metal`) and a wait that ends. Every command's status and
 //! error are read here; whether an answer is RIGHT is asked in `mod.rs`.
 
+use super::attention::{Asked, Attends};
 use super::{Fault, Multiplier, Shape};
+use crate::inference::attn_rows;
 use candle_core::quantized::{GgmlDType, QTensor};
 use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::ProtocolObject;
@@ -12,6 +14,7 @@ use objc2_metal::{
     MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLLibrary, MTLResourceOptions, MTLSize,
 };
+use rayon::prelude::*;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
@@ -30,6 +33,36 @@ struct Sizes {
     rows: u32,
     pad: u32,
 }
+
+/// Threads of a threadgroup, in every kernel here: four simdgroups.
+const THREADS: usize = 128;
+
+/// `attention.metal`'s `Sizes`.
+#[repr(C)]
+struct AttentionSizes {
+    key_head: u64,
+    value_head: u64,
+    heads: u32,
+    rows: u32,
+    a_group: u32,
+    row_bytes: u32,
+    scale: f32,
+    cap: f32,
+}
+
+/// The widths of head `attention.metal` has a kernel for.
+const HEADS: [usize; 4] = [64, 96, 128, 256];
+/// Simdgroups of a threadgroup there, eight query rows each, and the most keys of a tile.
+const SIMDGROUPS: usize = THREADS / 32;
+const KEYS: usize = 32;
+/// Numbers in a tile of keys: `KEYS` of them, half as many where they are wider than 128.
+const fn a_tile_of(d: usize) -> usize {
+    d * if d > 128 { KEYS / 2 } else { KEYS }
+}
+/// `attention.metal`'s score nobody sees.
+const NEVER: f32 = -1e30;
+/// Bytes of a number in a tile of keys (floats; one of values, halves, takes its place after it).
+const TILE_BYTES: usize = 4;
 
 /// A weight's own memory as the graphics read it: the pages it lies in, and where
 /// in the first of them it starts (llama.cpp's `ggml_metal_buffer_map`). Read
@@ -50,6 +83,8 @@ pub(crate) struct Metal {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     q4k: Kernel,
     q6k: Kernel,
+    /// A prompt's attention, for each width of head there is a kernel for.
+    attention: Vec<(usize, Kernel)>,
     /// The rows' buffer, then an answer's for each weight of a command, kept from
     /// one product to the next.
     kept: Vec<Buffer>,
@@ -74,29 +109,55 @@ impl Metal {
             let queue = device
                 .newCommandQueue()
                 .ok_or_else(|| Fault::Refused("no command queue".into()))?;
-            let source = NSString::from_str(include_str!("product.metal"));
-            let library = device
-                .newLibraryWithSource_options_error(&source, Some(&MTLCompileOptions::new()))
-                .map_err(|e| {
-                    Fault::Refused(format!(
-                        "the kernels do not compile: {}",
-                        e.localizedDescription()
-                    ))
-                })?;
-            let kernel = |name: &str| {
+            let compiled = |source: &str| {
+                device
+                    .newLibraryWithSource_options_error(
+                        &NSString::from_str(source),
+                        Some(&MTLCompileOptions::new()),
+                    )
+                    .map_err(|e| {
+                        Fault::Refused(format!(
+                            "the kernels do not compile: {}",
+                            e.localizedDescription()
+                        ))
+                    })
+            };
+            let products = compiled(include_str!("product.metal"))?;
+            let attention = compiled(include_str!("attention.metal"))?;
+            let kernel = |library: &ProtocolObject<dyn MTLLibrary>, name: &str| {
                 let function = library
                     .newFunctionWithName(&NSString::from_str(name))
                     .ok_or_else(|| Fault::Refused(format!("no kernel {name}")))?;
-                device
+                let kernel = device
                     .newComputePipelineStateWithFunction_error(&function)
-                    .map_err(|e| Fault::Refused(format!("{name}: {}", e.localizedDescription())))
+                    .map_err(|e| Fault::Refused(format!("{name}: {}", e.localizedDescription())))?;
+                // A kernel that fills the registers is given fewer threads than its tiles are cut for.
+                let (most, wide) = (
+                    kernel.maxTotalThreadsPerThreadgroup(),
+                    kernel.threadExecutionWidth(),
+                );
+                if most < THREADS || wide != 32 {
+                    return Err(Fault::Refused(format!(
+                        "{name} runs on {most} threads, {wide} at a time"
+                    )));
+                }
+                Ok(kernel)
             };
-            let (q4k, q6k) = (kernel("product_q4k")?, kernel("product_q6k")?);
+            let (q4k, q6k) = (
+                kernel(&products, "product_q4k")?,
+                kernel(&products, "product_q6k")?,
+            );
+            // A width this chip has no room for stays the processor's.
+            let attention = HEADS
+                .iter()
+                .filter_map(|&d| Some((d, kernel(&attention, &format!("attention_{d}")).ok()?)))
+                .collect();
             Ok(Self {
                 device,
                 queue,
                 q4k,
                 q6k,
+                attention,
                 kept: Vec::new(),
             })
         })
@@ -248,24 +309,7 @@ impl Multiplier for Metal {
                 );
             }
             encoder.endEncoding();
-            let began = Instant::now();
-            commands.commit();
-            loop {
-                match commands.status() {
-                    MTLCommandBufferStatus::Completed => return Ok(()),
-                    MTLCommandBufferStatus::Error => {
-                        let why = commands
-                            .error()
-                            .map(|e| e.localizedDescription().to_string());
-                        return Err(Fault::Failed(
-                            why.unwrap_or_else(|| "no reason given".into()),
-                        ));
-                    }
-                    _ if began.elapsed() > limit => return Err(Fault::TooLong(limit)),
-                    _ if began.elapsed() < Duration::from_micros(100) => std::hint::spin_loop(),
-                    _ => std::thread::sleep(Duration::from_micros(20)),
-                }
-            }
+            to_its_end(&commands, limit)
         })?;
         Ok(asked
             .iter()
@@ -279,6 +323,167 @@ impl Multiplier for Metal {
                     shape.rows * shape.outputs,
                 )
             })
+            .collect())
+    }
+}
+
+/// macOS's own version, `15.6.1`.
+pub(super) fn system_version() -> String {
+    let v = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+    format!("{}.{}.{}", v.majorVersion, v.minorVersion, v.patchVersion)
+}
+
+/// Send `commands` and wait until they ended, or longer than `limit`.
+fn to_its_end(
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    limit: Duration,
+) -> Result<(), Fault> {
+    let began = Instant::now();
+    commands.commit();
+    loop {
+        match commands.status() {
+            MTLCommandBufferStatus::Completed => return Ok(()),
+            MTLCommandBufferStatus::Error => {
+                let why = commands
+                    .error()
+                    .map(|e| e.localizedDescription().to_string());
+                return Err(Fault::Failed(
+                    why.unwrap_or_else(|| "no reason given".into()),
+                ));
+            }
+            _ if began.elapsed() > limit => return Err(Fault::TooLong(limit)),
+            _ if began.elapsed() < Duration::from_micros(100) => std::hint::spin_loop(),
+            _ => std::thread::sleep(Duration::from_micros(20)),
+        }
+    }
+}
+
+impl Attends for Metal {
+    fn attends(&self, d: usize) -> bool {
+        self.attention.iter().any(|(wide, _)| *wide == d)
+    }
+
+    fn attend(&mut self, asked: &Asked<'_>, limit: Duration) -> Result<Vec<&[f32]>, Fault> {
+        let Asked { heads, rows, d, .. } = *asked;
+        let refused = |what: &str| Fault::Refused(what.to_string());
+        let kernel = self.attention.iter().find(|(wide, _)| *wide == d);
+        let kernel = kernel.ok_or_else(|| refused("no kernel for this width of head"))?;
+        let kernel = kernel.1.clone();
+        // Whole threadgroups of rows: those past the last see no key.
+        let a_tile = 8 * SIMDGROUPS;
+        let padded = rows.next_multiple_of(a_tile);
+        let numbers = heads * padded * d;
+        let narrow = |n: usize| u32::try_from(n).map_err(|_| refused("a size past 32 bits"));
+        let mut seen = vec![[0u32; 2]; padded];
+        for (to, s) in seen.iter_mut().zip(asked.seen) {
+            *to = [narrow(s.start)?, narrow(s.end)?];
+        }
+        let sinks: Vec<f32> = match asked.sinks {
+            Some(s) => s.iter().map(|s| s.max(NEVER)).collect(),
+            None => vec![NEVER; heads],
+        };
+        self.keep(0, numbers * std::mem::size_of::<f32>())?;
+        self.keep(1, numbers * std::mem::size_of::<f32>())?;
+        self.keep(2, std::mem::size_of_val(&seen[..]))?;
+        self.keep(3, std::mem::size_of_val(&sinks[..]))?;
+        // The keys and values too: read where they are they came 5% later (GitHub's virtual M1, 512 rows of 2,048 to 8,192
+        // keys, 2026-12-31), and a command that did not end would read a cache that is gone.
+        let head_bytes = asked.keys * attn_rows::q8_row_len(d);
+        for (which, (from, apart)) in [(asked.k, asked.k_head), (asked.v, asked.v_head)]
+            .into_iter()
+            .enumerate()
+        {
+            self.keep(4 + which, heads / asked.a_group * head_bytes)?;
+            // SAFETY: as below.
+            let to = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.kept[4 + which].contents().as_ptr() as *mut u8,
+                    heads / asked.a_group * head_bytes,
+                )
+            };
+            to.par_chunks_mut(head_bytes)
+                .enumerate()
+                .for_each(|(head, to)| to.copy_from_slice(&from[head * apart..][..head_bytes]));
+        }
+        // SAFETY: each buffer is at least that long and shared, and no command of ours runs (see `multiply`).
+        unsafe {
+            let (q, out) = (
+                self.kept[0].contents().as_ptr() as *mut f32,
+                self.kept[1].contents().as_ptr() as *mut f32,
+            );
+            for (head, from) in asked.q.chunks_exact(rows * d).enumerate() {
+                std::ptr::copy_nonoverlapping(from.as_ptr(), q.add(head * padded * d), from.len());
+            }
+            for row in 0..heads * padded {
+                *out.add(row * d + row % d) = f32::NAN;
+            }
+            let to = self.kept[2].contents().as_ptr().cast();
+            std::ptr::copy_nonoverlapping(seen.as_ptr(), to, seen.len());
+            let to = self.kept[3].contents().as_ptr().cast();
+            std::ptr::copy_nonoverlapping(sinks.as_ptr(), to, sinks.len());
+        }
+        let sizes = AttentionSizes {
+            key_head: head_bytes as u64,
+            value_head: head_bytes as u64,
+            heads: narrow(heads)?,
+            rows: narrow(padded)?,
+            a_group: narrow(asked.a_group)?,
+            row_bytes: narrow(attn_rows::q8_row_len(d))?,
+            scale: asked.scale,
+            cap: asked.cap.unwrap_or(0.0),
+        };
+        autoreleasepool(|_| {
+            let commands = self
+                .queue
+                .commandBuffer()
+                .ok_or_else(|| refused("no command buffer"))?;
+            let encoder = commands
+                .computeCommandEncoder()
+                .ok_or_else(|| refused("no encoder"))?;
+            encoder.setComputePipelineState(&kernel);
+            // SAFETY: `sizes` is copied by the call; a command buffer keeps the buffers bound to it until it ends.
+            unsafe {
+                encoder.setBytes_length_atIndex(
+                    NonNull::from(&sizes).cast(),
+                    std::mem::size_of::<AttentionSizes>(),
+                    0,
+                );
+                encoder.setBuffer_offset_atIndex(Some(&self.kept[4]), 0, 1);
+                encoder.setBuffer_offset_atIndex(Some(&self.kept[5]), 0, 2);
+                encoder.setBuffer_offset_atIndex(Some(&self.kept[0]), 0, 3);
+                encoder.setBuffer_offset_atIndex(Some(&self.kept[2]), 0, 4);
+                encoder.setBuffer_offset_atIndex(Some(&self.kept[3]), 0, 5);
+                encoder.setBuffer_offset_atIndex(Some(&self.kept[1]), 0, 6);
+                // A tile of keys or values, then each simdgroup's scores and an 8 x 8 diagonal.
+                encoder.setThreadgroupMemoryLength_atIndex(a_tile_of(d) * TILE_BYTES, 0);
+                encoder.setThreadgroupMemoryLength_atIndex(
+                    SIMDGROUPS * (8 * KEYS + 64) * std::mem::size_of::<f32>(),
+                    1,
+                );
+            }
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize {
+                    width: padded / a_tile,
+                    height: heads,
+                    depth: 1,
+                },
+                MTLSize {
+                    width: THREADS,
+                    height: 1,
+                    depth: 1,
+                },
+            );
+            encoder.endEncoding();
+            to_its_end(&commands, limit)
+        })?;
+        // SAFETY: the command ended, so nothing writes the buffer until the next answer, which the borrow of `self`
+        // keeps off; it is at least that long, and any bytes are floats.
+        let all = unsafe {
+            std::slice::from_raw_parts(self.kept[1].contents().as_ptr() as *const f32, numbers)
+        };
+        Ok(all
+            .chunks_exact(padded * d)
+            .map(|head| &head[..rows * d])
             .collect())
     }
 }
