@@ -5340,6 +5340,14 @@ step's. 30B-A3B: the first ten words 12.0 ms each for 17.0, picks found 91-92% t
 often, and 4 GB of copies put the first word off 0.15 s, so experts over 4 MB are left out. A/B `SWARMLLM_BANK_KEEPS_PROMPT=0`.
 **Refuted the same night**: gpt-oss's questions of 9-31 tokens read by the processor instead of copied to the card, 1.5 s to the first word for 1.0.
 
+**Refuted by replay (2026-12-31): a better rule for which miss earns a slot, and slots shared unevenly by layer.** Prior art: Belady's
+optimum as the ceiling, and use counted with a half-life (LRFU, Lee et al. 2001; llama.cpp keeps no such bank, its experts are placed at load). Picks
+recorded over 512-640 words and played back with this machine's costs (an answer 0.52 ms and a copy 2.28 ms on gpt-oss, four copies waiting):
+gpt-oss-20b at 13 slots of 32, 16.31 ms a word as it is (least recently used, 78.3% found), 15.81 with the best rule (half-life 16 words), 12.46 with the
+future known; at 19 slots 10.84 against 10.47-10.56; the 30B at 55 slots 11.47, 11.42, 10.54. A layer's own share of the slots, learned from other questions:
+17.4 misses a word for 17.8 on gpt-oss, 34.0 for 36.0 on the 30B (0.1 ms). 3% at best, and nobody knows the future: not built. What a gpt-oss word does spend
+is its answers, ~10 of 14.5 ms. Scripts: `~/swarmllm-gate/n1231/oss/{record.sh,replay.py,uneven.py}`.
+
 **Not asked:** more picks than the one-launch sum takes, a build of F16 products, biases that are not on the card; a
 forward of more than 8 tokens (it leaves the bank alone, as before). A/B `SWARMLLM_BANK_ANSWERS=0`, the old way.
 
