@@ -1419,12 +1419,12 @@ impl SplitModel {
         // Whose prompt this is decides how many cores may read it — the
         // owner's on every one, the swarm's within the contribution level.
         let for_the_owner = kv_cache_store.serves_the_owner(request_id);
-        let experts_in_ram = self.processor_works_only_on_experts();
+        let every_core = self.a_step_may_use_every_core();
         crate::inference::cpu_pools::in_phase_pool(
             seq_len,
             cpu_layers,
             for_the_owner,
-            experts_in_ram,
+            every_core,
             || {
                 // One position, the whole model's own weights: a decode step,
                 // which may go to the card as one CUDA graph.
@@ -2884,17 +2884,11 @@ impl SplitModel {
                 // crosses.
                 // A processor layer of a prompt chunk runs whole on the card
                 // (#138 (1c)), so the activation and its mask go there instead.
-                let card_layer = match layer {
-                    LayerVariant::Dense(lw)
-                        if self
-                            .layer_devices
-                            .get(layer_idx)
-                            .is_some_and(|d| d.is_cpu()) =>
-                    {
-                        LayerOnTheCard::card_for(lw, seq_len, lora_param.is_some())
-                    }
-                    _ => None,
-                };
+                let card_layer = self
+                    .layer_devices
+                    .get(layer_idx)
+                    .filter(|d| d.is_cpu())
+                    .and_then(|_| layer.card_for_a_prompt(seq_len, lora_param.is_some()));
                 if let Some(target) = card_layer.or(self.layer_devices.get(layer_idx)) {
                     if !hidden.device().same_device(target) {
                         // A pending residual sum is taken on the device it was
@@ -2989,86 +2983,50 @@ impl SplitModel {
                             .map_err(|e| SwarmError::Internal(format!("ds_ffn: {e}")))?;
                         hidden = Residual::pending(ffn_out, residual);
                     }
-                    LayerVariant::Qwen35Attn {
-                        ref weights,
-                        ref ffn,
-                        ref attention_norm,
-                        ref post_attention_norm,
-                    } => {
-                        let (joins, x) = attention_norm
-                            .read(hidden)
-                            .map_err(|e| SwarmError::Internal(format!("q35_attn_norm: {e}")))?;
-                        self.keep_what_attention_reads(
-                            layer_idx,
-                            &x,
-                            capture_layers,
-                            &mut captured,
-                        )?;
-                        let attn = weights
-                            .forward_attn(
-                                &x,
+                    LayerVariant::Qwen35Attn { .. } | LayerVariant::Qwen35Ssm { .. } => {
+                        let step = Qwen35Step {
+                            index_pos,
+                            max_seq_len,
+                            kv_reserve,
+                            word_ids: word_ids.as_deref(),
+                            cache_home: None,
+                        };
+                        let cache = &mut layer_kv_caches[layer_idx];
+                        let state = &mut layer_ssm_states[layer_idx];
+                        let mut keep = |x: &Tensor| {
+                            self.keep_what_attention_reads(
+                                layer_idx,
+                                x,
+                                capture_layers,
+                                &mut captured,
+                            )
+                        };
+                        hidden = match card_layer {
+                            None => qwen35_layer(
+                                layer,
+                                hidden,
                                 masks.causal.as_ref(),
-                                index_pos,
-                                &mut layer_kv_caches[layer_idx],
-                                max_seq_len,
-                                kv_reserve,
-                            )
-                            .map_err(|e| SwarmError::Internal(format!("q35_attn: {e}")))?;
-                        let (joins, normed) = joins
-                            .with(attn)
-                            .and_then(|h| post_attention_norm.read(h))
-                            .map_err(|e| {
-                                SwarmError::Internal(format!("q35_post_attn_norm: {e}"))
-                            })?;
-                        let ffn_out = ffn
-                            .forward(&normed, joins.before(), None)
-                            .map_err(|e| SwarmError::Internal(format!("q35_ffn: {e}")))?;
-                        hidden = joins.with(ffn_out).map_err(SwarmError::internal)?;
-                    }
-                    LayerVariant::Qwen35Ssm {
-                        ref weights,
-                        ref words,
-                        ref ffn,
-                        ref attention_norm,
-                        ref post_attention_norm,
-                    } => {
-                        let mut beside = None;
-                        if let Some(words) = words {
-                            let (joined, kept) = join_word_groups(
-                                words,
-                                &hidden.into_tensor().map_err(SwarmError::internal)?,
-                                word_ids.as_deref(),
-                                layer_ssm_states[layer_idx].as_ref(),
-                                index_pos,
-                            )?;
-                            hidden = Residual::Ready(joined);
-                            beside = Some(kept);
-                        }
-                        let (joins, x) = attention_norm
-                            .read(hidden)
-                            .map_err(|e| SwarmError::Internal(format!("q35_ssm_norm: {e}")))?;
-                        self.keep_what_attention_reads(
-                            layer_idx,
-                            &x,
-                            capture_layers,
-                            &mut captured,
-                        )?;
-                        let ssm_out = weights
-                            .forward_deltanet(
-                                &x,
-                                beside.as_ref(),
-                                &mut layer_ssm_states[layer_idx],
-                                index_pos,
-                            )
-                            .map_err(|e| SwarmError::Internal(format!("q35_deltanet: {e}")))?;
-                        let (joins, normed) = joins
-                            .with(ssm_out)
-                            .and_then(|h| post_attention_norm.read(h))
-                            .map_err(|e| SwarmError::Internal(format!("q35_post_ssm_norm: {e}")))?;
-                        let ffn_out = ffn
-                            .forward(&normed, joins.before(), None)
-                            .map_err(|e| SwarmError::Internal(format!("q35_ssm_ffn: {e}")))?;
-                        hidden = joins.with(ffn_out).map_err(SwarmError::internal)?;
+                                &step,
+                                cache,
+                                state,
+                                &mut keep,
+                            )?,
+                            Some(card) => {
+                                let (h, m) = qwen35_layer_on_the_card(
+                                    layer,
+                                    card,
+                                    hidden,
+                                    std::mem::take(&mut masks),
+                                    seq_len,
+                                    &step,
+                                    cache,
+                                    state,
+                                    &mut keep,
+                                )?;
+                                masks = m;
+                                h
+                            }
+                        };
                     }
                     LayerVariant::Inkling2(run) => {
                         let step = crate::inference::layers::inkling2::Step {
@@ -3741,12 +3699,12 @@ impl SplitModel {
         let for_the_owner = items
             .iter()
             .any(|i| kv_cache_store.serves_the_owner(i.request_id));
-        let experts_in_ram = self.processor_works_only_on_experts();
+        let every_core = self.a_step_may_use_every_core();
         crate::inference::cpu_pools::in_phase_pool(
             seq_len,
             cpu_layers,
             for_the_owner,
-            experts_in_ram,
+            every_core,
             || self.forward_batch_body(items, kv_cache_store, capture, every_row),
         )
     }
@@ -4852,18 +4810,7 @@ fn dense_layer_on_the_card(
         }
         Err(e) => e,
     };
-    note_a_layer_stayed_on_the_processor(&e);
-    if let (Some(c), Some(held)) = (cache.as_mut(), held) {
-        c.truncate(held);
-    }
-    let down = |what: &str, t: candle_core::Result<Tensor>| {
-        t.and_then(|t| t.to_device(&Device::Cpu))
-            .map_err(|e| SwarmError::Internal(format!("{what} back to the processor: {e}")))
-    };
-    let hidden = Residual::Ready(down("activation", hidden.into_tensor())?);
-    let masks = masks
-        .to_device(&Device::Cpu)
-        .map_err(|e| SwarmError::Internal(format!("mask back to the processor: {e}")))?;
+    let (hidden, masks) = back_to_the_processor(&e, cache, held, hidden, masks)?;
     let h = dense_layer(
         lw,
         None,
@@ -4879,9 +4826,199 @@ fn dense_layer_on_the_card(
     Ok((h, masks))
 }
 
+/// What a processor-held layer the card refused is run again from: its input
+/// and mask on the processor, its cache cut back to the `held` positions it
+/// had.
+fn back_to_the_processor(
+    refused: &SwarmError,
+    cache: &mut Option<LayerKv>,
+    held: Option<usize>,
+    hidden: Residual,
+    masks: ForwardMasks,
+) -> Result<(Residual, ForwardMasks), SwarmError> {
+    note_a_layer_stayed_on_the_processor(refused);
+    if let (Some(c), Some(held)) = (cache.as_mut(), held) {
+        c.truncate(held);
+    }
+    let hidden = hidden
+        .into_tensor()
+        .and_then(|t| t.to_device(&Device::Cpu))
+        .map_err(|e| SwarmError::Internal(format!("activation back to the processor: {e}")))?;
+    let masks = masks
+        .to_device(&Device::Cpu)
+        .map_err(|e| SwarmError::Internal(format!("mask back to the processor: {e}")))?;
+    Ok((Residual::Ready(hidden), masks))
+}
+
+/// What a Qwen 3.5 layer's forward reads besides its weights, its rows and
+/// what the conversation keeps in it.
+#[derive(Clone, Copy)]
+struct Qwen35Step<'a> {
+    index_pos: usize,
+    max_seq_len: usize,
+    kv_reserve: usize,
+    /// The step's tokens, for a layer that reads the table of word groups.
+    word_ids: Option<&'a [u32]>,
+    /// Where the attention's cache is kept, when that is not where the layer
+    /// runs.
+    cache_home: Option<&'a Device>,
+}
+
+/// One Qwen 3.5 layer's forward, attention or recurrent, from the residual
+/// stream to the residual stream. `keep` is shown what its first half reads.
+fn qwen35_layer(
+    layer: &LayerVariant,
+    hidden: Residual,
+    mask: Option<&Tensor>,
+    step: &Qwen35Step<'_>,
+    cache: &mut Option<LayerKv>,
+    state: &mut Option<SsmState>,
+    keep: &mut dyn FnMut(&Tensor) -> Result<(), SwarmError>,
+) -> Result<Residual, SwarmError> {
+    let failed = |what: &str, e: candle_core::Error| SwarmError::Internal(format!("{what}: {e}"));
+    let (ffn, norm, post_norm) = match layer {
+        LayerVariant::Qwen35Attn {
+            ffn,
+            attention_norm,
+            post_attention_norm,
+            ..
+        }
+        | LayerVariant::Qwen35Ssm {
+            ffn,
+            attention_norm,
+            post_attention_norm,
+            ..
+        } => (ffn, attention_norm, post_attention_norm),
+        _ => {
+            return Err(SwarmError::Internal(
+                "not a layer of the Qwen 3.5 kinds".into(),
+            ))
+        }
+    };
+    let mut hidden = hidden;
+    let mut beside = None;
+    if let LayerVariant::Qwen35Ssm {
+        words: Some(words), ..
+    } = layer
+    {
+        let streams = hidden.into_tensor().map_err(SwarmError::internal)?;
+        let (joined, kept) = join_word_groups(
+            words,
+            &streams,
+            step.word_ids,
+            state.as_ref(),
+            step.index_pos,
+        )?;
+        hidden = Residual::Ready(joined);
+        beside = Some(kept);
+    }
+    let (joins, x) = norm.read(hidden).map_err(|e| failed("q35_norm", e))?;
+    keep(&x)?;
+    let out = match layer {
+        LayerVariant::Qwen35Attn { weights, .. } => weights
+            .forward_attn(
+                &x,
+                mask,
+                step.index_pos,
+                cache,
+                step.cache_home,
+                step.max_seq_len,
+                step.kv_reserve,
+            )
+            .map_err(|e| failed("q35_attn", e))?,
+        LayerVariant::Qwen35Ssm { weights, .. } => weights
+            .forward_deltanet(&x, beside.as_ref(), state, step.index_pos)
+            .map_err(|e| failed("q35_deltanet", e))?,
+        _ => unreachable!("matched above"),
+    };
+    let (joins, normed) = joins
+        .with(out)
+        .and_then(|h| post_norm.read(h))
+        .map_err(|e| failed("q35_post_norm", e))?;
+    let ffn_out = ffn
+        .forward(&normed, joins.before(), None)
+        .map_err(|e| failed("q35_ffn", e))?;
+    joins.with(ffn_out).map_err(SwarmError::internal)
+}
+
+/// [`dense_layer_on_the_card`] for a Qwen 3.5 layer: whole on `card` for a
+/// prompt chunk, its attention cache kept at home and its recurrent state LENT
+/// (`SsmState::lent_to`), so a chunk the card refuses — at the layer's last
+/// product, or as its state comes home — runs on the processor from what the
+/// conversation held before it.
+#[allow(clippy::too_many_arguments)]
+fn qwen35_layer_on_the_card(
+    layer: &LayerVariant,
+    card: &Device,
+    hidden: Residual,
+    masks: ForwardMasks,
+    seq_len: usize,
+    step: &Qwen35Step<'_>,
+    cache: &mut Option<LayerKv>,
+    state: &mut Option<SsmState>,
+    keep: &mut dyn FnMut(&Tensor) -> Result<(), SwarmError>,
+) -> Result<(Residual, ForwardMasks), SwarmError> {
+    let from = step.index_pos;
+    let held = cache.as_ref().filter(|_| from > 0);
+    let held = Some(held.map_or(0, |c| c.current_seq_len()));
+    let home = Device::Cpu;
+    let mut on_the_card = || -> Result<Residual, SwarmError> {
+        let moving =
+            |e: candle_core::Error| SwarmError::Internal(format!("layer to the card: {e}"));
+        let readied = layer.readied_on(card, from + seq_len).map_err(moving)?;
+        let mut lent = match state.as_mut().filter(|_| from > 0) {
+            None => None,
+            Some(own) => {
+                own.follow(&home).map_err(moving)?;
+                Some(own.lent_to(card).map_err(moving)?)
+            }
+        };
+        let there = Qwen35Step {
+            cache_home: Some(&home),
+            ..*step
+        };
+        let out = qwen35_layer(
+            &readied,
+            hidden.clone(),
+            masks.causal.as_ref(),
+            &there,
+            cache,
+            &mut lent,
+            keep,
+        )?;
+        if let Some(stepped) = lent {
+            SsmState::bring_home(state, stepped, from, &home)
+                .map_err(|e| SwarmError::Internal(format!("recurrent state home: {e}")))?;
+        }
+        Ok(out)
+    };
+    let e = match on_the_card() {
+        Ok(h) => {
+            note_a_layer_ran_on_the_card();
+            return Ok((h, masks));
+        }
+        Err(e) => e,
+    };
+    let (hidden, masks) = back_to_the_processor(&e, cache, held, hidden, masks)?;
+    let mask = masks.causal.as_ref();
+    let h = qwen35_layer(layer, hidden, mask, step, cache, state, keep)?;
+    Ok((h, masks))
+}
+
+/// Processor-held layers that read a prompt chunk whole on the card since the
+/// process began — how a test tells one that ran there from one refused.
+static LAYERS_RUN_WHOLE_ON_THE_CARD: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn layers_run_whole_on_the_card() -> usize {
+    LAYERS_RUN_WHOLE_ON_THE_CARD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Logged once per process: a processor-held layer has read a prompt chunk
 /// whole on the card (#138 (1c)) — the mechanism fired.
 fn note_a_layer_ran_on_the_card() {
+    LAYERS_RUN_WHOLE_ON_THE_CARD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         tracing::info!(

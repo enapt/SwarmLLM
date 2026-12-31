@@ -1418,6 +1418,7 @@ impl SplitModel {
                         mask.as_ref(),
                         cache.len,
                         &mut cache.kv,
+                        None,
                         max_seq_len,
                         kv_reserve,
                     )

@@ -36,17 +36,29 @@ impl Qwen35AttnWeights {
         super::rope_over_heads(x, &cos, &sin, self.rope_dim, true)
     }
 
+    /// `cache_home`: where the cache is kept when that is not where the layer
+    /// runs, as `LayerWeights::attend`'s.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_attn(
         &self,
         x: &Tensor,
         mask: Option<&Tensor>,
         index_pos: usize,
         kv_cache: &mut Option<LayerKv>,
+        cache_home: Option<&Device>,
         max_seq_len: usize,
         kv_reserve: usize,
     ) -> CandleResult<Tensor> {
         let heads = self.heads(x)?;
-        let y = self.attend(&heads, mask, index_pos, kv_cache, max_seq_len, kv_reserve)?;
+        let y = self.attend(
+            &heads,
+            mask,
+            index_pos,
+            kv_cache,
+            cache_home,
+            max_seq_len,
+            kv_reserve,
+        )?;
         self.gated_projection(&y, &heads.gate)
     }
 
@@ -69,6 +81,7 @@ impl Qwen35AttnWeights {
                 r.mask,
                 r.index_pos,
                 r.own,
+                None,
                 max_seq_len,
                 r.kv_reserve,
             )?);
@@ -115,12 +128,14 @@ impl Qwen35AttnWeights {
 
     /// One request's heads turned to its position, written to its cache and
     /// attended: `[1, seq, n_head · head_dim]`.
+    #[allow(clippy::too_many_arguments)]
     fn attend(
         &self,
         heads: &AttnHeads,
         mask: Option<&Tensor>,
         index_pos: usize,
         kv_cache: &mut Option<LayerKv>,
+        cache_home: Option<&Device>,
         max_seq_len: usize,
         kv_reserve: usize,
     ) -> CandleResult<Tensor> {
@@ -134,8 +149,9 @@ impl Qwen35AttnWeights {
             )
         });
 
+        let device = q.device();
         let storage = super::kv_storage(
-            q.device().is_cuda(),
+            cache_home.unwrap_or(device).is_cuda(),
             super::KvAttention::Standard,
             self.n_head,
             self.n_kv_head,
@@ -153,6 +169,12 @@ impl Qwen35AttnWeights {
                 index.beside_the_keys(&k, rows, kv_cache.as_ref(), storage, index_pos, &turns)?
             }
         };
+        // A cache kept elsewhere takes the new rows there, and its history
+        // comes to the queries.
+        let (k, v) = match cache_home {
+            None => (k, v),
+            Some(home) => (k.to_device(home)?, v.to_device(home)?),
+        };
         let (kept, v) = super::append_to_cache(
             kv_cache,
             &k,
@@ -163,6 +185,13 @@ impl Qwen35AttnWeights {
             kv_reserve,
             None,
         )?;
+        let (kept, v) = match cache_home {
+            None => (kept, v),
+            Some(_) => (
+                super::history_sent_up(&kept, device)?,
+                super::history_sent_up(&v, device)?,
+            ),
+        };
         // The index's own heads come after the layer's.
         let k = kept.narrow(1, 0, self.n_kv_head)?;
         if let Some((index, rows)) = index.filter(|(i, _)| i.chooses(index_pos + seq_len - 1)) {
@@ -185,8 +214,9 @@ impl Qwen35AttnWeights {
             );
         }
 
-        let mirror = kv_cache.as_ref().and_then(|c| c.flash_operands());
+        let mirror = kv_cache.as_ref().filter(|_| cache_home.is_none());
         let mirror = mirror
+            .and_then(|c| c.flash_operands())
             .map(|(k, v)| Ok::<_, candle_core::Error>((k.narrow(2, 0, self.n_kv_head)?, v)))
             .transpose()?;
         let y = crate::inference::prof::timed!(
@@ -3685,7 +3715,7 @@ fn delta_rule_entry(base: &str, d: usize) -> (std::borrow::Cow<'static, str>, u3
 /// PTX for the card kernel, compiled from `kernels/delta_rule.cu` by
 /// `build.rs` and loaded through candle's `get_or_load_custom_func`.
 #[cfg(feature = "candle-cuda")]
-const DELTA_RULE_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/delta_rule.ptx"));
+pub(crate) const DELTA_RULE_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/delta_rule.ptx"));
 
 /// [`delta_rule_cpu`]'s twin on a card: every token of the layer in ONE launch
 /// of `kernels/delta_rule.cu` (llama.cpp's `gated_delta_net_cuda`, a warp per

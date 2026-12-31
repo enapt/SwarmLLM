@@ -3055,6 +3055,231 @@ fn a_prompt_chunk_read_whole_on_the_card_gives_the_processors_answer_with(eight_
     }
 }
 
+/// A model of Qwen 3.5's two kinds of layer on the processor, one recurrent and
+/// one of attention, over the dense test model's embedding and head.
+fn a_qwen35_test_model(hidden: usize) -> SplitModel {
+    use crate::inference::layers::{
+        DeltaNetWeights, OutputGate, Qwen35AttnWeights, ValueHeadOrder,
+    };
+    let device = Device::Cpu;
+    let mut model = make_test_split_model(2, hidden);
+    let LayerVariant::Dense(dense) = model.layers[0].clone() else {
+        unreachable!("the test model is dense")
+    };
+    let norm = || make_rms_norm_dim(hidden, &device).into();
+    let (nk, nv, d) = (2, 4, 16);
+    let channels = 2 * nk * d + nv * d;
+    let per_head = || Tensor::randn(0f32, 0.3, (nv,), &device).unwrap();
+    model.layers[0] = LayerVariant::Qwen35Ssm {
+        weights: DeltaNetWeights {
+            wqkv: make_qmatmul(hidden, channels, &device),
+            wz: make_qmatmul(hidden, nv * d, &device),
+            w_beta: make_qmatmul(hidden, nv, &device),
+            w_alpha: make_qmatmul(hidden, nv, &device),
+            dt_bias: per_head(),
+            a: per_head().abs().unwrap().neg().unwrap(),
+            conv1d: Tensor::randn(0f32, 0.3, (channels, 4), &device).unwrap(),
+            ssm_norm: make_rms_norm_dim(d, &device),
+            ssm_out: make_qmatmul(nv * d, hidden, &device),
+            n_k_heads: nk,
+            k_head_dim: d,
+            n_v_heads: nv,
+            v_head_dim: d,
+            conv_kernel: 4,
+            eps: 1e-6,
+            out_heads: ValueHeadOrder::Tiled,
+            out_gate: OutputGate::Silu,
+        },
+        words: None,
+        ffn: dense.ffn.clone(),
+        attention_norm: norm(),
+        post_attention_norm: norm(),
+    };
+    let (heads, head_dim) = (dense.n_head, dense.head_dim);
+    model.layers[1] = LayerVariant::Qwen35Attn {
+        weights: Qwen35AttnWeights {
+            wq_gate: make_qmatmul(hidden, 2 * heads * head_dim, &device),
+            wk: make_qmatmul(hidden, heads * head_dim, &device),
+            wv: make_qmatmul(hidden, heads * head_dim, &device),
+            wo: make_qmatmul(heads * head_dim, hidden, &device),
+            q_norm: make_rms_norm_dim(head_dim, &device),
+            k_norm: make_rms_norm_dim(head_dim, &device),
+            n_head: heads,
+            n_kv_head: heads,
+            head_dim,
+            cos: dense.cos.clone(),
+            sin: dense.sin.clone(),
+            rope_dim: dense.rope_dim,
+            index: None,
+        },
+        ffn: dense.ffn.clone(),
+        attention_norm: norm(),
+        post_attention_norm: norm(),
+    };
+    model
+}
+
+/// What a request's layers keep, all of it: each cache's rows and each
+/// recurrent state with the one its last step read, and where they are.
+fn what_a_request_keeps(store: &KvCacheStore, model: &SplitModel, request: &str) -> Vec<Vec<f32>> {
+    let flat = |t: &Tensor| -> Vec<f32> {
+        assert!(t.device().is_cpu(), "kept at home");
+        let t = t.flatten_all().unwrap();
+        let t = t.to_dtype(candle_core::DType::F32).unwrap();
+        t.to_vec1().unwrap()
+    };
+    let entry = store.get_or_create(model.kv_model_key(), request, 2);
+    let mut all = Vec::new();
+    for c in entry.layers.iter().flatten() {
+        all.push(flat(&c.k().unwrap().unwrap()));
+        all.push(flat(&c.v().unwrap().unwrap()));
+    }
+    for s in entry.ssm_states.iter().flatten() {
+        let mut s = s.clone();
+        all.push(vec![s.positions() as f32]);
+        all.push(flat(&s.current().recurrent_state));
+        all.push(flat(&s.current().conv_state));
+        // Taken back to where its last step began, and what stands there.
+        let last = s.positions() - 1;
+        if s.rewind_to(last).unwrap() {
+            all.push(flat(&s.current().recurrent_state));
+        }
+    }
+    all
+}
+
+/// Qwen 3.5's two kinds of processor-held layer read a prompt chunk whole on
+/// the card, as a dense one does (#138 (1c)): the same answers and the same
+/// kept cache and state to the bit with the processor standing in for the
+/// card, over a chunk from the start, one that goes on and a word.
+#[test]
+fn a_recurrent_models_prompt_read_whole_on_the_card_gives_the_processors_answer() {
+    use crate::inference::layers::{
+        let_processor_layers_read_prompts_on, PROMPT_ON_CARD_MIN_TOKENS,
+    };
+    let (device, hidden, chunk) = (Device::Cpu, 128, PROMPT_ON_CARD_MIN_TOKENS + 8);
+    let mut model = a_qwen35_test_model(hidden);
+    model.layer_devices = vec![device.clone(); 2];
+    let store = KvCacheStore::new(std::time::Duration::from_secs(600));
+    let rows = |n: usize| Tensor::randn(0f32, 1.0, (1, n, hidden), &device).unwrap();
+    let steps = [(rows(chunk), 0), (rows(chunk), chunk), (rows(1), 2 * chunk)];
+    let run = |model: &mut SplitModel, request: &str| -> Vec<Vec<f32>> {
+        let mut all = Vec::new();
+        for (x, at) in &steps {
+            let y = model.forward(x, *at, &store, request).unwrap();
+            all.push(y.flatten_all().unwrap().to_vec1().unwrap());
+            all.extend(what_a_request_keeps(&store, model, request));
+        }
+        all
+    };
+    let processor = run(&mut model, "processor");
+    for layer in &model.layers {
+        assert!(layer.card_for_a_prompt(chunk, false).is_none());
+    }
+    let given = let_processor_layers_read_prompts_on(&mut model.layers, &device, true, true);
+    assert_eq!(given.projection_layers, 2);
+    for layer in &model.layers {
+        assert!(layer.card_for_a_prompt(chunk, false).is_some());
+        assert!(layer.card_for_a_prompt(chunk, true).is_none(), "an adapter");
+        let few = PROMPT_ON_CARD_MIN_TOKENS - 1;
+        assert!(layer.card_for_a_prompt(few, false).is_none());
+        assert!(layer.readied_on(&device, chunk).is_ok());
+    }
+    let ran = crate::inference::split::executor::layers_run_whole_on_the_card();
+    assert_eq!(run(&mut model, "card"), processor);
+    // Two layers, two chunks; other tests may add to the count.
+    let now = crate::inference::split::executor::layers_run_whole_on_the_card();
+    assert!(now >= ran + 4, "{ran} -> {now}");
+}
+
+/// A recurrent layer's state is LENT to a chunk run on the card: whatever
+/// became of the chunk, the layer's own state stands as it did, and a step
+/// from it on the processor answers as if none had been tried.
+#[test]
+fn a_chunk_the_card_refused_left_the_recurrent_state_alone() {
+    let device = Device::Cpu;
+    let model = a_qwen35_test_model(128);
+    let LayerVariant::Qwen35Ssm { weights, .. } = &model.layers[0] else {
+        unreachable!("the first layer is recurrent")
+    };
+    let rows = |n: usize| Tensor::randn(0f32, 1.0, (1, n, 128), &device).unwrap();
+    let flat = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    let (first, refused, second) = (rows(40), rows(40), rows(40));
+    let mut own = None;
+    weights.forward_deltanet(&first, None, &mut own, 0).unwrap();
+    let stood = flat(&own.as_ref().unwrap().current().recurrent_state);
+    let mut plain = own.clone();
+
+    let mut lent = Some(own.as_ref().unwrap().lent_to(&device).unwrap());
+    weights
+        .forward_deltanet(&refused, None, &mut lent, 40)
+        .unwrap();
+    drop(lent);
+    let own_now = own.as_ref().unwrap();
+    assert_eq!(flat(&own_now.current().recurrent_state), stood);
+    assert_eq!(own_now.positions(), 40);
+
+    // The next chunk lent and brought home, beside one that never left.
+    let mut lent = Some(own_now.lent_to(&device).unwrap());
+    let there = weights
+        .forward_deltanet(&second, None, &mut lent, 40)
+        .unwrap();
+    SsmState::bring_home(&mut own, lent.unwrap(), 40, &device).unwrap();
+    let here = weights
+        .forward_deltanet(&second, None, &mut plain, 40)
+        .unwrap();
+    assert_eq!(flat(&there), flat(&here));
+    let (mut own, mut plain) = (own.unwrap(), plain.unwrap());
+    let state = |s: &SsmState| flat(&s.current().recurrent_state);
+    assert_eq!(state(&own), state(&plain));
+    // And both are taken back to where that chunk began.
+    own.rewind_to(40).unwrap();
+    plain.rewind_to(40).unwrap();
+    assert_eq!((state(&own), state(&plain)), (stood.clone(), stood));
+}
+
+/// The same on a real card: a model whose layers the processor holds answers a
+/// prompt chunk within a card's rounding of the processor's own, its caches
+/// and states kept at home.
+#[cfg(feature = "candle-cuda")]
+#[test]
+fn a_recurrent_models_prompt_goes_to_the_card_whole_and_comes_home() {
+    use crate::inference::layers::let_processor_layers_read_prompts_on;
+    let _card = crate::inference::cuda_graph::card_to_itself();
+    let Ok(card) = Device::new_cuda(0) else {
+        return;
+    };
+    let (device, hidden) = (Device::Cpu, 128);
+    let mut model = a_qwen35_test_model(hidden);
+    model.layer_devices = vec![device.clone(); 2];
+    let store = KvCacheStore::new(std::time::Duration::from_secs(600));
+    let rows = |n: usize| Tensor::randn(0f32, 1.0, (1, n, hidden), &device).unwrap();
+    let steps = [(rows(40), 0), (rows(45), 40), (rows(1), 85)];
+    let mut run = |model: &mut SplitModel, request: &str| -> Vec<Vec<f32>> {
+        let mut all = Vec::new();
+        for (x, at) in &steps {
+            let y = model.forward(x, *at, &store, request).unwrap();
+            let y = y.to_device(&device).unwrap();
+            all.push(y.flatten_all().unwrap().to_vec1().unwrap());
+            all.extend(what_a_request_keeps(&store, model, request));
+        }
+        all
+    };
+    let processor = run(&mut model, "processor");
+    let_processor_layers_read_prompts_on(&mut model.layers, &card, true, true);
+    let ran = crate::inference::split::executor::layers_run_whole_on_the_card();
+    let on_card = run(&mut model, "card");
+    let now = crate::inference::split::executor::layers_run_whole_on_the_card();
+    assert_eq!(now, ran + 4, "two layers of two chunks, none refused");
+    assert_eq!(on_card.len(), processor.len());
+    for (i, (a, b)) in on_card.iter().zip(&processor).enumerate() {
+        assert_eq!(a.len(), b.len(), "{i}");
+        let size = b.iter().fold(1e-6f32, |m, x| m.max(x.abs()));
+        let apart = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(apart <= 2e-3 * size, "{i}: {apart} of {size}");
+    }
+}
+
 /// A range ending the model serves from the output head its model process
 /// already holds — the very weight, never a second copy — and only where the
 /// lend IS the file's `output.weight` on the load's device (#458: a second
