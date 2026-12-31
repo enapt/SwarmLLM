@@ -466,7 +466,8 @@ pub enum WorkerMsg {
     /// what a growth of this worker loads into before the driver gives it
     /// any (#481 (5)); `None` from a worker older than the field.
     /// `by_the_driver_bytes`: what the driver itself says is free
-    /// (`split::card_free_by_the_driver`), which the running model goes by
+    /// (`split::card_free_by_the_driver`; asked of a worker with no model
+    /// yet only), which the running model goes by
     /// (`kv_budget::budget_reconciled_with_device`).
     CardFree {
         free_bytes: Option<u64>,

@@ -20370,7 +20370,13 @@ async fn handle_daemon_msg(
             let free_bytes = crate::inference::split::card_free_for_a_load();
             let reusable_bytes = crate::inference::split::card_pool_reusable_for_a_load()
                 .map(|pool| pool.saturating_add(guess_copy_on_the_card(models)));
-            let by_the_driver_bytes = crate::inference::split::card_free_by_the_driver();
+            // Of a worker that holds nothing yet only: it sizes a whole model's
+            // load, and reading it may hand the pool's freed memory back to the
+            // driver, which `reusable_bytes` above has already counted.
+            let by_the_driver_bytes = models
+                .is_empty()
+                .then(crate::inference::split::card_free_by_the_driver)
+                .flatten();
             tracing::info!(
                 free_mb = free_bytes.map(|b| b / (1024 * 1024)),
                 by_the_driver_mb = by_the_driver_bytes.map(|b| b / (1024 * 1024)),

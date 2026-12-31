@@ -1086,12 +1086,16 @@ struct PromotionInputs {
 ///   budget it was split at by the shortfall; the worker's own share is not
 ///   added back — the budget never counted it (it is the card less OTHER
 ///   programs' memory), so adding it would promote every such split at once.
+///   And one such move that missed (`promotion_missed`) is the last of its
+///   worker: what a worker is charged and has not filled yet hides as much of
+///   other programs' memory, so the budget rises with nothing given back, and
+///   a small shortfall was "gained" again at every request.
 fn should_return_to_gpu(i: &PromotionInputs) -> bool {
     if !promotion_is_worth_weighing(i) || i.budget_mb == 0 {
         return false;
     }
     if i.split_by_the_load
-        .is_some_and(|split| split.would_split_again(i.budget_mb))
+        .is_some_and(|split| i.promotion_missed || split.would_split_again(i.budget_mb))
     {
         return false;
     }
@@ -1848,7 +1852,8 @@ struct WorkerHandle {
     /// to the card, and this one was placed wholly on the processor all the
     /// same — set by the spawn ([`ModelProcessPool::get_or_spawn_once`]). It is
     /// then never moved for a card split ([`PromotionInputs::promotion_missed`],
-    /// #498); a whole move is weighed as before.
+    /// #498), nor whole where its load's reading split it ([`SplitByTheLoad`]);
+    /// any other whole move is weighed as before.
     promotion_missed: bool,
     /// What the card would have to give this model, as admission priced it at
     /// spawn — 0 when the geometry could not be read.
@@ -34822,6 +34827,13 @@ mod admission_tests {
         );
         assert!(should_return_to_gpu(&PromotionInputs {
             budget_mb: 6_141 + 600,
+            ..split
+        }));
+        // Such a move was made once and its load split the model again: the
+        // rise was not room (2027-01-01), and it is not tried a second time.
+        assert!(!should_return_to_gpu(&PromotionInputs {
+            budget_mb: 6_141 + 600,
+            promotion_missed: true,
             ..split
         }));
         // The control: without the record, the room alone moves it.

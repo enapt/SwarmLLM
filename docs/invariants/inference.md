@@ -15056,6 +15056,15 @@ What a change must keep:
 A/B `SWARMLLM_TABLE_BEFORE_LAYERS=0`. Tests `a_split_whose_load_reads_room_for_every_layer_moves_only_the_table`,
 `a_whole_placement_short_by_less_than_its_word_table_moves_the_table`, `a_split_spawn_reads_the_card_its_worker_will_load_on`.
 
+**Two edges of it, found by review the same morning.** A model with its output head tied to its word table keeps the table on the
+card, so it can still be split by the lower reading, short by as little as 148 MB. The rule that such a split waits until the card
+has GAINED its shortfall (`SplitByTheLoad`) took a rise of the budget for room another program gave back; but the budget is the
+card less what others hold, and what others hold is read as the card's use less what our workers are CHARGED, so a worker that has
+not filled its cache yet hides up to that much of theirs. A rise of ~330 MB with nothing freed would have retired the worker at
+every request. `should_return_to_gpu` now also reads `promotion_missed`: such a move that missed is the last of its worker (which
+an idle quarter of an hour ends). And the driver's figure is asked only of a worker that holds no model: reading it may hand the
+pool's freed memory back to the driver, after `reusable_bytes` had counted it for a growth.
+
 ## A split's next guesses are made where it ends (2026-12-24, FUTURE_WORK #745, #751)
 
 A round of a split is a trip: the coordinator sends the last word and its guesses through the segments, the last one walks them and answers the
