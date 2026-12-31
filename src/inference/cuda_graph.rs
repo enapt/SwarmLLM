@@ -2691,6 +2691,76 @@ mod cuda {
         Ok((each(began.elapsed()), each(host)))
     }
 
+    /// Every kernel of every module this build launches is a module of its own
+    /// (`candle_core::cuda_backend::ptx_parts`): one that is not makes the
+    /// driver compile its whole module, 9 s of `quantized.ptx` before a
+    /// computer's first word.
+    #[test]
+    fn every_card_kernel_loads_alone() {
+        use crate::inference::{clock_hold, decode_attn, fast_math, tree_rank};
+        use candle_core::cuda_backend::kernels as k;
+        let _card_to_itself = super::card_to_itself();
+        let Ok(device) = candle_core::Device::new_cuda(0) else {
+            eprintln!("SKIPPED: no card");
+            return;
+        };
+        let candle_core::Device::Cuda(dev) = &device else {
+            unreachable!("a card device");
+        };
+        if std::env::var_os("SWARMLLM_CARD_KERNELS").is_some() {
+            eprintln!("SKIPPED: SWARMLLM_CARD_KERNELS is set");
+            return;
+        }
+        let kernels = |ptx: &'static str| -> Vec<&'static str> {
+            let named = ptx.lines().filter_map(|line| line.split_once(".entry "));
+            named
+                .map(|(_, rest)| rest.trim_end_matches(['(', ')', ' ']))
+                .collect()
+        };
+        let mut loaded = 0;
+        for module in [
+            &k::AFFINE,
+            &k::BINARY,
+            &k::CAST,
+            &k::CONV,
+            &k::FILL,
+            &k::INDEXING,
+            &k::QUANTIZED,
+            &k::REDUCE,
+            &k::SORT,
+            &k::TERNARY,
+            &k::UNARY,
+        ] {
+            for kernel in kernels(module.ptx()) {
+                let func = dev.get_or_load_func(kernel, module);
+                assert!(func.is_ok(), "{kernel}: {:?}", func.err());
+                loaded += 1;
+            }
+        }
+        for (module, ptx) in [
+            ("a test's clock hold", clock_hold::CLOCK_HOLD_PTX),
+            ("a test's decode", decode_attn::DECODE_ATTN_PTX),
+            ("a test's fused", fast_math::FUSED_DECODE_PTX),
+            ("a test's ranks", tree_rank::TREE_RANK_PTX),
+            (
+                "a test's delta rule",
+                crate::inference::layers::DELTA_RULE_PTX,
+            ),
+            (
+                "a test's cache",
+                crate::inference::split::kv_write::KV_APPEND_PTX,
+            ),
+        ] {
+            for kernel in kernels(ptx) {
+                let func = dev.get_or_load_custom_func(kernel, module, ptx);
+                assert!(func.is_ok(), "{kernel}: {:?}", func.err());
+                loaded += 1;
+            }
+        }
+        assert!(loaded > 700, "{loaded} kernels");
+        assert_eq!(dev.modules_loaded_whole(), 0);
+    }
+
     /// The parameter diff reads a captured copy as a launch named `memcpy`
     /// whose parameters name its source and destination ([`copy_of`]) — read
     /// as kernel nodes only before 2026-11-23, a copy whose source moved went

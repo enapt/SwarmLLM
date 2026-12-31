@@ -274,8 +274,60 @@ fn zero_fully_overwritten_buffers() -> bool {
 struct CudaRng(cudarc::curand::CudaRng);
 unsafe impl Send for CudaRng {}
 
+/// SwarmLLM patch: the kernels loaded so far, by name, each out of a module of
+/// its own (`ptx_parts`: the driver compiles every kernel of the module it is
+/// given, up to 20 s before a computer's first reply), and where the others
+/// lie in the module's text.
+#[derive(Default)]
+struct LoadedKernels {
+    funcs: HashMap<String, CudaFunction>,
+    parts: std::sync::OnceLock<Option<super::ptx_parts::Parts>>,
+    /// The module as it came, where a kernel could not be had alone.
+    whole: Option<Arc<cudarc::driver::CudaModule>>,
+}
+
+impl LoadedKernels {
+    fn load(
+        &mut self,
+        context: &Arc<cudarc::driver::CudaContext>,
+        fn_name: &str,
+        ptx: &str,
+    ) -> Result<CudaFunction> {
+        // Another thread may have loaded it while this one waited.
+        if let Some(func) = self.funcs.get(fn_name) {
+            return Ok(func.clone());
+        }
+        let parts = self.parts.get_or_init(|| {
+            (!whole_modules())
+                .then(|| super::ptx_parts::Parts::read(ptx))
+                .flatten()
+        });
+        let alone = parts.as_ref().and_then(|p| p.alone(ptx, fn_name));
+        let alone = alone.and_then(|alone| context.load_module(alone.into()).ok());
+        let func = match alone {
+            Some(module) => module.load_function(fn_name).w()?,
+            None => {
+                let whole = match &self.whole {
+                    Some(whole) => whole.clone(),
+                    None => context.load_module(ptx.into()).w()?,
+                };
+                self.whole = Some(whole.clone());
+                whole.load_function(fn_name).w()?
+            }
+        };
+        self.funcs.insert(fn_name.to_string(), func.clone());
+        Ok(func)
+    }
+}
+
+/// `SWARMLLM_CARD_KERNELS=whole` loads each module as it came, for comparing.
+fn whole_modules() -> bool {
+    std::env::var("SWARMLLM_CARD_KERNELS").as_deref() == Ok("whole")
+}
+
+#[derive(Default)]
 pub struct ModuleStore {
-    mdls: [Option<Arc<cudarc::driver::CudaModule>>; kernels::ALL_IDS.len()],
+    mdls: [LoadedKernels; kernels::ALL_IDS.len()],
 }
 
 #[derive(Clone)]
@@ -283,7 +335,7 @@ pub struct CudaDevice {
     id: DeviceId,
     context: Arc<cudarc::driver::CudaContext>,
     modules: Arc<std::sync::RwLock<ModuleStore>>,
-    custom_modules: Arc<std::sync::RwLock<HashMap<String, Arc<cudarc::driver::CudaModule>>>>,
+    custom_modules: Arc<std::sync::RwLock<HashMap<String, LoadedKernels>>>,
     stream: Arc<cudarc::driver::CudaStream>,
     pub(crate) blas: Arc<cudarc::cublas::CudaBlas>,
     curand: Arc<Mutex<CudaRng>>,
@@ -1329,18 +1381,16 @@ impl CudaDevice {
         // exactly the direction that flatters the change it exists to judge.
         count_kernel_launch(fn_name);
         let ms = self.custom_modules.read().unwrap();
-        if let Some(mdl) = ms.get(module_name).as_ref() {
-            let func = mdl.load_function(fn_name).w()?;
+        if let Some(func) = ms.get(module_name).and_then(|m| m.funcs.get(fn_name)) {
             return Ok(CudaFunc {
-                func,
+                func: func.clone(),
                 stream: self.stream.clone(),
             });
         }
         drop(ms);
         let mut ms = self.custom_modules.write().unwrap();
-        let cuda_module = self.context.load_module(ptx.into()).w()?;
-        ms.insert(module_name.to_string(), cuda_module.clone());
-        let func = cuda_module.load_function(fn_name).w()?;
+        let kernels = ms.entry(module_name.to_string()).or_default();
+        let func = kernels.load(&self.context, fn_name, ptx)?;
         Ok(CudaFunc {
             func,
             stream: self.stream.clone(),
@@ -1356,22 +1406,29 @@ impl CudaDevice {
         // `SWARMLLM_COUNT_KERNELS=1`; see `count_kernel_launch`.
         count_kernel_launch(fn_name);
         let ms = self.modules.read().unwrap();
-        if let Some(mdl) = ms.mdls[mdl.index()].as_ref() {
-            let func = mdl.load_function(fn_name).w()?;
+        if let Some(func) = ms.mdls[mdl.index()].funcs.get(fn_name) {
             return Ok(CudaFunc {
-                func,
+                func: func.clone(),
                 stream: self.stream.clone(),
             });
         }
         drop(ms);
         let mut ms = self.modules.write().unwrap();
-        let cuda_module = self.context.load_module(mdl.ptx().into()).w()?;
-        ms.mdls[mdl.index()] = Some(cuda_module.clone());
-        let func = cuda_module.load_function(fn_name).w()?;
+        let func = ms.mdls[mdl.index()].load(&self.context, fn_name, mdl.ptx())?;
         Ok(CudaFunc {
             func,
             stream: self.stream.clone(),
         })
+    }
+
+    /// SwarmLLM patch: how many modules had to be loaded whole because one of
+    /// their kernels could not be had alone — what a test asks.
+    pub fn modules_loaded_whole(&self) -> usize {
+        let whole = |m: &LoadedKernels| m.whole.is_some();
+        let ours = self.custom_modules.read().unwrap();
+        let candles = self.modules.read().unwrap();
+        ours.values().filter(|m| whole(m)).count()
+            + candles.mdls.iter().filter(|m| whole(m)).count()
     }
 
     pub fn cublas_handle(&self) -> Arc<cudarc::cublas::CudaBlas> {
@@ -1385,9 +1442,7 @@ impl CudaDevice {
         let stream = context.new_stream().w()?;
         let blas = cudarc::cublas::CudaBlas::new(stream.clone()).w()?;
         let curand = cudarc::curand::CudaRng::new(299792458, stream.clone()).w()?;
-        let module_store = ModuleStore {
-            mdls: [const { None }; kernels::ALL_IDS.len()],
-        };
+        let module_store = ModuleStore::default();
         Ok(Self {
             id: DeviceId::new(),
             context,
@@ -1510,9 +1565,7 @@ impl BackendDevice for CudaDevice {
         };
         let blas = cudarc::cublas::CudaBlas::new(stream.clone()).w()?;
         let curand = cudarc::curand::CudaRng::new(299792458, stream.clone()).w()?;
-        let module_store = ModuleStore {
-            mdls: [const { None }; kernels::ALL_IDS.len()],
-        };
+        let module_store = ModuleStore::default();
         Ok(Self {
             id: DeviceId::new(),
             context,

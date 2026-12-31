@@ -14,6 +14,7 @@ use half::{bf16, f16};
 #[cfg(feature = "cudnn")]
 pub mod cudnn;
 mod device;
+mod ptx_parts;
 mod error;
 mod utils;
 pub use device::{CudaDevice, DeviceId};
