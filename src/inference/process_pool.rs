@@ -1624,6 +1624,10 @@ struct WorkerHandle {
     /// the OS reclaiming its device memory are separate events, and the budget
     /// must not be handed back between them — see `exited`.
     child: Option<Child>,
+    /// Where a Mac's worker keeps the mark of its graphics
+    /// (`apple_graphics::stopped_on_purpose`).
+    #[cfg(target_os = "macos")]
+    data_dir: PathBuf,
     /// Set once the subprocess has actually been reaped, not merely signalled.
     ///
     /// `Child::start_kill` sends the signal and returns; the kernel tears the
@@ -2901,6 +2905,16 @@ impl Drop for WorkerHandle {
         // process is actually gone, which is when the OS has taken its device
         // allocations back.
         if let Some(mut child) = self.child.take() {
+            // Stopped here, in the middle of whatever it does: not something a
+            // Mac's graphics did to it. One that is gone already may be.
+            #[cfg(target_os = "macos")]
+            if let (Ok(None), Some(pid), false) = (
+                child.try_wait(),
+                child.id(),
+                self.dead.load(Ordering::Acquire),
+            ) {
+                crate::inference::apple_graphics::stopped_on_purpose(&self.data_dir, pid);
+            }
             let _ = child.start_kill();
             let exited = self.exited.clone();
             // No runtime in some unit tests; there the flag simply stays false
@@ -16703,6 +16717,17 @@ impl ModelProcessPool {
         command.env(crate::inference::worker_ipc::DAEMON_READS_CARD_STALL, "1");
         // ...and what a split's part did with its expert banks (#366 (5)).
         command.env(crate::inference::worker_ipc::DAEMON_READS_EXPERT_BANKS, "1");
+        // An owner who keeps models on the processor keeps their prompts there
+        // too, on a Mac. Same rule about an operator's own export.
+        #[cfg(target_os = "macos")]
+        {
+            let asked = crate::inference::apple_graphics::ASKED;
+            if placed_on_cpu_because == Some(CpuReason::Configured)
+                && std::env::var_os(asked).is_none()
+            {
+                command.env(asked, "0");
+            }
+        }
         // The pace it starts at (#440 step 4): a worker spawned while the
         // computer is hot is paced from its first step.
         let pace_at_spawn = self.pace_permille.load(Ordering::Acquire);
@@ -16875,6 +16900,8 @@ impl ModelProcessPool {
         ));
         let handle = WorkerHandle {
             child: Some(child),
+            #[cfg(target_os = "macos")]
+            data_dir: self.data_dir.clone(),
             exited: Arc::new(AtomicBool::new(false)),
             writer: Mutex::new(write_half),
             responses,
@@ -27110,6 +27137,8 @@ mod tests {
         });
         let handle = Arc::new(WorkerHandle {
             child: None,
+            #[cfg(target_os = "macos")]
+            data_dir: PathBuf::new(),
             exited: Arc::new(AtomicBool::new(true)),
             writer: Mutex::new(write_half),
             responses,

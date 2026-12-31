@@ -266,6 +266,20 @@ Could not tell the model's worker where a range goes — the range's own forward
   running.** For a resident worker, ask `placed_on_cpu_because` /
   `cpu_placement_reason` (#401).
 
+## "Does this Mac read prompts on its graphics?" (2026-12-31)
+
+`GET /api/admin/peers` → `apple_graphics` says it for every Mac, this one included in what it announces: `state`, the last `trouble` and how
+many there were, and for the matrix products and the attention the largest call timed on both sides. In the node's own log:
+
+| Line | What it says |
+|---|---|
+| `Prompts may be read on this Mac's graphics` | the kernels are ready; each kind of call is timed three times on both sides, then the faster keeps it |
+| `Prompts stay on the processor` | why not: asked off, too old a chip, an earlier `wrong` answer or a Mac that `went_down` in the middle of a command |
+| `This Mac's graphics did not answer right` | a check refused an answer; the processor worked it out again, and reads prompts from there on |
+
+What went wrong outlives the restart (`inference/apple_graphics/mark.rs`, a file in the data folder). `SWARMLLM_APPLE_GRAPHICS=0` turns them off,
+`SWARMLLM_APPLE_ATTENTION=0` leaves them the products alone. How they are checked: `docs/plans/apple_gpu.md` § 6.
+
 ## "Why did my machine run this itself instead of using the swarm?"
 
 A node that holds every layer of a model decides, on every pipeline assembly,

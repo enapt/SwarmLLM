@@ -1,5 +1,5 @@
 //! A prompt's matrix products on the graphics of an Apple Silicon Mac
-//! (`docs/plans/apple_gpu.md`; off unless [`ASKED`] is set).
+//! (`docs/plans/apple_gpu.md`; [`ASKED`] turns it off).
 //!
 //! Reading a prompt is multiplying the same weights by hundreds of rows, which
 //! those graphics do faster than the processor; writing a word is one row, and
@@ -32,21 +32,44 @@ use candle_core::{Device, Result as CandleResult, Storage, Tensor};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
+use swarmllm_types::{AppleGraphics, SidesTimed};
 
+pub(crate) mod attention;
+mod mark;
 #[cfg(target_os = "macos")]
 mod metal;
 
-/// `SWARMLLM_APPLE_GRAPHICS=1` lets a Mac's model worker read prompts on its
-/// graphics, `any` also where the chip calls itself older than an M1 (GitHub's
-/// virtual Macs do); anything else leaves them to the processor.
+/// `SWARMLLM_APPLE_GRAPHICS=0` leaves a Mac's prompts to its processor; `any` lets
+/// its graphics read them also where the chip calls itself older than an M1
+/// (GitHub's virtual Macs do).
 #[cfg(target_os = "macos")]
-const ASKED: &str = "SWARMLLM_APPLE_GRAPHICS";
+pub(crate) const ASKED: &str = "SWARMLLM_APPLE_GRAPHICS";
 
 /// The fewest rows ever sent there: below a tile of them no chip gains.
 const FEWEST_ROWS: usize = 32;
+
+/// What these files are, for what is remembered of them ([`mark::Build`]): a
+/// release that changes none of them would only do the same again.
+#[cfg(target_os = "macos")]
+const SOURCES: u64 = {
+    // FNV-1a.
+    const fn on(mut h: u64, bytes: &[u8]) -> u64 {
+        let mut i = 0;
+        while i < bytes.len() {
+            h = (h ^ bytes[i] as u64).wrapping_mul(0x100_0000_01b3);
+            i += 1;
+        }
+        h
+    }
+    let h = on(0xcbf2_9ce4_8422_2325, include_bytes!("mod.rs"));
+    let h = on(h, include_bytes!("attention.rs"));
+    let h = on(h, include_bytes!("metal.rs"));
+    let h = on(h, include_bytes!("product.metal"));
+    on(h, include_bytes!("attention.metal"))
+};
 
 /// Why the graphics did not answer. Each is a reason to do the product on the
 /// processor, and to ask them no more.
@@ -68,6 +91,24 @@ pub(crate) enum Fault {
     /// The answer is not the product.
     #[error("the graphics answered row {row} of {rows} wrongly")]
     Wrong { row: usize, rows: usize },
+}
+
+impl Fault {
+    const WRONG: &'static str = "wrong";
+
+    /// For the swarm (`swarmllm_types::AppleGraphics::trouble`).
+    fn word(&self) -> &'static str {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::None(_) => "too_old",
+            Self::Refused(_) => "refused",
+            // macOS ends a command that holds the screen up: a reason of its own, and one to make them shorter.
+            Self::Failed(why) if why.contains("nteractivity") => "held_the_screen_up",
+            Self::Failed(_) => "failed",
+            Self::TooLong(_) => "too_long",
+            Self::Wrong { .. } => Self::WRONG,
+        }
+    }
 }
 
 /// One weight's product: `rows` of `inputs` numbers become `rows` of `outputs`.
@@ -131,14 +172,15 @@ impl Checked {
         Some(Self { by, sums })
     }
 
-    /// Copy one row of an answer out, and say whether it is `x`'s product.
+    /// Copy one row of an answer out, and say how far it is from `x`'s product: a
+    /// share of the line, past which (or no number) it is another's.
     ///
     /// The graphics add in another order than the check does, so the two sums
     /// differ by rounding: by about 5e-6 of the row's size (GitHub's virtual M1,
     /// every shape tried, 2026-12-31). The line is 200 times that. What passes
     /// under it — an error smaller than a thousandth of the row — is a tenth of
     /// what rounding the activations to 8 bits costs the processor's own product.
-    fn takes(&self, x: &[f32], answered: &[f32], out: &mut [MaybeUninit<f32>]) -> bool {
+    fn takes(&self, x: &[f32], answered: &[f32], out: &mut [MaybeUninit<f32>]) -> f64 {
         const LANES: usize = 8;
         let (mut summed, mut squared) = ([0f32; LANES], [0f32; LANES]);
         let rows = answered.chunks(LANES).zip(self.by.chunks(LANES));
@@ -158,9 +200,60 @@ impl Checked {
         }
         let all = |lanes: [f32; LANES]| lanes.iter().map(|v| *v as f64).sum::<f64>();
         let off = (all(summed) - all(wanted)).abs();
-        // An infinite answer makes the line infinite too, and one that is no
-        // number compares false: both are wrong.
-        off.is_finite() && off <= 1e-3 * all(squared).sqrt() + 1e-5 * all(size)
+        if off == 0.0 {
+            return 0.0;
+        }
+        // An infinite answer makes the line infinite too: no number either.
+        off / (1e-3 * all(squared).sqrt() + 1e-5 * all(size))
+    }
+}
+
+/// Is an error this share of its line a right answer's? One that is no number is not.
+fn is_right(share: f64) -> bool {
+    share <= 1.0
+}
+
+/// What one operation's answers were like, for whoever cannot see this Mac.
+#[derive(Default)]
+struct Seen {
+    /// The largest error of a right answer, in percent of the line that makes it a wrong one.
+    worst_pct: AtomicU32,
+    longest_ms: AtomicU32,
+    /// The largest kind both sides were timed at.
+    largest: Mutex<Option<SidesTimed>>,
+}
+
+impl Seen {
+    fn error(&self, share: f64) {
+        self.worst_pct
+            .fetch_max((share * 100.0).ceil() as u32, Ordering::Relaxed);
+    }
+
+    fn command(&self, took: Duration) {
+        let ms = u32::try_from(took.as_millis()).unwrap_or(u32::MAX);
+        self.longest_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    /// Both sides are known at a kind of `rows` and `products` multiplications.
+    fn timed(&self, rows: usize, products: usize, [graphics_ms, processor_ms]: [f64; 2]) {
+        let millions = u32::try_from(products / 1_000_000).unwrap_or(u32::MAX);
+        let mut largest = lock(&self.largest);
+        if largest.is_none_or(|l| l.millions <= millions) {
+            *largest = Some(SidesTimed {
+                rows: u32::try_from(rows).unwrap_or(u32::MAX),
+                millions,
+                graphics_us: (graphics_ms * 1e3) as u32,
+                processor_us: (processor_ms * 1e3) as u32,
+                ..Default::default()
+            });
+        }
+    }
+
+    fn told(&self) -> Option<SidesTimed> {
+        let mut timed = (*lock(&self.largest))?;
+        timed.worst_error_pct = self.worst_pct.load(Ordering::Relaxed).min(100) as u8;
+        timed.longest_ms = self.longest_ms.load(Ordering::Relaxed);
+        Some(timed)
     }
 }
 
@@ -176,6 +269,10 @@ struct Times {
     tried: [u32; 2],
     /// Least nanoseconds a row.
     least: [f64; 2],
+    /// Since when both are known.
+    known: Option<Instant>,
+    /// Calls in a row the faster side took over twice what the other had.
+    late: u32,
 }
 
 const GRAPHICS: usize = 0;
@@ -185,9 +282,44 @@ impl Times {
     /// Enough to pass over a first product that met cold caches.
     const TRIES: u32 = 3;
 
-    fn note(&mut self, side: usize, took: Duration, rows: usize) {
+    /// How long an answer to "which is faster" stands: a game may have begun, or the Mac grown hot.
+    const STANDS: Duration = Duration::from_secs(300);
+
+    /// `true` as the last try is in and the faster side is known.
+    fn note(&mut self, side: usize, took: Duration, rows: usize) -> bool {
+        let a_row = took.as_nanos() as f64 / rows as f64;
+        if self.known.is_some() {
+            let late = a_row > 2.0 * self.least[1 - side];
+            self.late = if late { self.late + 1 } else { 0 };
+            if self.late >= Self::TRIES {
+                *self = Self::default();
+                return false;
+            }
+        }
         self.tried[side] += 1;
-        self.least[side] = self.least[side].min(took.as_nanos() as f64 / rows as f64);
+        self.least[side] = self.least[side].min(a_row);
+        let known = self.tried[GRAPHICS].min(self.tried[PROCESSOR]) >= Self::TRIES;
+        let now = known && self.known.is_none();
+        if now {
+            self.known = Some(Instant::now());
+        }
+        now
+    }
+
+    /// Both are to be tried again where their times have stood long enough by `now`.
+    fn forget_what_is_old(&mut self, now: Instant) {
+        if self
+            .known
+            .is_some_and(|at| now.duration_since(at) >= Self::STANDS)
+        {
+            *self = Self::default();
+        }
+    }
+
+    /// Both sides' milliseconds for `rows`, in whole hundredths.
+    fn of(&self, rows: usize) -> [f64; 2] {
+        self.least
+            .map(|ns| (ns * rows as f64 / 1e4).round() / 100.0)
     }
 
     /// Turn and turn about until both were tried, then the faster.
@@ -206,6 +338,8 @@ impl Default for Times {
         Self {
             tried: [0; 2],
             least: [f64::MAX; 2],
+            known: None,
+            late: 0,
         }
     }
 }
@@ -216,16 +350,82 @@ type AKind = (u32, Vec<(usize, usize, GgmlDType)>);
 
 pub(crate) struct Graphics<M: Multiplier> {
     chip: Mutex<M>,
+    /// One switch for all they do: a command that did not end may still use the buffers the next would.
     off: AtomicBool,
+    /// What a later worker is told, where one is kept.
+    mark: Option<mark::Mark>,
     times: Mutex<HashMap<AKind, Times>>,
+    seen: Seen,
+    attention: attention::Attention,
+    /// What the swarm is told of them, but for what [`Self::tell`] adds.
+    are: AppleGraphics,
 }
 
 impl<M: Multiplier> Graphics<M> {
-    pub(crate) fn new(chip: M) -> Self {
+    pub(crate) fn new(chip: M, mark: Option<mark::Mark>) -> Self {
         Self {
             chip: Mutex::new(chip),
             off: AtomicBool::new(false),
+            mark,
             times: Mutex::default(),
+            seen: Seen::default(),
+            attention: attention::Attention::default(),
+            are: AppleGraphics::default(),
+        }
+    }
+
+    /// The same, `ready` making the chip's kernels: the mark is held around that
+    /// too, since it is the system's compiler and the chip's driver that do it.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    fn opened(
+        mark: Option<mark::Mark>,
+        mut are: AppleGraphics,
+        ready: impl FnOnce() -> Result<M, Fault>,
+    ) -> Result<Self, Fault> {
+        let say = |state: &str, trouble: &str, are: &AppleGraphics| {
+            if let Some(mark) = &mark {
+                mark.tell(AppleGraphics {
+                    state: state.into(),
+                    trouble: trouble.into(),
+                    ..are.clone()
+                });
+            }
+        };
+        say("compiling", "", &are);
+        let began = Instant::now();
+        let chip = {
+            let _inside = mark.as_ref().map(mark::Mark::inside);
+            ready()
+        };
+        are.opened_ms = u32::try_from(began.elapsed().as_millis()).unwrap_or(u32::MAX);
+        match chip {
+            Ok(chip) => {
+                say("on", "", &are);
+                Ok(Self {
+                    are,
+                    ..Self::new(chip, mark)
+                })
+            }
+            Err(fault) => {
+                if let Some(mark) = &mark {
+                    mark.failed(&fault);
+                }
+                say("off", fault.word(), &are);
+                Err(fault)
+            }
+        }
+    }
+
+    /// What they did so far, for the node to pass on.
+    fn tell(&self) {
+        if let Some(mark) = &self.mark {
+            let off = self.off.load(Ordering::Relaxed);
+            mark.tell(AppleGraphics {
+                state: if off { "off" } else { "on" }.into(),
+                products: self.seen.told(),
+                attention: self.attention.seen.told(),
+                ..self.are.clone()
+            });
         }
     }
 
@@ -243,13 +443,26 @@ impl<M: Multiplier> Graphics<M> {
         let Some((weights, kind, rows)) = self.asked(xs, ws) else {
             return here();
         };
-        let turn = lock(&self.times)
-            .entry(kind.clone())
-            .or_default()
-            .graphics_next();
+        let turn = {
+            let mut times = lock(&self.times);
+            let t = times.entry(kind.clone()).or_default();
+            t.forget_what_is_old(Instant::now());
+            t.graphics_next()
+        };
         let note = |side, took| {
-            if let Some(t) = lock(&self.times).get_mut(&kind) {
-                t.note(side, took, rows);
+            let known = lock(&self.times)
+                .get_mut(&kind)
+                .and_then(|t| t.note(side, took, rows).then(|| t.of(rows)));
+            if let Some([graphics_ms, processor_ms]) = known {
+                tracing::info!(rows, weights = ?kind.1, graphics_ms, processor_ms,
+                    "A prompt's product, timed on this Mac's graphics and its processor");
+                let products = kind.1.iter().map(|(outputs, inputs, _)| outputs * inputs);
+                self.seen.timed(
+                    rows,
+                    products.sum::<usize>() * rows,
+                    [graphics_ms, processor_ms],
+                );
+                self.tell();
             }
         };
         if !turn {
@@ -258,21 +471,33 @@ impl<M: Multiplier> Graphics<M> {
             note(PROCESSOR, began.elapsed());
             return Ok(out);
         }
-        match self.there(xs, &weights, rows) {
+        let inside = self.mark.as_ref().map(mark::Mark::inside);
+        let there = self.there(xs, &weights, rows);
+        drop(inside);
+        match there {
             Ok((out, took)) => {
                 note(GRAPHICS, took);
                 Ok(out)
             }
             Err(Asked::Tensor(e)) => Err(e),
             Err(Asked::Graphics(fault)) => {
-                if !self.off.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(
-                        %fault,
-                        "This Mac's graphics did not multiply right — the processor reads prompts from here on"
-                    );
-                }
+                self.no_more(&fault);
                 here()
             }
+        }
+    }
+
+    /// They failed: this process asks them nothing more, and a later one hears of it.
+    fn no_more(&self, fault: &Fault) {
+        if !self.off.swap(true, Ordering::Relaxed) {
+            if let Some(mark) = &self.mark {
+                mark.failed(fault);
+            }
+            tracing::warn!(
+                %fault,
+                "This Mac's graphics did not answer right — the processor reads prompts from here on"
+            );
+            self.tell();
         }
     }
 
@@ -344,9 +569,10 @@ impl<M: Multiplier> Graphics<M> {
         // Timed from here: a weight is made known once.
         let began = Instant::now();
         let answers = chip.multiply(&asked, lhs, limit(&asked))?;
+        self.seen.command(began.elapsed());
         let mut out = Vec::with_capacity(ws.len());
         for ((_, shape), (known, answer)) in asked.iter().zip(known.iter().zip(answers)) {
-            let row = checked_copy(&known.checked, *shape, lhs, answer)?;
+            let row = checked_copy(&known.checked, *shape, lhs, answer, &self.seen)?;
             let mut dims = xs.dims().to_vec();
             if let Some(last) = dims.last_mut() {
                 *last = shape.outputs;
@@ -354,6 +580,37 @@ impl<M: Multiplier> Graphics<M> {
             out.push(Tensor::from_vec(row, dims, &Device::Cpu)?);
         }
         Ok((out, began.elapsed()))
+    }
+}
+
+impl<M: Multiplier + attention::Attends> Graphics<M> {
+    /// `asked`'s answer, where they are the faster at it and right; `None` leaves it to the processor.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn attention(&self, asked: &attention::Asked<'_>) -> Option<Vec<f32>> {
+        if self.off.load(Ordering::Relaxed) {
+            return None;
+        }
+        match self.attention.there(&self.chip, self.mark.as_ref(), asked) {
+            Ok(there) => {
+                let (out, known) = there?;
+                if known {
+                    self.tell();
+                }
+                Some(out)
+            }
+            Err(fault) => {
+                self.no_more(&fault);
+                None
+            }
+        }
+    }
+
+    /// The processor answered `asked` in `took`.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn attention_by_the_processor(&self, asked: &attention::Asked<'_>, took: Duration) {
+        if self.attention.note(asked, PROCESSOR, took) {
+            self.tell();
+        }
     }
 }
 
@@ -394,13 +651,13 @@ fn known<M: Multiplier>(chip: &M, q: &QTensor) -> Result<Arc<Known<M::Weight>>, 
 }
 
 /// A wait's end: five seconds for a chip busy with somebody else's work, and a
-/// nanosecond a multiplication, hundreds of times what GitHub's virtual M1 takes.
+/// tenth of a nanosecond a multiplication, tens of times what GitHub's virtual M1 takes.
 fn limit<W>(asked: &[(&W, Shape)]) -> Duration {
     let products: usize = asked
         .iter()
         .map(|(_, s)| s.outputs.saturating_mul(s.inputs).saturating_mul(s.rows))
         .fold(0, usize::saturating_add);
-    Duration::from_secs(5) + Duration::from_nanos(products as u64)
+    Duration::from_secs(5) + Duration::from_nanos(products as u64 / 10)
 }
 
 /// `answer` copied out of the chip's memory, every row of it checked.
@@ -409,6 +666,7 @@ fn checked_copy(
     shape: Shape,
     lhs: &[f32],
     answer: &[f32],
+    seen: &Seen,
 ) -> Result<Vec<f32>, Fault> {
     let Shape {
         outputs,
@@ -426,7 +684,11 @@ fn checked_copy(
         .par_chunks_mut(outputs)
         .zip(answer.par_chunks(outputs))
         .zip(lhs.par_chunks(inputs))
-        .position_any(|((out, y), x)| !checked.takes(x, y, out));
+        .position_any(|((out, y), x)| {
+            let share = checked.takes(x, y, out);
+            seen.error(share);
+            !is_right(share)
+        });
     if let Some(row) = wrong {
         return Err(Fault::Wrong { row, rows });
     }
@@ -440,28 +702,116 @@ fn checked_copy(
 #[cfg(target_os = "macos")]
 static OURS: std::sync::OnceLock<Option<Graphics<metal::Metal>>> = std::sync::OnceLock::new();
 
-/// Let this process read prompts on the Mac's graphics, where it was asked to and
-/// they can. Called by a model worker as it starts, never by the node: a crash in
-/// there costs a reply, not the computer's node.
+/// Let this process read prompts on the Mac's graphics, where they can and nobody
+/// said no. Called by a model worker as it starts, never by the node: a crash in
+/// there costs a reply, not the computer's node. `data_dir`: where it hears what
+/// they did to earlier workers and leaves word for later ones ([`mark`]).
+///
+/// Prompts that come before it is done are the processor's ([`products`]).
 #[cfg(target_os = "macos")]
-pub fn open_for_this_process() {
+pub fn open_for_this_process(data_dir: Option<&std::path::Path>) {
     OURS.get_or_init(|| {
-        let any = match std::env::var(ASKED).as_deref() {
-            Ok("1") => false,
-            Ok("any") => true,
-            _ => return None,
+        let dir = data_dir.map(marks_in);
+        let (major, whole) = metal::system_version();
+        let are = AppleGraphics {
+            macos: major,
+            ..Default::default()
         };
-        match metal::Metal::new(any) {
-            Ok(chip) => {
-                tracing::info!(chip = %chip.name(), "Prompts may be read on this Mac's graphics");
-                Some(Graphics::new(chip))
+        let here = |chip: &str| {
+            let on = format!("on macOS {whole}, {chip}");
+            mark::Build {
+                release: format!("{} {on}", env!("CARGO_PKG_VERSION")),
+                sources: format!("{SOURCES:016x} {on}"),
+                boot: crate::daemon::state::last_run::this_boot(),
+            }
+        };
+        // Left to the processor before there was a mark: said all the same.
+        let left = |chip: &str, trouble: &str| {
+            if let Some(dir) = &dir {
+                let said = AppleGraphics {
+                    state: "off".into(),
+                    trouble: trouble.into(),
+                    ..are.clone()
+                };
+                mark::tell(dir, &here(chip), said);
+            }
+        };
+        let any = match std::env::var(ASKED).as_deref() {
+            Ok("0") => {
+                left("", "asked_off");
+                return None;
+            }
+            asked => asked == Ok("any"),
+        };
+        let device = match metal::device(any) {
+            Ok(device) => device,
+            Err(fault) => {
+                tracing::info!(%fault, "Prompts stay on the processor");
+                left("", fault.word());
+                return None;
+            }
+        };
+        let chip = metal::name_of(&device);
+        let mark = match &dir {
+            None => None,
+            Some(dir) => {
+                // SAFETY: signal 0 asks whether the process is there and does nothing to it.
+                let alive = |pid: u32| {
+                    i32::try_from(pid).is_ok_and(|pid| unsafe { libc::kill(pid, 0) } == 0)
+                };
+                let me = std::process::id();
+                // Before there is a mark to leave behind.
+                mark::forget_when_stopped(dir, me);
+                match mark::Mark::open(dir, here(&chip), me, alive) {
+                    Ok(mark) => Some(mark),
+                    Err(why) => {
+                        tracing::warn!(chip, why = why.said, "Prompts stay on the processor");
+                        left(&chip, &why.word);
+                        return None;
+                    }
+                }
+            }
+        };
+        match Graphics::opened(mark, are, || metal::Metal::on(device)) {
+            Ok(graphics) => {
+                let opened_ms = graphics.are.opened_ms;
+                tracing::info!(
+                    chip,
+                    opened_ms,
+                    "Prompts may be read on this Mac's graphics"
+                );
+                Some(graphics)
             }
             Err(fault) => {
-                tracing::warn!(%fault, "Prompts stay on the processor");
+                tracing::warn!(chip, %fault, "Prompts stay on the processor");
                 None
             }
         }
     });
+}
+
+#[cfg(target_os = "macos")]
+fn marks_in(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("apple-graphics")
+}
+
+/// The node ends worker `pid` on purpose, and it still runs: what it was doing is no trouble of the graphics.
+#[cfg(target_os = "macos")]
+pub(crate) fn stopped_on_purpose(data_dir: &std::path::Path, pid: u32) {
+    mark::forget(&marks_in(data_dir), pid);
+}
+
+/// This process ends itself on purpose, whatever it is in the middle of.
+#[cfg(target_os = "macos")]
+pub(crate) fn ends_on_purpose() {
+    mark::forget_mine();
+}
+
+/// What this Mac's graphics did in this release's model workers, for the node to
+/// tell the swarm; `None` where none has said a word.
+#[cfg(target_os = "macos")]
+pub(crate) fn told(data_dir: &std::path::Path) -> Option<AppleGraphics> {
+    mark::told(&marks_in(data_dir))
 }
 
 /// `ws`' products with `xs`: on a Mac's graphics where they are open and faster
@@ -475,6 +825,29 @@ pub(crate) fn products(
     match OURS.get() {
         Some(Some(graphics)) => graphics.products(xs, ws, here),
         _ => here(),
+    }
+}
+
+/// Are this Mac's graphics open to this process? Asked before a question is put together for [`attention`].
+#[cfg(target_os = "macos")]
+pub(crate) fn open_here() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // `SWARMLLM_APPLE_ATTENTION=0` leaves the graphics the products alone, for A/B inside one binary.
+    matches!(OURS.get(), Some(Some(_)))
+        && *ON.get_or_init(|| std::env::var("SWARMLLM_APPLE_ATTENTION").as_deref() != Ok("0"))
+}
+
+/// A prompt chunk's attention, where this Mac's graphics are open, faster at it and right.
+#[cfg(target_os = "macos")]
+pub(crate) fn attention(asked: &attention::Asked<'_>) -> Option<Vec<f32>> {
+    OURS.get()?.as_ref()?.attention(asked)
+}
+
+/// The processor did what [`attention`] left to it, in `took`.
+#[cfg(target_os = "macos")]
+pub(crate) fn attention_took_here(asked: &attention::Asked<'_>, took: Duration) {
+    if let Some(Some(graphics)) = OURS.get() {
+        graphics.attention_by_the_processor(asked, took);
     }
 }
 

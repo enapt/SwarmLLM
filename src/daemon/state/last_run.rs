@@ -108,16 +108,43 @@ impl Run {
     }
 }
 
-/// Which start of this machine it is: Linux names each one, elsewhere it is when it
-/// started, which is read a second or two apart from one time to the next.
-fn this_boot() -> String {
+/// Which start of this machine it is: Linux and macOS name each one, elsewhere it is
+/// when it started, which is read a second or two apart from one time to the next.
+pub(crate) fn this_boot() -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(named) = boot_session() {
+        return named;
+    }
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map_or_else(
         |_| sysinfo::System::boot_time().to_string(),
         |id| id.trim().to_string(),
     )
 }
 
-fn same_boot(a: &str, b: &str) -> bool {
+/// macOS's own name of this start (`sysctl kern.bootsessionuuid`): its boot TIME
+/// moves with the clock.
+#[cfg(target_os = "macos")]
+fn boot_session() -> Option<String> {
+    let mut name = [0u8; 64];
+    let mut len = name.len();
+    // SAFETY: at most `len` bytes are written, into `name`; nothing is set.
+    let answer = unsafe {
+        libc::sysctlbyname(
+            c"kern.bootsessionuuid".as_ptr(),
+            name.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let named = std::ffi::CStr::from_bytes_until_nul(&name)
+        .ok()?
+        .to_str()
+        .ok()?;
+    (answer == 0 && !named.is_empty()).then(|| named.to_string())
+}
+
+pub(crate) fn same_boot(a: &str, b: &str) -> bool {
     let at = |s: &str| s.parse::<i64>().ok();
     a == b || matches!((at(a), at(b)), (Some(a), Some(b)) if (a - b).abs() <= 120)
 }

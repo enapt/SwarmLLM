@@ -215,9 +215,15 @@ pub async fn run_worker(
     // A model this worker loads on the processor has its Q4_K weights repacked
     // four rows at a time (#559); a load on a card turns it off (`load_device`).
     crate::inference::split::repack_processor_weights_here();
-    // On a Mac that was asked to, a prompt's rows meet them on its graphics.
+    // On a Mac a prompt's rows meet them on its graphics. Beside the start: macOS
+    // compiles the kernels, and a prompt that comes first is the processor's.
     #[cfg(target_os = "macos")]
-    crate::inference::apple_graphics::open_for_this_process();
+    {
+        let data_dir = data_dir.clone();
+        std::thread::spawn(move || {
+            crate::inference::apple_graphics::open_for_this_process(Some(&data_dir));
+        });
+    }
     crate::inference::split::PROMPT_CHUNK_TOKENS.store(
         prefill_chunk_tokens as usize,
         std::sync::atomic::Ordering::Relaxed,
@@ -1041,6 +1047,8 @@ fn end_without_a_node(grace: std::time::Duration) {
         .spawn(move || {
             std::thread::sleep(grace);
             tracing::warn!("model-worker: the node is gone, ending in the middle of its work");
+            #[cfg(target_os = "macos")]
+            crate::inference::apple_graphics::ends_on_purpose();
             crate::logging::flush_before_exit();
             // SAFETY: ends the process; nothing after it runs.
             unsafe { libc::_exit(0) }

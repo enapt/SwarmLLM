@@ -944,6 +944,52 @@ pub struct HostAsked {
     pub ended: String,
 }
 
+/// What a Mac's graphics did with the prompts its model workers gave them (the
+/// daemon's `apple_graphics`, #1), as this release's last worker to say anything
+/// said it. A field a later build leaves out reads as its default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppleGraphics {
+    /// `on`, `off`, or `compiling` while macOS makes their kernels ready (and for
+    /// good where it never ended). Text, so that a later build's new word does not
+    /// cost an older one the whole capability.
+    pub state: String,
+    /// macOS's major version, whose compiler makes the kernels; no more of it
+    /// ([`NodeCapability::os`] says why).
+    pub macos: u16,
+    /// Why they are off, or the last thing that went wrong: `asked_off` (the owner's
+    /// choice), `too_old`, `wrong` (an answer), `went_down` (the Mac started again in
+    /// the middle of a command), `ended` (a worker did), `held_the_screen_up`,
+    /// `too_long`, `failed`, `refused`, `no_folder`; empty where nothing did.
+    pub trouble: String,
+    /// How often something went wrong in this release.
+    pub troubles: u32,
+    pub opened_ms: u32,
+    /// A prompt's matrix products, and its attention: the largest kind of call timed
+    /// on both sides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub products: Option<SidesTimed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attention: Option<SidesTimed>,
+}
+
+/// One kind of call as a Mac's graphics and its processor did it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidesTimed {
+    /// Of the prompt, in one call.
+    pub rows: u32,
+    /// Multiplications in it, in millions.
+    pub millions: u32,
+    pub graphics_us: u32,
+    pub processor_us: u32,
+    /// The longest a command of any kind kept the graphics.
+    pub longest_ms: u32,
+    /// The largest error of an answer that was taken, in percent of the one that
+    /// would have been refused.
+    pub worst_error_pct: u8,
+}
+
 /// How a computer's last run of this program ended, where one ended within a day
 /// that nobody had asked to (#815). A field a later build leaves out reads as its
 /// default.
@@ -1385,6 +1431,15 @@ pub struct NodeCapability {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_asked: Option<Box<HostAsked>>,
 
+    /// What this Mac's graphics did with its prompts (#1). Shown, never planned by:
+    /// a node's speed is what it was timed at. `None` from an older node, from one
+    /// that is no Mac, and from a Mac that has run no model since it was updated.
+    ///
+    /// Why: they are used without anybody asking for them, on computers nobody here
+    /// can look at, and a wrong answer or a slower side would show nowhere else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple_graphics: Option<Box<AppleGraphics>>,
+
     /// The most memory this node could EVER give one model, in MB: its
     /// admission ceiling with nothing else loaded — the system-memory cap
     /// (`resources.max_ram_mb`, or the size it was auto-sized to), plus the
@@ -1767,6 +1822,15 @@ impl PartMoveKind {
     }
 }
 
+/// `text` as a reader keeps a word another computer chose: ours or a later build's,
+/// never a text of its own.
+fn keep_a_word(text: &mut String, longest: usize) {
+    let a_word = text.len() <= longest && text.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    if !a_word {
+        text.clear();
+    }
+}
+
 impl NodeCapability {
     /// A peer's [`Self::part_moves`] as a reader keeps them: the newest
     /// [`MOST_PART_MOVES`], none naming an over-long model id.
@@ -1800,24 +1864,22 @@ impl NodeCapability {
     /// ours or a later build's word, never a text of the peer's choosing.
     pub fn keep_host_asked_bounded(&mut self) {
         if let Some(asked) = self.host_asked.as_mut() {
-            let a_word = asked.ended.len() <= 24
-                && asked
-                    .ended
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b == b'_');
-            if !a_word {
-                asked.ended.clear();
-            }
+            keep_a_word(&mut asked.ended, 24);
+        }
+    }
+
+    /// A peer's [`Self::apple_graphics`] as a reader keeps it, by the same rule.
+    pub fn keep_apple_graphics_bounded(&mut self) {
+        if let Some(graphics) = self.apple_graphics.as_mut() {
+            keep_a_word(&mut graphics.state, 24);
+            keep_a_word(&mut graphics.trouble, 24);
         }
     }
 
     /// A peer's [`Self::update_trouble`] as a reader keeps it, by the same rule.
     pub fn keep_update_trouble_bounded(&mut self) {
         if let Some(trouble) = self.update_trouble.as_mut() {
-            let of_a_word = |b: u8| b.is_ascii_lowercase() || b == b'_';
-            if trouble.met.len() > 32 || !trouble.met.bytes().all(of_a_word) {
-                trouble.met.clear();
-            }
+            keep_a_word(&mut trouble.met, 32);
         }
     }
 
@@ -2576,6 +2638,36 @@ mod version_compat_tests {
         assert_eq!(cap.host_asked.unwrap().ended, "");
     }
 
+    /// What a Mac's graphics did crosses the wire, words only; an older node says nothing.
+    #[test]
+    fn what_a_macs_graphics_did_crosses_the_wire() {
+        let mut cap: NodeCapability = serde_json::from_value(base_fields()).unwrap();
+        assert_eq!(cap.apple_graphics, None);
+        let silent = serde_json::to_value(&cap).unwrap();
+        assert!(silent.get("apple_graphics").is_none());
+
+        cap.apple_graphics = Some(Box::new(AppleGraphics {
+            state: "off".into(),
+            macos: 26,
+            trouble: "a_later_word".into(),
+            products: Some(SidesTimed {
+                rows: 512,
+                worst_error_pct: 3,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let mut back: NodeCapability =
+            serde_json::from_value(serde_json::to_value(&cap).unwrap()).unwrap();
+        back.keep_apple_graphics_bounded();
+        assert_eq!(back.apple_graphics, cap.apple_graphics);
+
+        back.apple_graphics.as_mut().unwrap().trouble = "Click here!".into();
+        back.keep_apple_graphics_bounded();
+        let kept = back.apple_graphics.unwrap();
+        assert_eq!((kept.state.as_str(), kept.trouble.as_str()), ("off", ""));
+    }
+
     /// Why a computer's looks for an update fail crosses in a word (#803); a
     /// text of a peer's own choosing does not, and an older build says nothing.
     #[test]
@@ -2721,6 +2813,7 @@ mod version_compat_tests {
             ram_model_budget_mb: None,
             ram_room_stood_mb: None,
             host_asked: None,
+            apple_graphics: None,
             ..cap
         };
         for speed in [f32::INFINITY, f32::NAN, 0.0, -1.0] {

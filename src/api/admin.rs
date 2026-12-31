@@ -70,6 +70,8 @@ pub(crate) fn capability_as_kept(
     cap.keep_planned_runs_bounded();
     // And how its host answered it.
     cap.keep_host_asked_bounded();
+    // And what its graphics did.
+    cap.keep_apple_graphics_bounded();
     // And what its looks for an update meet.
     cap.keep_update_trouble_bounded();
     // And how it says its last run ended.
@@ -392,6 +394,12 @@ pub fn serialize_peer_to_json(
         o.insert(
             "host_asked".into(),
             serde_json::json!(cap.and_then(|c| c.host_asked.as_ref())),
+        );
+        // On a Mac: whether its graphics read prompts, how fast beside its
+        // processor, and what went wrong (#1).
+        o.insert(
+            "apple_graphics".into(),
+            serde_json::json!(cap.and_then(|c| c.apple_graphics.as_ref())),
         );
         // Requests it runs now, its owner's and the swarm's together, by its
         // last health answer: a figure timed on it is read beside this.
@@ -4233,6 +4241,10 @@ mod tests {
             ended: "stood_still".into(),
             ..Default::default()
         }));
+        cap.apple_graphics = Some(Box::new(swarmllm_types::AppleGraphics {
+            state: "on".into(),
+            ..Default::default()
+        }));
         let mut peer = crate::types::PeerInfo {
             node_id: cap.node_id.clone(),
             addresses: vec![],
@@ -4252,13 +4264,16 @@ mod tests {
         // What it sent is kept bounded: a reason is a word, not a letter.
         let mut long = peer.capability.clone().unwrap();
         long.host_asked.as_mut().unwrap().ended = "x".repeat(5_000);
-        let kept = capability_as_kept(long).host_asked.unwrap();
-        assert!(kept.ended.len() < 100, "{}", kept.ended.len());
+        long.apple_graphics.as_mut().unwrap().trouble = "x".repeat(5_000);
+        let kept = capability_as_kept(long);
+        assert_eq!(kept.host_asked.unwrap().ended, "");
+        assert_eq!(kept.apple_graphics.unwrap().trouble, "");
 
         let row = serialize_peer_to_json(&peer, &state, false);
         assert_eq!(row["ram_model_budget_mb"], 4_096);
         assert_eq!(row["ram_room_stood_mb"], 3_000);
         assert_eq!(row["host_asked"]["ended"], "stood_still");
+        assert_eq!(row["apple_graphics"]["state"], "on");
 
         if let Some(c) = peer.capability.as_mut() {
             c.ram_model_budget_mb = None;

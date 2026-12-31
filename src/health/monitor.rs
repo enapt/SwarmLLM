@@ -527,6 +527,16 @@ fn capability_news(
     // the change itself: the next round takes it along.
     now.part_moves = sent.part_moves.clone();
     now.planned_runs = sent.planned_runs.clone();
+    // So are a Mac's graphics' figures, after the first; what they are is news.
+    let are = |cap: &crate::types::NodeCapability| {
+        cap.apple_graphics.as_ref().map(|g| {
+            let timed = (g.products.is_some(), g.attention.is_some());
+            (g.state.clone(), g.trouble.clone(), timed)
+        })
+    };
+    if are(&now) == are(&sent) {
+        now.apple_graphics = sent.apple_graphics.clone();
+    }
     // Free RAM is the host's reading, so it moves with every other program on
     // the machine; on the two-node rig (2026-10-10) it was the only field that
     // republished an idle capability before its heartbeat. Its one reader is `memory_for_model_layers_mb`, which takes it
@@ -1702,6 +1712,13 @@ impl HealthMonitor {
             // (`note_stated_room`), once this round's figure is noted.
             ram_room_stood_mb: None,
             host_asked: crate::daemon::balloon::last_ask().map(Box::new),
+            #[cfg(target_os = "macos")]
+            apple_graphics: crate::inference::apple_graphics::told(
+                self.shared_state.model_process_pool.data_dir(),
+            )
+            .map(Box::new),
+            #[cfg(not(target_os = "macos"))]
+            apple_graphics: None,
             disk_available_mb,
             bandwidth_mbps: 0.0,
             // Sent empty (#91 (2j)): the parts go in the parts list below,
@@ -3687,6 +3704,7 @@ pub(crate) mod tests {
             ram_model_budget_mb: Some(6_000),
             ram_room_stood_mb: Some(6_000),
             host_asked: None,
+            apple_graphics: None,
             disk_available_mb: 900_000,
             bandwidth_mbps: 0.0,
             hosted_shards: Default::default(),

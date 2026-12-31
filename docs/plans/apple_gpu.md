@@ -74,9 +74,30 @@ processor's very bits; no product wrong. How many times the graphics' time the p
 Weights unpacked to float are as fast as to half (0.85-1.14 of the time) and 50 times nearer the exact product; the copies in and
 out are 4-7% of a 512-row product. This chip has no i8mm, so a newer one's processor is a better match for its graphics.
 
+**Writing after a prompt the graphics read is not slower (2026-12-31, run 52984033388).** An earlier run of ours had it slower in
+four pairs of four: its replies were 14 words long and lay wholly inside the first words' search for the best number of threads.
+Asked properly, two machines, threads pinned, 64 words a round, processor and graphics in turn in one process, the words the
+same in every round (`bench/mac-prompt`), medians of 8 rounds a cell:
+
+| threads | the prompt read by | read, s | a word, first 8, ms | a word, the rest, ms |
+|---|---|---|---|---|
+| 3 | processor / graphics | 13.1 / 7.2 | 56 / 68 | 56 / 60 |
+| 2 | processor / graphics | 13.8 / 6.3 | 73 / 79 | 75 / 76 |
+| 3, never opened | both rounds the processor's | 12.5 / 12.3 | 59 / 58 | 62 / 55 |
+| 2, never opened | both rounds the processor's | 12.5 / 11.8 | 68 / 65 | 66 / 58 |
+
+The control's own two halves lie as far apart as the pairs above; the first eight words may be a few ms slower, not told from noise.
+
 Good for: does it compile, is it right, does a failure fall back. Not for: speed on a real chip, the two-row instruction
-(an M1 has none), or ggml's own gate (it wants family Apple7). Speed is a Mac owner's figure after a release that has
-the switch off by default.
+(an M1 has none), or ggml's own gate (it wants family Apple7). Speed on a real chip is what each Mac says of itself (§ 6).
+
+**Whole prompts, products alone and with attention (2026-12-31, run 52988481698), seconds:**
+
+| prompt | processor | products | and attention |
+|---|---|---|---|
+| Llama 3.2 3B, 1,293 tokens, two machines | 21.7, 25.5 | 11.1, 16.4 | 11.1, 14.0 |
+| the same, 4,320 tokens | 119.6 | 86.2 | 60.7 |
+| Gemma 2 2B, 2,272 tokens | 32.2 | 23.0 | 24.9 |
 
 ## 3. The design
 
@@ -100,20 +121,20 @@ the switch off by default.
   few outputs recomputed, eight say, see one missing tile of 2,048 once in 250 products; this sees it at once;
 - both sides timed on the prompt itself, three products each of a kind (shapes, types, rows to within two), then the faster:
   the line in rows depends on the chip and the shape, and a model's layers ask for the same few again and again;
-- one miss: that product is done again on the processor and the graphics are off for the process. Before it is on by default,
-  a marker (build, macOS, chip) keeps them off.
+- one miss: that product is done again on the processor and the graphics are off for the process, and a mark keeps them off
+  for later ones (§ 6).
 
 ## 4. The order
 
 | # | Step | Stops if |
 |---|---|---|
 | 1 | DONE 2026-12-31 (§ 1): where a prompt's time goes on ARM with the new kernels, 512 and 8K tokens (`SWARMLLM_PROFILE=1`, `prefill_bench`, GitHub's Neoverse N2; then a Mac owner's figures of the released kernels) | products under 40% at 8K: go to attention first |
-| 2 | BUILT 2026-12-31 (`inference::apple_graphics`): device, queue, a wait with a limit and its error read; off unless `SWARMLLM_APPLE_GRAPHICS=1` | |
+| 2 | BUILT 2026-12-31 (`inference::apple_graphics`): device, queue, a wait with a limit and its error read; on from the M1 since step 6, `SWARMLLM_APPLE_GRAPHICS=0` turns them off | |
 | 3 | DONE 2026-12-31 (§ 2): dequantize for Q4_K and Q6_K, the same bits on GitHub's Mac | |
-| 4 | BUILT 2026-12-31: the product, the branch (`layers::multiplied`). Whole prompts on GitHub's virtual M1: 2,121 tokens ~1.55x, 561 tokens 1.0-1.27x; writing slower there, unexplained (FUTURE_WORK #1) | slower than the processor at 512 rows there |
+| 4 | BUILT 2026-12-31: the product, the branch (`layers::multiplied`). Whole prompts on GitHub's virtual M1: 2,121 tokens ~1.55x, 561 tokens 1.0-1.27x; writing after one as fast as after the processor's (§ 2) | slower than the processor at 512 rows there |
 | 5 | BUILT 2026-12-31: the checks of § 3, nine faults planted on every system (`apple_graphics::tests`) | any fault not seen |
-| 6 | A release with the switch off; a Mac owner tries it | under 1.2x on a real chip |
-| 7 | A prompt's attention there too | |
+| 6 | CHANGED 2026-12-31: on by default for an M1 or newer, once what § 6 lists is built. v0.3.371 had the products with the switch off; nobody can be asked to try it | a Mac that says otherwise (`apple_graphics` in `/api/admin/peers`) |
+| 7 | BUILT 2026-12-31 (`apple_graphics::attention`): a prompt's attention there too, copied from the cache, a mark that outlives the process (`mark`). § 5 | |
 
 **Not a way round it:** attention's own 8-bit scores (`attn_rows`, `…_Q8_SCORES`) multiply one row by one key, and the
 two-row instruction that fitted the products does not fit them: ~17 instructions a 2x2 block against 20 (counted
@@ -126,3 +147,58 @@ tensor API helps only from M5 (ggml leaves it off below).
 **Prior art:** candle's Metal backend, mistral.rs (PR 2493: own fused kernels, strided keys and values misread at first),
 xinfer (PR 511), llama.cpp's `ggml-metal`, MLX. Taken: ggml's product and its dequantize-by-tile, llama.cpp's no-copy
 buffers. Not taken: a whole second device under every op, because each op it lacks falls back or fails on its own.
+
+## 5. Attention there too (2026-12-31)
+
+**The kernel** (`attention.metal`): a threadgroup takes 32 query rows of one head, a simdgroup 8 of them. Keys come in tiles of 32
+(16 for heads wider than 128), unpacked from the 8-bit cache once a threadgroup, keys to float and values to half. The
+softmax is taken against the largest score a row has met, moved only when a score passes it by 40, so no second pass is needed. A row's keys are a
+range, not a mask. A cap on the scores (Gemma 2) and a sink a head (gpt-oss) are in it.
+
+| 512 rows, GitHub's virtual M1 | ms |
+|---|---|
+| 24 heads over 8 of keys, 128 wide, 2,048 keys | 15.6 |
+| the same, 8,192 keys | 64.5 |
+| 28 heads, 4,096 keys | 36.9 |
+| 256-wide heads (Gemma) | 65.2 |
+
+- **Keys as halves are wrong**: 49 ms instead of 64.5, and off by up to 5.3e-3 of a row; as floats at most 2.3e-4.
+- **The cache is copied in** (about 5% faster than reading it where it lies, and a command that never ends cannot read a cache that is gone).
+- **The check**: a softmax has no random-vector check as a product has. Every row carries a no-number before the command goes, so
+  a row nobody wrote shows; every number is looked at; two rows of every head are worked out again by the processor, others at every
+  call. The line is 1e-3 of the answer plus of one value: values that cancel leave a small answer with the rounding of large ones.
+- **One switch for both**: after any fault, a wrong product or a wrong attention, the graphics are asked nothing more by that process.
+
+- **A kind's first answer is worked out again whole** by the processor (a kind: rows and keys to within two, heads, width), so a
+  chip or macOS that computes one shape wrong is seen on its first use there and not when the sampled rows happen to meet it.
+
+## 6. On by default (decided 2026-12-31)
+
+The plan said: a release with the switch off, then a Mac owner's figures. No Mac owner of ours can be asked, and a switch nobody
+knows of is tried by nobody. Two designs were argued and judged (`/design-debate`, 2026-12-31): on by default for Apple7 and
+later, products and attention, once the following stands. Each has a planted fault or a test in `apple_graphics::{tests, mark}`.
+
+1. **The verdict on earlier workers is read before anything is asked of the chip**, and the kernels are compiled beside the start,
+   the mark held around it: macOS's compiler and the driver are as able to fail as a command.
+2. **A Mac that went down is remembered.** The mark's 1 goes to the disk itself at most once a second, the 0 never does. A 1 from an
+   earlier start of the Mac (`kern.bootsessionuuid`) is enough by itself.
+3. **What a trouble counts against.** A wrong answer and a Mac that went down: these sources, macOS and chip (a hash of the module's
+   files, `SOURCES`), so a release that changes none of them does not try again. A worker that ended inside or a command that failed:
+   the release, and two are needed, since memory may have run out.
+4. **A command may take 5 s and a tenth of a nanosecond a multiplication**, a tenth of what it was.
+5. **A kind's first attention is checked whole** (§ 5).
+6. **Timings do not stand for ever**: five minutes, or three calls in a row over twice the other side's best. A game may have begun.
+7. **A stop on purpose is no trouble**: the node takes the mark of a worker it ends away; a worker takes its own away on SIGTERM,
+   SIGINT and SIGHUP (macOS asks every program to stop as it is switched off) and where its node is gone.
+8. **An owner who keeps models on the processor (`gpu_layers = 0`, or for one model) keeps their prompts there too.**
+9. **Each Mac says how it went** (`NodeCapability::apple_graphics`, `/api/admin/peers`): on or off and why, troubles, both sides'
+   times of the largest calls, the largest error taken as a share of the line, the longest command.
+
+Weighed and not taken: off for a model above half the memory; only where 1.2x faster; a cap of 100 ms a command.
+`SWARMLLM_APPLE_GRAPHICS=0` turns them off, `any` takes a chip that calls itself older than an M1 (GitHub's), `SWARMLLM_APPLE_ATTENTION=0`
+leaves them the products alone.
+
+**To be read after the release that has it:** the first M-series peer's `apple_graphics`, and its prompt speed before and after.
+
+**Prior art:** Firefox's `DriverCrashGuard` (a mark flushed before a risky step, read by the next start) and Chromium's GPU process (crashes
+counted, then software). The trap both name, a user's own kill that looks like a crash, is what 7 is for.

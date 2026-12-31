@@ -5046,6 +5046,7 @@ mod tests {
                 ram_model_budget_mb: None,
                 ram_room_stood_mb: None,
                 host_asked: None,
+                apple_graphics: None,
                 disk_available_mb: 0,
                 bandwidth_mbps: 0.0,
                 hosted_shards: Default::default(),

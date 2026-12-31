@@ -4125,14 +4125,11 @@ in a flow or, since 2026-12-26, in rounds from one state kept a call (`docs/plan
 
 **Now:** a Mac's prompts are read on the processor; writing is as fast there as on its graphics (both wait for the same memory). Measured on
 GitHub's virtual M1 2026-12-28: a Metal product is right and 10x the processor's at 512 rows, 3x slower at one.
-**Built 2026-12-31, off unless `SWARMLLM_APPLE_GRAPHICS=1`:** a prompt's matrix products on the graphics, the weights where they lie, every row of every
-answer checked, one miss and they are off (`inference::apple_graphics`; steps 2-5 of `docs/plans/apple_gpu.md`). On GitHub's virtual M1 the products alone
-are 1.4-4.1x the processor's at 512 rows, and Llama 3.2 3B reads 2,121 tokens in 28.7 / 30.4 s instead of 50.0 / 41.8 (561 tokens: 12.1 / 9.5 for
-12.1 / 12.1), token ids the same (run 52930162322). **Open before it is on by default:** its replies were WRITTEN slower in all four pairs there (78-153 ms a
-step for 45-75; noise, or something left running), and the log line that says the graphics ran was not looked for in the right file.
-**Next:** step 6: a Mac owner's figures, whole prompts, with the switch on and off. Where the time goes, on a Neoverse N2: the matrix products are 89%
-of a 555-token prompt, 77% at 2,115 and 51% at 8,095, attention 7%, 20% and 47%, so the products go first and attention is worth as much for a
-long prompt. The products alone: an estimated 1.45x at 512 tokens and 1.2x at 8,000 on an M4, attention with them several times.
+**Built 2026-12-31, on by default for an M1 or newer:** a prompt's matrix products AND its attention on the graphics, the weights where they
+lie, every answer checked, one miss and they are off, for good where it was a wrong answer or the Mac went down (`inference::apple_graphics`;
+`docs/plans/apple_gpu.md` § 5-6). On GitHub's virtual M1 a 4,320-token prompt of a 3B takes 60.7 s, 119.6 on its processor; 1,293 tokens 11.1-14.0 for 21.7-25.5.
+The words after a prompt are no slower for it (60 ms against 56 at 3 threads, 76 against 75 at 2; two runs of one side lie as far apart).
+**Next:** what the first M-series peers say of theirs (`apple_graphics` in `/api/admin/peers`): faster than their processor, no troubles.
 **Keep:** a Metal failure is silent, so every product is checked and one miss turns it off for good (the plan, § 3); llama.cpp's own Metal
 beside our executor would only change what the dashboard says.
 
