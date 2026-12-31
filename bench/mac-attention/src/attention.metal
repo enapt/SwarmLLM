@@ -64,11 +64,12 @@ template <int W>
         threadgroup float * held [[threadgroup(1)]],  // a simdgroup's 8 x KEYS scores and an 8 x 8 diagonal
         uint2 at [[threadgroup_position_in_grid]],
         uint me [[thread_index_in_threadgroup]],
-        uint threads [[threads_per_threadgroup]],
+        uint2 whole_group [[threads_per_threadgroup]],
         uint lane [[thread_index_in_simdgroup]],
         uint group [[simdgroup_index_in_threadgroup]],
         uint groups [[simdgroups_per_threadgroup]]) {
     constexpr int TILES = W / 8;
+    const uint threads = whole_group.x;
     const uint first = at.x * groups * 8 + group * 8;
     const uint head = at.y;
     device const uchar * k = keys + z.key_head * (head / z.a_group);
