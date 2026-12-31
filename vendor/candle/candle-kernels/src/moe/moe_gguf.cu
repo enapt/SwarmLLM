@@ -412,7 +412,7 @@ extern "C" void moe_gemm_gguf_where(
     int size_m,         // M (num tokens to process)
     int size_n,         // N (output dim)
     int size_k,         // K (input dim)
-    int quant_type,     // Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5, Q4_0: 15, Q4_1: 16, Q5_0: 17, Q5_1: 18, MXFP4: 19, IQ4_NL: 20, IQ4_XS: 21
+    int quant_type,     // Q8_0: 0, Q4K: 1, Q2K: 2, Q3k: 3,  Q5K: 4, Q6K: 5, Q4_0: 15, Q4_1: 16, Q5_0: 17, Q5_1: 18, MXFP4: 19, IQ4_NL: 20, IQ4_XS: 21, NVFP4: 22
     cudaStream_t stream
 ) {
     const int QUANTIZE_BLOCK_SIZE = CUDA_QUANTIZE_BLOCK_SIZE;
@@ -512,6 +512,13 @@ extern "C" void moe_gemm_gguf_where(
             LAUNCH_MOE_GGUF(QK_K, QI4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1);
             break;
         }
+        // SwarmLLM patch: NVFP4 (Inkling 2's experts, FUTURE_WORK #390), as
+        // llama.cpp's `mul_mat_vec_q` launches it (qi 8, vdr 4).
+        case 22: // NVFP4
+        {
+            LAUNCH_MOE_GGUF(QK_NVFP4, QI_NVFP4, block_nvfp4, VDR_NVFP4_Q8_1_MMVQ, vec_dot_nvfp4_q8_1);
+            break;
+        }
         default:
             break;
     }
@@ -579,6 +586,7 @@ extern "C" void moe_gemm_gguf_silu_where(
         case 19: LAUNCH_MOE_GGUF_SILU(QK_MXFP4, QI_MXFP4, block_mxfp4, VDR_MXFP4_Q8_1_MMVQ, vec_dot_mxfp4_q8_1); break;
         case 20: LAUNCH_MOE_GGUF_SILU(QK4_NL, QI4_NL, block_iq4_nl, VDR_IQ4_NL_Q8_1_MMVQ, vec_dot_iq4_nl_q8_1); break;
         case 21: LAUNCH_MOE_GGUF_SILU(QK_K, QI4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1); break;
+        case 22: LAUNCH_MOE_GGUF_SILU(QK_NVFP4, QI_NVFP4, block_nvfp4, VDR_NVFP4_Q8_1_MMVQ, vec_dot_nvfp4_q8_1); break;
         default: break;
     }
     cudaFreeAsync(y_q8_1, stream);
@@ -639,6 +647,7 @@ extern "C" void moe_gemm_gguf_sum_where(
         case 19: LAUNCH_MOE_GGUF_SUM(QK_MXFP4, QI_MXFP4, block_mxfp4, VDR_MXFP4_Q8_1_MMVQ, vec_dot_mxfp4_q8_1); break;
         case 20: LAUNCH_MOE_GGUF_SUM(QK4_NL, QI4_NL, block_iq4_nl, VDR_IQ4_NL_Q8_1_MMVQ, vec_dot_iq4_nl_q8_1); break;
         case 21: LAUNCH_MOE_GGUF_SUM(QK_K, QI4_XS, block_iq4_xs, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1); break;
+        case 22: LAUNCH_MOE_GGUF_SUM(QK_NVFP4, QI_NVFP4, block_nvfp4, VDR_NVFP4_Q8_1_MMVQ, vec_dot_nvfp4_q8_1); break;
         default: break;
     }
     cudaFreeAsync(y_q8_1, stream);

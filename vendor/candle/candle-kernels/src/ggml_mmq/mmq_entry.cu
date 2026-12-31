@@ -73,12 +73,15 @@ swarm_mmq_status swarm_mmq_current_device(swarm_mmq_device & out) {
 using namespace swarm_ggml;
 
 // The types this build instantiates (the ones candle's own MMQ covered, MXFP4 —
-// gpt-oss's experts, FUTURE_WORK #390 step 7 — and IQ4_NL / IQ4_XS, #404).
+// gpt-oss's experts, FUTURE_WORK #390 step 7 —, IQ4_NL / IQ4_XS, #404, and
+// NVFP4 — Inkling 2's experts, #390).
 static int swarm_mmq_block_size(const int type) {
     switch (type) {
         case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1:
         case GGML_TYPE_Q8_0: case GGML_TYPE_MXFP4: case GGML_TYPE_IQ4_NL:
             return 32;
+        case GGML_TYPE_NVFP4:
+            return 64;
         case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K: case GGML_TYPE_IQ4_XS:
             return 256;
@@ -165,6 +168,7 @@ static swarm_mmq_status swarm_mmq_dispatch(
         case GGML_TYPE_Q5_1: return swarm_mmq_case<GGML_TYPE_Q5_1>(dev, args, fixup, fixup_floats, needed, go, s);
         case GGML_TYPE_Q8_0: return swarm_mmq_case<GGML_TYPE_Q8_0>(dev, args, fixup, fixup_floats, needed, go, s);
         case GGML_TYPE_MXFP4: return swarm_mmq_case<GGML_TYPE_MXFP4>(dev, args, fixup, fixup_floats, needed, go, s);
+        case GGML_TYPE_NVFP4: return swarm_mmq_case<GGML_TYPE_NVFP4>(dev, args, fixup, fixup_floats, needed, go, s);
         case GGML_TYPE_IQ4_NL: return swarm_mmq_case<GGML_TYPE_IQ4_NL>(dev, args, fixup, fixup_floats, needed, go, s);
         case GGML_TYPE_IQ4_XS: return swarm_mmq_case<GGML_TYPE_IQ4_XS>(dev, args, fixup, fixup_floats, needed, go, s);
         case GGML_TYPE_Q2_K: return swarm_mmq_case<GGML_TYPE_Q2_K>(dev, args, fixup, fixup_floats, needed, go, s);

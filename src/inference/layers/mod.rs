@@ -12793,6 +12793,8 @@ mod card_quantized_products {
             // gpt-oss's experts (#390 step 7): MMVQ, llama.cpp's MMQ, and the
             // card-dequantized cuBLAS product below either.
             GgmlDType::Mxfp4,
+            // Inkling 2's: blocks of 64 weights, a scale each 16 of them.
+            GgmlDType::Nvfp4,
             // The same three for IQ4 (#404).
             GgmlDType::Iq4Nl,
             GgmlDType::Iq4Xs,
@@ -12857,14 +12859,14 @@ mod card_quantized_products {
         }
     }
 
-    /// The card reads an IQ4_NL, IQ4_XS or MXFP4 weight as the processor does,
+    /// The card reads an IQ4_NL, IQ4_XS, MXFP4 or NVFP4 weight as the processor does,
     /// bit for bit, in f32 and rounded to f16 (#404): every product test here
     /// takes the card's own dequantized weight as the truth, so a nibble, a
     /// table entry or a run's scale read wrongly in BOTH would pass them. The
     /// processor's are llama.cpp's bits (`inference::iq4_tests`). Each block has
     /// its own size, so that a neighbour's scale shows.
     #[test]
-    fn the_card_dequantizes_iq4_and_mxfp4_as_the_processor_does() {
+    fn the_card_dequantizes_iq4_and_fp4_as_the_processor_does() {
         let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
         let Ok(card) = Device::new_cuda(0) else {
@@ -12882,7 +12884,12 @@ mod card_quantized_products {
                 v * (1 + (i / 32) % 11) as f32
             })
             .collect();
-        for dtype in [GgmlDType::Iq4Nl, GgmlDType::Iq4Xs, GgmlDType::Mxfp4] {
+        for dtype in [
+            GgmlDType::Iq4Nl,
+            GgmlDType::Iq4Xs,
+            GgmlDType::Mxfp4,
+            GgmlDType::Nvfp4,
+        ] {
             let on = |device: &Device| {
                 let w = Tensor::from_vec(w.clone(), (n, k), device).unwrap();
                 QTensor::quantize(&w, dtype).unwrap()

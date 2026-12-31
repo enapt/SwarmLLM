@@ -542,7 +542,7 @@ fn a_file_name_is_refused_for_every_type_the_header_check_refuses() {
     }
     for name in [
         "Q2_K", "Q3_K_M", "Q4_0", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0", "F16", "BF16", "MXFP4",
-        "IQ4_NL", "IQ4_XS",
+        "NVFP4", "IQ4_NL", "IQ4_XS",
     ] {
         assert!(!quant_is_unreadable(name), "{name}");
         assert_eq!(cannot_host(&format!("m-{name}.gguf")), None, "{name}");

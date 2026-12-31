@@ -1305,6 +1305,7 @@ pub async fn model_metadata(
         36 => "TQ1_0",
         37 => "TQ2_0",
         38 => "MXFP4_MOE",
+        39 => "NVFP4",
         _ => "Unknown",
     });
 

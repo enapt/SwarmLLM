@@ -21,6 +21,10 @@ pub const QK8_0: usize = 32;
 pub const QK8_1: usize = 32;
 /// SwarmLLM patch: MXFP4's block (llama.cpp `QK_MXFP4`).
 pub const QK_MXFP4: usize = 32;
+/// SwarmLLM patch: NVFP4's block and the run one of its scales covers
+/// (llama.cpp `QK_NVFP4`, `QK_NVFP4_SUB`).
+pub const QK_NVFP4: usize = 64;
+pub const QK_NVFP4_SUB: usize = 16;
 /// SwarmLLM patch: IQ4_NL's block (llama.cpp `QK4_NL`).
 pub const QK4_NL: usize = 32;
 
@@ -51,6 +55,52 @@ pub(crate) fn e8m0_half_bits(e: u8) -> u32 {
 #[inline(always)]
 pub(crate) fn e8m0_to_f32_half(e: u8) -> f32 {
     f32::from_bits(e8m0_half_bits(e))
+}
+
+/// SwarmLLM patch: half the scale a UE4M3 byte stores — llama.cpp's
+/// `ggml_ue4m3_to_fp32` (`ggml-impl.h`), halved there because the E2M1 table is
+/// doubled ([`MXFP4_VALUES`]): four exponent bits biased by 7, three of mantissa,
+/// no sign; 0 and the NaN pattern read as nothing. A table, so a product's inner
+/// loop reads it with one load.
+pub(crate) const UE4M3_HALF: [f32; 256] = {
+    let mut t = [0f32; 256];
+    let mut x = 1usize;
+    while x < 256 {
+        let (exp, man) = ((x >> 3) & 0xF, x & 7);
+        // 2^(exp − 8), as bits; below exponent 1 the mantissa counts in 2^−10.
+        t[x] = if x == 0x7F {
+            0.0
+        } else if exp == 0 {
+            man as f32 / 1024.0
+        } else {
+            f32::from_bits(((exp as u32 + 119) << 23) | ((man as u32) << 20))
+        };
+        x += 1;
+    }
+    t
+};
+
+/// llama.cpp's `ggml_fp32_to_ue4m3` (`ggml-impl.h`), its roundings included.
+fn f32_to_ue4m3(x: f32) -> u8 {
+    // `!(x > 0)`: a NaN is nothing too.
+    if x.is_nan() || x <= 0.0 {
+        return 0;
+    }
+    let x = x.min(448.0);
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32 - 127 + 7;
+    if exp <= 0 {
+        return ((x * 512.0 + 0.5) as i32).min(7) as u8;
+    }
+    if exp >= 15 {
+        return 0x7E;
+    }
+    let man = ((bits >> 20) & 7) as i32 + ((bits >> 19) & 1) as i32;
+    let (exp, man) = if man > 7 { (exp + 1, 0) } else { (exp, man) };
+    if exp >= 15 {
+        return 0x7E;
+    }
+    ((exp << 3) | man) as u8
 }
 
 pub trait GgmlType: Sized + Clone + Send + Sync {
@@ -88,7 +138,7 @@ pub trait GgmlType: Sized + Clone + Send + Sync {
 
     /// SwarmLLM patch: ONE weight column against `rows` activation rows at
     /// once — `out[r] = vec_dot(n, xs, row r)`, where `ys` holds the rows
-    /// contiguously (`rows * xs.len()` blocks). The default is that loop; a
+    /// contiguously (`rows` times the activation blocks that hold `n` elements). The default is that loop; a
     /// SIMD type overrides it with a kernel that unpacks the column once and
     /// applies it to every row. Overrides MUST stay bit-identical to the loop:
     /// every row keeps its own accumulators and sees the same operations in the
@@ -128,7 +178,8 @@ pub(crate) fn vec_dot_rows_generic<T: GgmlType>(
     rows: usize,
     out: &mut [f32],
 ) {
-    let kb = xs.len();
+    // Counted by the ACTIVATION's blocks: NVFP4's weight blocks hold two of them.
+    let kb = n.div_ceil(T::VecDotType::BLCK_SIZE);
     for (r, o) in out.iter_mut().enumerate().take(rows) {
         *o = T::vec_dot(n, xs, &ys[r * kb..(r + 1) * kb]);
     }
@@ -207,13 +258,13 @@ pub const MOST_ROWS_A_BLOCK: usize = 128;
 /// `SWARMLLM_QMATMUL_ROW_BLOCK=<rows>` fixes the count (128 = before), the
 /// A/B inside one binary. Every output is one `vec_dot_rows` result either
 /// way, so the block's size never changes a bit. Read once.
-pub fn row_block_for<T: GgmlType>(k_in_blocks: usize) -> usize {
-    row_block_within::<T>(k_in_blocks, 192)
+pub fn row_block_for<T: GgmlType>(act_blocks: usize) -> usize {
+    row_block_within::<T>(act_blocks, 192)
 }
 
 /// SwarmLLM patch (2026-12-31): [`row_block_for`] within `kb` KB, where
 /// `SWARMLLM_QMATMUL_ROW_KB` names no other.
-pub fn row_block_within<T: GgmlType>(k_in_blocks: usize, kb: usize) -> usize {
+pub fn row_block_within<T: GgmlType>(act_blocks: usize, kb: usize) -> usize {
     static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     let fixed = *FIXED.get_or_init(|| {
@@ -232,7 +283,7 @@ pub fn row_block_within<T: GgmlType>(k_in_blocks: usize, kb: usize) -> usize {
             .filter(|&kb| kb > 0)
     });
     let budget = asked.unwrap_or(kb) * 1024;
-    let row_bytes = (k_in_blocks * std::mem::size_of::<T::VecDotType>()).max(1);
+    let row_bytes = (act_blocks * std::mem::size_of::<T::VecDotType>()).max(1);
     (budget / row_bytes / 8 * 8).clamp(16, MOST_ROWS_A_BLOCK)
 }
 
@@ -499,6 +550,18 @@ pub struct BlockMxfp4 {
 }
 const _: () = assert!(std::mem::size_of::<BlockMxfp4>() == 17);
 
+/// SwarmLLM patch: NVFP4 (GGML type 40, llama.cpp `block_nvfp4`): 64 four-bit
+/// E2M1 values in four runs of 16, each run scaled by its own UE4M3 byte. In a
+/// run the low nibble of byte `j` is value `j`, the high one value `j + 8`. What
+/// Inkling 2 Mini's experts are trained and stored in.
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockNvfp4 {
+    pub(crate) d: [u8; QK_NVFP4 / QK_NVFP4_SUB],
+    pub(crate) qs: [u8; QK_NVFP4 / 2],
+}
+const _: () = assert!(std::mem::size_of::<BlockNvfp4>() == 36);
+
 /// SwarmLLM patch: IQ4_NL (GGML type 20, llama.cpp `block_iq4_nl`): 32 values,
 /// each a nibble indexing [`IQ4NL_VALUES`], times one f16 scale. The low nibble
 /// of `qs[j]` is element `j`, the high nibble element `j + 16`, as in Q4_0.
@@ -748,6 +811,97 @@ impl GgmlType for BlockMxfp4 {
         let mut sumf = 0f32;
         for (x, y) in xs.iter().zip(ys.iter()) {
             sumf += mxfp4_block_dot(x, y);
+        }
+        sumf
+    }
+}
+
+/// SwarmLLM patch: one NVFP4 block against its two Q8_0 blocks, llama.cpp's
+/// scalar rule (`ggml_vec_dot_nvfp4_q8_0_generic`): each run's integer sum times
+/// its scale and its activation block's.
+#[inline(always)]
+pub(crate) fn nvfp4_block_dot(x: &BlockNvfp4, ys: &[BlockQ8_0]) -> f32 {
+    const HALF: usize = QK_NVFP4_SUB / 2;
+    let mut sumf = 0f32;
+    for (s, &d) in x.d.iter().enumerate() {
+        let y = &ys[s / 2];
+        let q8 = &y.qs[(s % 2) * QK_NVFP4_SUB..][..QK_NVFP4_SUB];
+        let mut sumi = 0i32;
+        for (j, &q) in x.qs[s * HALF..][..HALF].iter().enumerate() {
+            sumi += q8[j] as i32 * MXFP4_VALUES[(q & 0x0F) as usize] as i32;
+            sumi += q8[j + HALF] as i32 * MXFP4_VALUES[(q >> 4) as usize] as i32;
+        }
+        sumf += f16::to_f32(y.d) * UE4M3_HALF[d as usize] * sumi as f32;
+    }
+    sumf
+}
+
+impl GgmlType for BlockNvfp4 {
+    const DTYPE: GgmlDType = GgmlDType::Nvfp4;
+    const BLCK_SIZE: usize = QK_NVFP4;
+    type VecDotType = BlockQ8_0;
+
+    // llama.cpp `dequantize_row_nvfp4` (ggml-quants.c).
+    fn to_float(xs: &[Self], ys: &mut [f32]) {
+        const HALF: usize = QK_NVFP4_SUB / 2;
+        debug_assert!(ys.len().is_multiple_of(QK_NVFP4), "{} is not divisible by {QK_NVFP4}", ys.len());
+        for (x, ys) in xs.iter().zip(ys.chunks_exact_mut(QK_NVFP4)) {
+            for (s, ys) in ys.chunks_exact_mut(QK_NVFP4_SUB).enumerate() {
+                let d = UE4M3_HALF[x.d[s] as usize];
+                for (j, &q) in x.qs[s * HALF..][..HALF].iter().enumerate() {
+                    ys[j] = MXFP4_VALUES[(q & 0x0F) as usize] as f32 * d;
+                    ys[j + HALF] = MXFP4_VALUES[(q >> 4) as usize] as f32 * d;
+                }
+            }
+        }
+    }
+
+    // llama.cpp `quantize_row_nvfp4_ref` (ggml-quants.c): a run's scale maps its
+    // largest magnitude to the largest E2M1 value, each value the nearest entry.
+    fn from_float(xs: &[f32], ys: &mut [Self]) {
+        const HALF: usize = QK_NVFP4_SUB / 2;
+        debug_assert_eq!(ys.len(), xs.len() / QK_NVFP4, "size mismatch {} {}", xs.len(), ys.len());
+        for (xs, y) in xs.chunks_exact(QK_NVFP4).zip(ys.iter_mut()) {
+            for (s, xs) in xs.chunks_exact(QK_NVFP4_SUB).enumerate() {
+                let amax = xs.iter().fold(0f32, |m, v| if m < v.abs() { v.abs() } else { m });
+                y.d[s] = f32_to_ue4m3(amax / 6.0);
+                let d = UE4M3_HALF[y.d[s] as usize];
+                for (j, q) in y.qs[s * HALF..][..HALF].iter_mut().enumerate() {
+                    *q = mxfp4_best_index(xs[j], d) | (mxfp4_best_index(xs[HALF + j], d) << 4);
+                }
+            }
+        }
+    }
+
+    #[allow(unreachable_code)]
+    fn vec_dot(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        #[cfg(target_feature = "avx2")]
+        return super::avx::vec_dot_nvfp4_q8_0(n, xs, ys);
+
+        #[cfg(target_feature = "neon")]
+        return super::neon::vec_dot_nvfp4_q8_0(n, xs, ys);
+
+        Self::vec_dot_unopt(n, xs, ys)
+    }
+
+    // The runs' levels are read once for all rows; a row's operations are the
+    // one-row kernel's in its order, so each answer is the same bits.
+    #[allow(unreachable_code)]
+    fn vec_dot_rows(n: usize, xs: &[Self], ys: &[Self::VecDotType], rows: usize, out: &mut [f32]) {
+        #[cfg(target_feature = "avx2")]
+        return super::avx::vec_dot_rows_nvfp4_q8_0(n, xs, ys, rows, out);
+
+        #[cfg(target_feature = "neon")]
+        return super::neon::vec_dot_rows_nvfp4_q8_0(n, xs, ys, rows, out);
+
+        vec_dot_rows_generic::<Self>(n, xs, ys, rows, out)
+    }
+
+    fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[Self::VecDotType]) -> f32 {
+        debug_assert!(n.is_multiple_of(QK_NVFP4), "{n} is not divisible by {QK_NVFP4}");
+        let mut sumf = 0f32;
+        for (x, ys) in xs.iter().zip(ys.chunks_exact(2)) {
+            sumf += nvfp4_block_dot(x, ys);
         }
         sumf
     }
@@ -3286,20 +3440,19 @@ pub fn matmul<T: GgmlType>(
     dst: &mut [f32],
 ) -> Result<()> {
     debug_assert_eq!(
-        T::BLCK_SIZE,
-        T::VecDotType::BLCK_SIZE,
-        "Mismatched block sizes"
-    );
-    debug_assert_eq!(
         m * k,
         lhs.len(),
         "unexpected lhs length {} ({m},{k},{n})",
         lhs.len()
     );
+    // A row of the weight and one of the activation, each in its own type's
+    // blocks (SwarmLLM patch: one count until NVFP4, whose block holds 64
+    // weights against Q8_0's 32).
     let k_in_blocks = k.div_ceil(T::BLCK_SIZE);
+    let act_blocks = k.div_ceil(T::VecDotType::BLCK_SIZE);
 
     // TODO: Pre-allocate this.
-    let mut lhs_b = vec![T::VecDotType::zeros(); m * k_in_blocks];
+    let mut lhs_b = vec![T::VecDotType::zeros(); m * act_blocks];
     // f32, f16, and bf16 support direct copy
     if T::DIRECT_COPY {
         T::VecDotType::direct_copy(lhs, &mut lhs_b);
@@ -3312,7 +3465,7 @@ pub fn matmul<T: GgmlType>(
         // whole speedup by Amdahl. m == 1 stays on the direct call so decode
         // never pays rayon's fork/join.
         lhs_b
-            .par_chunks_mut(k_in_blocks)
+            .par_chunks_mut(act_blocks)
             .enumerate()
             .for_each(|(row_idx, lhs_b_mut)| {
                 T::VecDotType::from_float(&lhs[row_idx * k..(row_idx + 1) * k], lhs_b_mut)
@@ -3343,7 +3496,7 @@ pub fn matmul<T: GgmlType>(
     // thread-local that this project never sets, so it is currently dead here.
     // Anyone enabling that path should tile it the same way first.
     if m == 1 {
-        let lhs_row = &lhs_b[..k_in_blocks];
+        let lhs_row = &lhs_b[..act_blocks];
         dst.into_par_iter()
             .enumerate()
             .with_min_len(128)
@@ -3360,7 +3513,7 @@ pub fn matmul<T: GgmlType>(
     // column's pass streams ALL the block's quantized activation rows; blocks
     // of `row_block_for` rows keep them in L2 (sized by the row's BYTES, see
     // there), and the weights are re-read once per row block instead.
-    let row_block = row_block_for::<T>(k_in_blocks);
+    let row_block = row_block_for::<T>(act_blocks);
     if !writes_through_a_transpose() {
         // SWARMLLM PATCH (2026-11-28) — each task owns a run of COL_BLOCK
         // columns and writes its outputs into `dst` itself, row-major: no
@@ -3387,7 +3540,7 @@ pub fn matmul<T: GgmlType>(
             let mut row_base = 0;
             while row_base < m {
                 let rows = row_block.min(m - row_base);
-                let lhs_blk = &lhs_b[row_base * k_in_blocks..(row_base + rows) * k_in_blocks];
+                let lhs_blk = &lhs_b[row_base * act_blocks..(row_base + rows) * act_blocks];
                 // Two columns a call where the type has a kernel for them
                 // (`GgmlType::vec_dot_rows2`), so each activation block is
                 // loaded once for both; an odd last column alone.
@@ -3423,7 +3576,7 @@ pub fn matmul<T: GgmlType>(
     let mut row_base = 0;
     while row_base < m {
         let rows = row_block.min(m - row_base);
-        let lhs_blk = &lhs_b[row_base * k_in_blocks..(row_base + rows) * k_in_blocks];
+        let lhs_blk = &lhs_b[row_base * act_blocks..(row_base + rows) * act_blocks];
         dst_t
             .par_chunks_mut(m * COL_BLOCK)
             .enumerate()
@@ -3465,8 +3618,8 @@ pub fn matmul_f16<T: GgmlType>(
         crate::bail!("unexpected lhs length {} {mkn:?}", lhs.len());
     }
 
-    let k_in_lhs_blocks = k.div_ceil(T::BLCK_SIZE);
-    let k_in_rhs_blocks = k.div_ceil(T::VecDotType::BLCK_SIZE);
+    let k_in_lhs_blocks = k.div_ceil(T::VecDotType::BLCK_SIZE);
+    let k_in_rhs_blocks = k.div_ceil(T::BLCK_SIZE);
     let mut lhs_b = vec![T::VecDotType::zeros(); m * k_in_lhs_blocks];
     for row_idx in 0..m {
         let lhs_b = &mut lhs_b[row_idx * k_in_lhs_blocks..(row_idx + 1) * k_in_lhs_blocks];

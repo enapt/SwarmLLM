@@ -146,6 +146,7 @@ fn dequantize_f32(
         GgmlDType::Q8_0 => ("dequantize_block_q8_0_f32", false, 32, nb),
         // SwarmLLM patch: gpt-oss's experts (FUTURE_WORK #390 step 7).
         GgmlDType::Mxfp4 => ("dequantize_block_mxfp4_f32", false, 32, nb),
+        GgmlDType::Nvfp4 => ("dequantize_block_nvfp4_f32", false, 32, nb),
         // SwarmLLM patch: FUTURE_WORK #404.
         GgmlDType::Iq4Nl => ("dequantize_block_iq4_nl_f32", false, 32, nb),
         GgmlDType::Iq4Xs => ("dequantize_block_iq4_xs_f32", true, 32, nb),
@@ -210,6 +211,7 @@ fn has_dequantize_kernel(dtype: GgmlDType) -> bool {
             | GgmlDType::Q6K
             | GgmlDType::Q8K
             | GgmlDType::Mxfp4
+            | GgmlDType::Nvfp4
             | GgmlDType::Iq4Nl
             | GgmlDType::Iq4Xs
     )
@@ -308,6 +310,7 @@ fn dequantize_f16_from(
         ),
         GgmlDType::Q8_0 => ("dequantize_block_q8_0_f16", false, 32, nb),
         GgmlDType::Mxfp4 => ("dequantize_block_mxfp4_f16", false, 32, nb),
+        GgmlDType::Nvfp4 => ("dequantize_block_nvfp4_f16", false, 32, nb),
         // SwarmLLM patch: FUTURE_WORK #404.
         GgmlDType::Iq4Nl => ("dequantize_block_iq4_nl_f16", false, 32, nb),
         GgmlDType::Iq4Xs => ("dequantize_block_iq4_xs_f16", true, 32, nb),
@@ -761,6 +764,7 @@ fn mul_mat_vec_via_q8_1(
         GgmlDType::Q5_1 => "mul_mat_vec_q5_1_q8_1_cuda",
         GgmlDType::Q8_0 => "mul_mat_vec_q8_0_q8_1_cuda",
         GgmlDType::Mxfp4 => "mul_mat_vec_mxfp4_q8_1_cuda",
+        GgmlDType::Nvfp4 => "mul_mat_vec_nvfp4_q8_1_cuda",
         GgmlDType::Iq4Nl => "mul_mat_vec_iq4_nl_q8_1_cuda",
         GgmlDType::Iq4Xs => "mul_mat_vec_iq4_xs_q8_1_cuda",
         GgmlDType::Q2K => "mul_mat_vec_q2_K_q8_1_cuda",
@@ -2462,6 +2466,9 @@ impl QCudaStorage {
             GgmlDType::Mxfp4 => {
                 deq::<crate::quantized::BlockMxfp4>(&buffer, block_len, &mut out)
             }
+            GgmlDType::Nvfp4 => {
+                deq::<crate::quantized::BlockNvfp4>(&buffer, block_len, &mut out)
+            }
             GgmlDType::Iq4Nl => {
                 deq::<crate::quantized::BlockIq4Nl>(&buffer, block_len, &mut out)
             }
@@ -2905,13 +2912,13 @@ impl QCudaStorage {
                 },
                 None => None,
             };
-            // SwarmLLM patch: candle's old dp4a MMQ has no MXFP4 or IQ4 kernel,
+            // SwarmLLM patch: candle's old dp4a MMQ has no MXFP4, NVFP4 or IQ4 kernel,
             // so where llama.cpp's MMQ did not run (a card without int8 tensor
             // cores, or `SWARMLLM_QMATMUL_MMQ=dp4a`) such a weight goes through
             // cuBLAS on its card-dequantized f16 copy at any row count.
             let old_mmq_reads_it = !matches!(
                 self.dtype,
-                GgmlDType::Mxfp4 | GgmlDType::Iq4Nl | GgmlDType::Iq4Xs
+                GgmlDType::Mxfp4 | GgmlDType::Nvfp4 | GgmlDType::Iq4Nl | GgmlDType::Iq4Xs
             );
             if let Some(out) = mma {
                 out

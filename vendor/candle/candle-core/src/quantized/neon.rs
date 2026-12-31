@@ -1,7 +1,7 @@
 use super::k_quants::{
-    e8m0_to_f32_half, BlockIq4Nl, BlockIq4Xs, BlockMxfp4, BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0,
+    e8m0_to_f32_half, BlockIq4Nl, BlockIq4Xs, BlockMxfp4, BlockNvfp4, BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0,
     BlockQ4_1, BlockQ5K, BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8K, BlockQ8_0, BlockQ8_1,
-    IQ4NL_VALUES, MXFP4_VALUES, QK8_0, QK_K,
+    IQ4NL_VALUES, MXFP4_VALUES, QK8_0, QK_K, QK_NVFP4, UE4M3_HALF,
 };
 use byteorder::{ByteOrder, LittleEndian};
 
@@ -414,6 +414,77 @@ pub(crate) fn vec_dot_rows_mxfp4_q8_0(
     out: &mut [f32],
 ) {
     rows_of_32_values(n, xs, ys, rows, out)
+}
+
+/// SwarmLLM patch: NVFP4 against Q8_0 on NEON. A block is four runs of 16, each
+/// with its own scale, over two activation blocks; a run's low nibbles are its
+/// values 0-7, its high ones 8-15 (llama.cpp's `ggml_vec_dot_nvfp4_q8_0`,
+/// `ggml-cpu/arch/arm/quants.c`: the levels looked up, one dot product a run,
+/// the run's sum by its two scales).
+#[inline(always)]
+pub(crate) fn vec_dot_nvfp4_q8_0(n: usize, xs: &[BlockNvfp4], ys: &[BlockQ8_0]) -> f32 {
+    let mut out = [0f32];
+    unsafe { nvfp4_rows::<1>(n, xs, ys, &mut out) };
+    out[0]
+}
+
+/// [`vec_dot_nvfp4_q8_0`] of several rows, four a pass.
+pub(crate) fn vec_dot_rows_nvfp4_q8_0(
+    n: usize,
+    xs: &[BlockNvfp4],
+    ys: &[BlockQ8_0],
+    rows: usize,
+    out: &mut [f32],
+) {
+    let kb = n / QK8_0;
+    let mut r = 0;
+    while r + 4 <= rows {
+        unsafe { nvfp4_rows::<4>(n, xs, &ys[r * kb..], &mut out[r..]) };
+        r += 4;
+    }
+    while r < rows {
+        unsafe { nvfp4_rows::<1>(n, xs, &ys[r * kb..], &mut out[r..]) };
+        r += 1;
+    }
+}
+
+#[inline(always)]
+unsafe fn nvfp4_rows<const R: usize>(
+    n: usize,
+    xs: &[BlockNvfp4],
+    ys: &[BlockQ8_0],
+    out: &mut [f32],
+) {
+    let kb = n / QK8_0;
+    assert!(
+        n.is_multiple_of(QK_NVFP4) && xs.len() * 2 >= kb && ys.len() >= R * kb && out.len() >= R,
+        "nvfp4: {n} values, {} blocks, {} activation blocks",
+        xs.len(),
+        ys.len()
+    );
+    let mut acc = [vdupq_n_f32(0.0); R];
+    for (ib, x) in xs[..kb / 2].iter().enumerate() {
+        for half in 0..2 {
+            // Two runs: bytes 0-7 the first's, 8-15 the second's.
+            let (low, high) = levels(&x.qs[16 * half..16 * half + 16], &MXFP4_VALUES);
+            let first = vcombine_s8(vget_low_s8(low), vget_low_s8(high));
+            let second = vcombine_s8(vget_high_s8(low), vget_high_s8(high));
+            let d0 = UE4M3_HALF[x.d[2 * half] as usize];
+            let d1 = UE4M3_HALF[x.d[2 * half + 1] as usize];
+            for (r, acc) in acc.iter_mut().enumerate() {
+                let y = ys.get_unchecked(r * kb + 2 * ib + half);
+                let q = y.qs.as_ptr();
+                let yd = y.d.to_f32();
+                let p0 = vcvtq_f32_s32(vdotq_s32(first, vld1q_s8(q)));
+                let p1 = vcvtq_f32_s32(vdotq_s32(second, vld1q_s8(q.add(16))));
+                *acc = vmlaq_n_f32(*acc, p0, d0 * yd);
+                *acc = vmlaq_n_f32(*acc, p1, d1 * yd);
+            }
+        }
+    }
+    for (o, acc) in out.iter_mut().zip(acc) {
+        *o = vaddvq_f32(acc);
+    }
 }
 
 /// SwarmLLM patch (2026-11-30): one IQ4_XS column against `rows` Q8_K rows. A

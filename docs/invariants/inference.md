@@ -11428,7 +11428,7 @@ product. Why it mattered: every much-downloaded Qwen4 35B file holds IQ4 weights
 5. nothing for the forced per-block path (`set_force_dmmv`), which this build never takes: it bails by name.
 The blocks, the table and the dot products are llama.cpp's own (`vecdotq.cuh`, `convert.cu` at `4b1a27f`).
 
-**Checked.** The card's dequantise is the processor's bit for bit (`the_card_dequantizes_iq4_and_mxfp4_as_the_processor_does`); products of 2-300
+**Checked.** The card's dequantise is the processor's bit for bit (`the_card_dequantizes_iq4_and_fp4_as_the_processor_does`); products of 2-300
 rows against the f32 product of the same weight, and which kernel ran (`many_rows_on_the_card_match_the_f32_product_of_the_same_weight`); stacked
 experts (`a_card_layer_keeps_32_block_experts_stacked_and_reads_them_right`). A run's scale read one off turns all three red. Then two
 real files of bartowski's, 300 tokens of prose, every position's scores (`~/swarmllm-gate/n1227/iq4/base.sh`; median cosine / same first choice):
@@ -11464,6 +11464,23 @@ So both take it from 5, where a K-quant takes it from 4 and Q8_0 from 7.
 **The model browser** offers such files (`model::huggingface::quant_is_unreadable` reads `READABLE_IQ_TYPES`) and recommends Q4_K_M, the smallest
 Q4, then an IQ4, then the first file this engine reads (`admin_hf::search::recommended_file`). `OnProcessorBecause::WeightFormatNeedsTheProcessor`
 stays in the wire types: releases up to v0.3.363 still say it.
+
+## NVFP4: a four-bit float with a scale every sixteen values, on the processor and on the card (2027-01-01, FUTURE_WORK #404)
+
+**Why this one.** Models trained in NVIDIA's format keep their experts' matrices in it whatever the file is named for: Inkling-2-Mini's
+"Q4_K_M" (9 million downloads a month, #390) and `Qwen3.8-27B-iMatrix-NVFP4` (1.2 million) were refused for the format alone.
+
+**The format** (`ggml-common.h`, ggml type 40): 64 values in 36 bytes, `{u8 scale[4]; u8 qs[32]}`. A scale is an unsigned minifloat of four
+exponent and three mantissa bits, one for every 16 values; a value is a signed four-bit float (0, 0.5, 1, 1.5, 2, 3, 4, 6); of a run's eight bytes the low nibbles are the first eight values. The
+products run in integers over twice the value, against Q8_0 — two of its blocks a block — so the halves are exact. `BlockNvfp4`
+(`k_quants.rs`) transcribes `dequantize_row_nvfp4`, `quantize_row_nvfp4_ref` and `ggml_vec_dot_nvfp4_q8_0`, with a kernel each for AVX2 and ARM.
+
+**Checked bit for bit** as IQ4's was: `examples/nvfp4_reference.c` prints what llama.cpp's own type traits make of a generator the Rust test
+repeats (`inference::nvfp4_tests`), over 9 and 32 blocks. On a card it takes the same five kernels as IQ4 (above; id 22 for stacked
+experts), and the same three tests hold them.
+
+**Never written by us**: a K-quant of the same size says more. And never a member of `swarmllm_types::Quantization` without a feature bit: an
+older peer cannot read the word.
 
 ## The popular models of 2026-11-02, checked against llama.cpp master on the processor and the card
 

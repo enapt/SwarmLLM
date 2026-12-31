@@ -5800,17 +5800,25 @@ mod expert_stack_tests {
         assert_eq!(moe.forward(&x).unwrap().dims(), &[1, 5, hidden]);
     }
 
-    /// An MXFP4 expert stack (unsloth's `MXFP4_MOE` files, gpt-oss) loads as
-    /// MXFP4 experts, never dequantized, and the processor multiplies them —
-    /// one token and a prompt's 40, gpt-oss's activation — to the exact
-    /// answer within the processor's 8-bit rounding of the activation
-    /// (`mxfp4_tests` pins the products themselves to llama.cpp's bits). A
-    /// misread block is off by the answer's own size.
+    /// An MXFP4 expert stack (unsloth's `MXFP4_MOE` files, gpt-oss) or an
+    /// NVFP4 one loads as experts of that type, never dequantized, and the
+    /// processor multiplies them — one token and a prompt's 40, gpt-oss's
+    /// activation — to the exact answer within the processor's 8-bit rounding
+    /// of the activation (`mxfp4_tests` and `nvfp4_tests` pin the products
+    /// themselves to llama.cpp's). A misread block is off by the answer's own
+    /// size.
     #[test]
-    fn an_mxfp4_expert_layer_runs_on_the_processor() {
+    fn a_4_bit_float_expert_layer_runs_on_the_processor() {
+        for stored_as in [GgmlDType::Mxfp4, GgmlDType::Nvfp4] {
+            a_4_bit_float_expert_layer_runs(stored_as);
+        }
+    }
+
+    fn a_4_bit_float_expert_layer_runs(stored_as: GgmlDType) {
         use super::MoeFfn;
         use crate::inference::layers::{ExpertFfn, QMatMul};
-        let (n, hidden, inter) = (8, 64, 96);
+        // Widths of whole blocks: NVFP4's are of 64.
+        let (n, hidden, inter) = (8, 64, 128);
         // splitmix64 into [-0.5, 0.5): hashed, so a misread lane cannot cancel.
         let hashed = |count: usize, salt: u64| -> Vec<f32> {
             (0..count as u64)
@@ -5826,7 +5834,7 @@ mod expert_stack_tests {
             let v = hashed(shape.0 * shape.1 * shape.2, salt);
             QTensor::quantize(
                 &Tensor::from_vec(v, shape, &Device::Cpu).unwrap(),
-                GgmlDType::Mxfp4,
+                stored_as,
             )
             .unwrap()
         };
@@ -5853,7 +5861,7 @@ mod expert_stack_tests {
             for m in [&e.gate, &e.up, &e.down] {
                 assert_eq!(
                     m.quantized_weight().map(|w| w.dtype()),
-                    Some(GgmlDType::Mxfp4),
+                    Some(stored_as),
                     "an expert matrix was dequantized"
                 );
             }
@@ -5902,7 +5910,7 @@ mod expert_stack_tests {
             let gap = largest(&(&got - &want).unwrap()) / largest(&want);
             assert!(
                 gap < 2e-2,
-                "{tokens} tokens: {gap} of the largest output off the exact answer"
+                "{stored_as:?}, {tokens} tokens: {gap} of the largest output off the exact answer"
             );
         }
     }

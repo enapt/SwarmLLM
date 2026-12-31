@@ -188,6 +188,10 @@ pub fn qtensor_from_ggml(
         GgmlDType::Mxfp4 => {
             from_raw_data::<k_quants::BlockMxfp4>(raw_data, size_in_bytes, dims, device)
         }
+        // SwarmLLM patch: Inkling 2's experts.
+        GgmlDType::Nvfp4 => {
+            from_raw_data::<k_quants::BlockNvfp4>(raw_data, size_in_bytes, dims, device)
+        }
         // SwarmLLM patch: IQ4_NL / IQ4_XS (#404).
         GgmlDType::Iq4Nl => {
             from_raw_data::<k_quants::BlockIq4Nl>(raw_data, size_in_bytes, dims, device)
@@ -273,6 +277,7 @@ fn qtensor_read_untold<R: std::io::Read>(
         GgmlDType::Q5K => read_blocks::<BlockQ5K, R>(reader, size, dims, device),
         GgmlDType::Q6K => read_blocks::<BlockQ6K, R>(reader, size, dims, device),
         GgmlDType::Mxfp4 => read_blocks::<BlockMxfp4, R>(reader, size, dims, device),
+        GgmlDType::Nvfp4 => read_blocks::<BlockNvfp4, R>(reader, size, dims, device),
         GgmlDType::Iq4Nl => read_blocks::<BlockIq4Nl, R>(reader, size, dims, device),
         GgmlDType::Iq4Xs => read_blocks::<BlockIq4Xs, R>(reader, size, dims, device),
         _ => crate::bail!("quantized type {ggml_dtype:?} is not supported yet"),

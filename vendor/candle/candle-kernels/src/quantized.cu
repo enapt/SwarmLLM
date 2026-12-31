@@ -447,6 +447,44 @@ static __device__ __forceinline__ int iq4_xs_scale(const block_iq4_xs * b, const
     return (((b->scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((b->scales_h >> (2 * ib)) & 0x03) << 4)) - 32;
 }
 
+// SwarmLLM patch: NVFP4 (GGML type 40 — Inkling 2's experts; FUTURE_WORK #390),
+// llama.cpp's `block_nvfp4`: 64 four-bit E2M1 values in four runs of 16, each
+// scaled by its own UE4M3 byte. In a run the low nibble of byte `j` is value
+// `j`, the high one value `j + 8`. The table is MXFP4's doubled one, so the
+// scale is halved (`ggml_cuda_ue4m3_to_fp32`; `k_quants::UE4M3_HALF` is the
+// processor's). 36 bytes, four-byte aligned.
+#define QK_NVFP4 64
+#define QK_NVFP4_SUB 16
+#define QR_NVFP4 2
+#define QI_NVFP4 (QK_NVFP4 / (4 * QR_NVFP4))
+typedef struct {
+    uint8_t d[QK_NVFP4 / QK_NVFP4_SUB]; // UE4M3 scales
+    uint8_t qs[QK_NVFP4 / 2];           // E2M1 nibbles
+} block_nvfp4;
+static_assert(sizeof(block_nvfp4) == QK_NVFP4 / QK_NVFP4_SUB + QK_NVFP4 / 2, "wrong nvfp4 block size/padding");
+
+static __device__ __forceinline__ float ue4m3_to_fp32_half(const uint8_t x) {
+    const int exp = (x >> 3) & 0xF;
+    const int man = x & 0x7;
+    if (x == 0x7F) return 0.0f;
+    if (exp == 0) return man * (1.0f / 1024.0f);
+    return __uint_as_float(((uint32_t)(exp + 119) << 23) | ((uint32_t)man << 20));
+}
+
+// Value `i` of a block.
+static __device__ __forceinline__ float nvfp4_value(const block_nvfp4 * b, const int i) {
+    const int s = i / QK_NVFP4_SUB;
+    const int r = i % QK_NVFP4_SUB;
+    const uint8_t q = b->qs[8 * s + r % 8];
+    return kvalues_mxfp4[r < 8 ? (q & 0x0F) : (q >> 4)] * ue4m3_to_fp32_half(b->d[s]);
+}
+
+static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32) {
+    return ((const int *) x)[i32];
+}
+
+#define VDR_NVFP4_Q8_1_MMVQ 4
+
 // For `dequantize_mul_mat_vec` (the forced DMMV path, `set_force_dmmv`): element
 // `iqs` and `iqs + 16` of block `ib`.
 static __device__ __forceinline__ void dequantize_mxfp4(const void * vx, const int ib, const int iqs, dfloat2 & v){
@@ -1298,6 +1336,28 @@ static __device__ void dequantize_block_mxfp4(const void * __restrict__ vx, dst_
 }
 
 DEQUANTIZE(mxfp4)
+
+// SwarmLLM patch: NVFP4, four blocks a CUDA block of 32 threads: thread `t`
+// writes values 2t and 2t + 1 of each. `nb32` counts 32 values, as every
+// kernel here is told, so a block of 64 is two.
+template<typename dst_t>
+static __device__ void dequantize_block_nvfp4(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
+    const int64_t i = blockIdx.x;
+    const int t = threadIdx.x;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int64_t ib = 4*i + b;
+        if (2*ib >= nb32) {
+            return;
+        }
+        const block_nvfp4 * x = (const block_nvfp4 *)vx + ib;
+        dst_t * y = yy + QK_NVFP4*ib + 2*t;
+        y[0] = nvfp4_value(x, 2*t);
+        y[1] = nvfp4_value(x, 2*t + 1);
+    }
+}
+
+DEQUANTIZE(nvfp4)
 
 // SwarmLLM patch: IQ4_NL as `dequantize_block_mxfp4` above, and IQ4_XS as
 // llama.cpp's `dequantize_block_iq4_xs` (a CUDA block of 32 threads per
@@ -3587,6 +3647,51 @@ MUL_MAT_VEC_MXFP4(5)
 MUL_MAT_VEC_MXFP4(6)
 MUL_MAT_VEC_MXFP4(7)
 MUL_MAT_VEC_MXFP4(8)
+
+// SwarmLLM patch: NVFP4 against a Q8_1 activation.
+// llama.cpp `vec_dot_nvfp4_q8_1` (vecdotq.cuh) in this kernel's signature:
+// `iqs` is 0 or 4 (QI 8, VDR 4), two runs of 16 a call, each against its half
+// of an activation block — a block of 64 meets two (`bq8_1[0]`, `[1]`).
+static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+
+    const block_nvfp4 * bq4 = (const block_nvfp4 *) vbq;
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ / 2; ++i) {
+        const int iqs0 = iqs + 2 * i;
+        const int is = iqs0 >> 1;
+        const int2 v0 = get_int_from_table_16(get_int_b4(bq4->qs, iqs0), kvalues_mxfp4);
+        const int2 v1 = get_int_from_table_16(get_int_b4(bq4->qs, iqs0 + 1), kvalues_mxfp4);
+        const block_q8_1 * bq8 = bq8_1 + (is >> 1);
+        const int * q8 = (const int *) bq8->qs + ((is & 1) << 2);
+
+        int sumi = ggml_cuda_dp4a(v0.x, q8[0], 0);
+        sumi = ggml_cuda_dp4a(v0.y, q8[2], sumi);
+        sumi = ggml_cuda_dp4a(v1.x, q8[1], sumi);
+        sumi = ggml_cuda_dp4a(v1.y, q8[3], sumi);
+
+        sum += ue4m3_to_fp32_half(bq4->d[is]) * __low2float(bq8->ds) * float(sumi);
+    }
+    return sum;
+}
+
+#define MUL_MAT_VEC_NVFP4(NCOLS_Y) \
+extern "C" __global__ void mul_mat_vec_nvfp4_q8_1_cuda##NCOLS_Y( \
+    const void * vx, const void * vy, float * dst, \
+    const int ncols_x, const int nrows_x, const int nrows_y, const int nrows_dst) { \
+    mul_mat_vec_q<NCOLS_Y, QK_NVFP4, QI_NVFP4, block_nvfp4, VDR_NVFP4_Q8_1_MMVQ, vec_dot_nvfp4_q8_1> \
+        (vx, vy, dst, ncols_x, nrows_x, nrows_y, nrows_dst); \
+}
+MUL_MAT_VEC_NVFP4(1)
+MUL_MAT_VEC_NVFP4(2)
+MUL_MAT_VEC_NVFP4(3)
+MUL_MAT_VEC_NVFP4(4)
+MUL_MAT_VEC_NVFP4(5)
+MUL_MAT_VEC_NVFP4(6)
+MUL_MAT_VEC_NVFP4(7)
+MUL_MAT_VEC_NVFP4(8)
 
 // SwarmLLM patch: IQ4_NL and IQ4_XS against a Q8_1 activation, llama.cpp's
 // `vec_dot_iq4_nl_q8_1` / `vec_dot_iq4_xs_q8_1` in candle's signature

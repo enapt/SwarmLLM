@@ -109,6 +109,10 @@ impl QMetalStorage {
                 let vec: Vec<crate::quantized::BlockMxfp4> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockMxfp4::to_float(&vec, &mut out);
             }
+            GgmlDType::Nvfp4 => {
+                let vec: Vec<crate::quantized::BlockNvfp4> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockNvfp4::to_float(&vec, &mut out);
+            }
             GgmlDType::Iq4Nl => {
                 let vec: Vec<crate::quantized::BlockIq4Nl> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockIq4Nl::to_float(&vec, &mut out);
@@ -206,7 +210,7 @@ impl QMetalStorage {
     ) -> Result<(MetalStorage, Shape)> {
         use crate::MetalError;
 
-        // SwarmLLM patch: no Metal kernel reads MXFP4, IQ4_NL or IQ4_XS.
+        // SwarmLLM patch: no Metal kernel reads MXFP4, NVFP4, IQ4_NL or IQ4_XS.
         if !has_metal_kernel(self.dtype) {
             crate::bail!("{:?} has no Metal kernel", self.dtype)
         }
@@ -267,7 +271,7 @@ impl QMetalStorage {
     ) -> Result<(MetalStorage, Shape)> {
         use crate::MetalError;
 
-        // SwarmLLM patch: no Metal kernel reads MXFP4, IQ4_NL or IQ4_XS.
+        // SwarmLLM patch: no Metal kernel reads MXFP4, NVFP4, IQ4_NL or IQ4_XS.
         if !has_metal_kernel(self.dtype) {
             crate::bail!("{:?} has no Metal kernel", self.dtype)
         }
@@ -382,10 +386,13 @@ pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
 }
 
 /// SwarmLLM patch: whether a Metal kernel reads `dtype` — every type but the
-/// ones this fork added (MXFP4, IQ4_NL, IQ4_XS), which only the processor and
+/// ones this fork added (MXFP4, NVFP4, IQ4_NL, IQ4_XS), which only the processor and
 /// the CUDA build read. Both `fwd` and `fwd_mv` ask it first.
 fn has_metal_kernel(dtype: GgmlDType) -> bool {
-    !matches!(dtype, GgmlDType::Mxfp4 | GgmlDType::Iq4Nl | GgmlDType::Iq4Xs)
+    !matches!(
+        dtype,
+        GgmlDType::Mxfp4 | GgmlDType::Nvfp4 | GgmlDType::Iq4Nl | GgmlDType::Iq4Xs
+    )
 }
 
 fn read_to_vec<T: Clone>(buffer: &Buffer, n: usize) -> Vec<T> {
@@ -415,7 +422,7 @@ impl From<GgmlDType> for candle_metal_kernels::GgmlDType {
             GgmlDType::BF16 => candle_metal_kernels::GgmlDType::F16,
             // SwarmLLM patch: `fwd` and `fwd_mv`, the only callers, refuse these
             // first (`has_metal_kernel`).
-            GgmlDType::Mxfp4 | GgmlDType::Iq4Nl | GgmlDType::Iq4Xs => {
+            GgmlDType::Mxfp4 | GgmlDType::Nvfp4 | GgmlDType::Iq4Nl | GgmlDType::Iq4Xs => {
                 unreachable!("{value:?} is refused before a Metal kernel is chosen")
             }
         }

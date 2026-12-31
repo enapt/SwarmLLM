@@ -130,8 +130,8 @@ pub fn explain_gguf_parse_error(e: &candle_core::Error) -> String {
 
 /// The ggml types people meet that candle cannot read (`ggml.h`, `enum
 /// ggml_type`: every `IQ*` but [`READABLE_IQ_TYPES`], every `TQ*`, and
-/// llama.cpp master's NVFP4, Q1_0 and Q2_0 — the vendored
-/// `GgmlDType::from_u32` reads 0-15, 20, 23, 30 and 39), by number and name —
+/// llama.cpp master's Q1_0 and Q2_0 — the vendored
+/// `GgmlDType::from_u32` reads 0-15, 20, 23, 30, 39 and 40), by number and name —
 /// what [`explain_gguf_parse_error`] names a refused file's type with, and
 /// what `model::huggingface::quant_is_unreadable` reads, so a file name is
 /// judged by the same list a header is refused by.
@@ -145,7 +145,6 @@ pub const UNREADABLE_GGML_TYPES: &[(u32, &str)] = &[
     (29, "IQ1_M"),
     (34, "TQ1_0"),
     (35, "TQ2_0"),
-    (40, "NVFP4"),
     (41, "Q1_0"),
     (42, "Q2_0"),
 ];

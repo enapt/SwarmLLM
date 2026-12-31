@@ -3941,7 +3941,7 @@ lacks parts of (red today). Prior art: Kubernetes' scheduler fits a pod against 
 already requested — the one figure the kubelet admits by; Ceph's CRUSH weight is the one capacity both placement and
 backfill read.
 
-#### #404 — IQ/TQ quantizations: IQ4_NL and IQ4_XS run, the others not at all
+#### #404 — IQ/TQ quantizations: IQ4_NL, IQ4_XS and NVFP4 run, the others not at all
 `P3` · models · **PARTIAL** — 2026-11-04 · field report 2026-11-03 (the model browser recommended an IQ2_XS inside a repo folder)
 
 **The search half is done (2026-11-04)**: `model::huggingface::cannot_host` reads a file's NAME and the
@@ -3963,8 +3963,8 @@ recommended a file, and a row the swarm runs read "Runs locally" in the browser)
    19-24 → `docs/invariants/inference.md` § "IQ4_NL and IQ4_XS". **Left**:
    (a) **an IQ4 prompt on the processor** takes 3 times a Q4_K_M's (23-34 s against 8-12 s for the same documents, Llama 3.2 3B,
    2026-12-27): no repacked kernel. llama.cpp repacks IQ4_NL (`repack.cpp`, 8x8 for AVX2, 4x4 for ARM), not IQ4_XS, so look there first;
-   (b) **the other types**: ids 16-19, 21, 22, 29, 34, 35 and master's 40-42 (NVFP4, Q1_0, Q2_0; the reporter's repo carried Q2_0
-   files) (`split::UNREADABLE_GGML_TYPES`, the one list), each a dequantise, a processor dot and the card's kernels; IQ2/IQ3 also
+   (b) **the other types** (NVFP4, id 40, runs since 2027-01-01 → `docs/invariants/inference.md` § "NVFP4"): ids 16-19, 21, 22, 29, 34, 35
+   and master's 41-42 (Q1_0, Q2_0; the reporter's repo carried Q2_0 files) (`split::UNREADABLE_GGML_TYPES`, the one list), each a dequantise, a processor dot and the card's kernels; IQ2/IQ3 also
    need llama.cpp's grid tables. They are what an ordinary computer needs of Qwen4 (#788): its uploads of 3 bits and below (UD-Q2_K_XL
    down) keep over a hundred tensors as IQ3_XXS, IQ3_S and IQ2.
 Uploads in several files, and files in a repository folder, are taken since 2026-12-27

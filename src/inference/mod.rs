@@ -1879,8 +1879,8 @@ mod finalize_reply_text_tests {
 #[cfg(test)]
 mod qmatmul_exactness_tests {
     use candle_core::quantized::k_quants::{
-        matmul, BlockIq4Nl, BlockIq4Xs, BlockMxfp4, BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0,
-        BlockQ4_1, BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8_0, GgmlType,
+        matmul, BlockIq4Nl, BlockIq4Xs, BlockMxfp4, BlockNvfp4, BlockQ2K, BlockQ3K, BlockQ4K,
+        BlockQ4_0, BlockQ4_1, BlockQ5_0, BlockQ5_1, BlockQ6K, BlockQ8_0, GgmlType,
     };
 
     /// The upstream algorithm: batch row outer, one `vec_dot` per element.
@@ -1889,14 +1889,15 @@ mod qmatmul_exactness_tests {
         lhs: &[f32],
         rhs_t: &[T],
     ) -> Vec<f32> {
-        let kb = k / T::BLCK_SIZE;
-        let mut lhs_b = vec![T::VecDotType::zeros(); m * kb];
+        // A 64-value weight block (NVFP4) meets two activation blocks.
+        let (kb, yb) = (k / T::BLCK_SIZE, k / T::VecDotType::BLCK_SIZE);
+        let mut lhs_b = vec![T::VecDotType::zeros(); m * yb];
         for r in 0..m {
-            T::VecDotType::from_float(&lhs[r * k..(r + 1) * k], &mut lhs_b[r * kb..(r + 1) * kb]);
+            T::VecDotType::from_float(&lhs[r * k..(r + 1) * k], &mut lhs_b[r * yb..(r + 1) * yb]);
         }
         let mut out = vec![0f32; m * n];
         for r in 0..m {
-            let row = &lhs_b[r * kb..(r + 1) * kb];
+            let row = &lhs_b[r * yb..(r + 1) * yb];
             for c in 0..n {
                 out[r * n + c] = T::vec_dot(k, &rhs_t[c * kb..(c + 1) * kb], row);
             }
@@ -1951,6 +1952,7 @@ mod qmatmul_exactness_tests {
         check::<BlockQ5_1>("Q5_1");
         check::<BlockIq4Nl>("IQ4_NL");
         check::<BlockMxfp4>("MXFP4");
+        check::<BlockNvfp4>("NVFP4");
         check::<BlockIq4Xs>("IQ4_XS");
     }
 
@@ -1976,7 +1978,7 @@ mod qmatmul_exactness_tests {
                 .collect();
             let mut col = vec![T::zeros(); kb];
             T::from_float(&w, &mut col);
-            let mut row = vec![T::VecDotType::zeros(); kb];
+            let mut row = vec![T::VecDotType::zeros(); k / T::VecDotType::BLCK_SIZE];
             T::VecDotType::from_float(&a, &mut row);
             let (got, want) = (T::vec_dot(k, &col, &row), T::vec_dot_unopt(k, &col, &row));
             assert!(
@@ -1995,6 +1997,7 @@ mod qmatmul_exactness_tests {
         agrees_with_the_scalar_loop::<BlockQ5_1>("Q5_1");
         agrees_with_the_scalar_loop::<BlockIq4Nl>("IQ4_NL");
         agrees_with_the_scalar_loop::<BlockMxfp4>("MXFP4");
+        agrees_with_the_scalar_loop::<BlockNvfp4>("NVFP4");
     }
 }
 
@@ -2237,6 +2240,192 @@ mod mxfp4_tests {
                 "{name}"
             );
             assert_eq!(t.shape.dims(), &[32, 2880, 2880], "{name}");
+        }
+    }
+}
+
+/// NVFP4 (GGML type 40, Inkling 2's experts) in the vendored candle, checked
+/// against llama.cpp's own code: `examples/nvfp4_reference.c` runs
+/// `dequantize_row_nvfp4`, the CPU `vec_dot` and `quantize_row_nvfp4_ref` on the
+/// inputs made here (the same xorshift32, step for step) and printed the
+/// figures asserted (llama.cpp master of 2026-12-10, AVX2 build).
+#[cfg(test)]
+mod nvfp4_tests {
+    use candle_core::quantized::k_quants::{BlockNvfp4, BlockQ8_0, GgmlType};
+    use candle_core::quantized::{gguf_file, GgmlDType, QMatMul, QTensor};
+    use candle_core::{Device, Module, Tensor};
+
+    struct XorShift(u32);
+    impl XorShift {
+        fn next(&mut self) -> u32 {
+            let mut s = self.0;
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            self.0 = s;
+            s
+        }
+    }
+
+    fn blocks<T: GgmlType>(bytes: &[u8]) -> Vec<T> {
+        let size = std::mem::size_of::<T>();
+        assert_eq!(bytes.len() % size, 0);
+        let mut out = vec![T::zeros(); bytes.len() / size];
+        // SAFETY: both types are `repr(C)` plain data, and `out` holds exactly
+        // `bytes.len()` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr() as *mut u8, bytes.len())
+        };
+        out
+    }
+
+    fn bytes_of(q: &[BlockNvfp4]) -> &[u8] {
+        // SAFETY: `repr(C)` blocks of 36 bytes, no padding.
+        unsafe { std::slice::from_raw_parts(q.as_ptr() as *const u8, std::mem::size_of_val(q)) }
+    }
+
+    fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
+        bytes.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    #[test]
+    fn nvfp4_reads_multiplies_and_quantizes_as_llama_cpp_does() {
+        let mut r = XorShift(0x1234_5678);
+        // 32 blocks: between them every scale a UE4M3 byte holds, 0-127.
+        let mut x = Vec::new();
+        for b in 0..32u8 {
+            x.extend((0..4).map(|j| 4 * b + j));
+            x.extend((0..32).map(|_| (r.next() & 0xFF) as u8));
+        }
+        // Never -128, which no quantizer writes: llama.cpp's own AVX2 kernel and
+        // plain loop part on it (`_mm256_sign_epi8` cannot negate it).
+        let mut y = Vec::new();
+        for _ in 0..64 {
+            y.extend_from_slice(&((0x2000 + r.next() % 0x2000) as u16).to_le_bytes());
+            y.extend((0..32).map(|_| match (r.next() & 0xFF) as u8 {
+                0x80 => 0x81,
+                byte => byte,
+            }));
+        }
+        let mut src: Vec<f32> = (0..256)
+            .map(|_| ((r.next() % 20001) as i32 - 10000) as f32 / 997.0)
+            .collect();
+        src.extend(std::iter::repeat_n(0.0, 64));
+        src.extend((0..64).map(|_| ((r.next() % 2001) as i32 - 1000) as f32 / 65536.0));
+        src.extend((0..64).map(|_| ((r.next() % 2001) as i32 - 1000) as f32 * 4.0));
+        let (x, y): (Vec<BlockNvfp4>, Vec<BlockQ8_0>) = (blocks(&x), blocks(&y));
+
+        let mut deq = vec![0f32; 32 * 64];
+        BlockNvfp4::to_float(&x, &mut deq);
+        assert_eq!(
+            fnv1a(deq.iter().flat_map(|f| f.to_bits().to_le_bytes())),
+            0x5a25_37df_da11_364f,
+            "dequantized values"
+        );
+
+        let mut q = vec![BlockNvfp4::zeros(); 7];
+        BlockNvfp4::from_float(&src, &mut q);
+        assert_eq!(
+            fnv1a(bytes_of(&q).iter().copied()),
+            0x3787_4242_7c16_96bd,
+            "quantized bytes"
+        );
+
+        // llama.cpp's figures are its AVX2 kernel's, whose order this build's
+        // AVX2 kernel follows; the scalar loop and NEON sum in another order,
+        // so they are held to the rounding — against the size of the terms, as
+        // a sum of either sign can end near nothing.
+        for (n, want) in [(9usize, 0xc221_ac58u32), (32, 0xc871_9f62)] {
+            let want = f32::from_bits(want);
+            let got = BlockNvfp4::vec_dot(n * 64, &x[..n], &y[..2 * n]);
+            #[cfg(target_feature = "avx2")]
+            assert_eq!(got.to_bits(), want.to_bits(), "{got} against {want}");
+            let mut acts = vec![0f32; n * 64];
+            BlockQ8_0::to_float(&y[..2 * n], &mut acts);
+            let size: f32 = deq.iter().zip(&acts).map(|(a, b)| (a * b).abs()).sum();
+            for got in [got, BlockNvfp4::vec_dot_unopt(n * 64, &x[..n], &y[..2 * n])] {
+                assert!(
+                    (got - want).abs() <= 1e-6 * size,
+                    "{n} blocks: {got} against llama.cpp's {want}"
+                );
+            }
+        }
+    }
+
+    /// Run `s` of a block is bytes `8s..8s + 8`: the low nibbles its values 0-7,
+    /// the high ones 8-15, each the doubled E2M1 table entry times half the
+    /// run's own scale.
+    #[test]
+    fn an_nvfp4_block_reads_its_runs_in_llama_cpps_order() {
+        // Scales 1, 2, 0.5 and 1.125 (exponent bias 7, three bits of mantissa).
+        let mut bytes = vec![7 << 3, 8 << 3, 6 << 3, (7 << 3) | 1];
+        bytes.extend((0..32u8).map(|j| (j % 16) | ((15 - j % 16) << 4)));
+        let x: Vec<BlockNvfp4> = blocks(&bytes);
+        let mut out = [0f32; 64];
+        BlockNvfp4::to_float(&x, &mut out);
+        let table = [
+            0., 0.5, 1., 1.5, 2., 3., 4., 6., 0., -0.5, -1., -1.5, -2., -3., -4., -6.,
+        ];
+        for (s, scale) in [1f32, 2., 0.5, 1.125].into_iter().enumerate() {
+            for j in 0..8 {
+                let q = (8 * s + j) % 16;
+                assert_eq!(out[16 * s + j], table[q] * scale, "run {s} value {j}");
+                assert_eq!(
+                    out[16 * s + 8 + j],
+                    table[15 - q] * scale,
+                    "run {s} value {}",
+                    8 + j
+                );
+            }
+        }
+    }
+
+    /// A GGUF names NVFP4 by type 40, and a weight stored so multiplies on the
+    /// processor as its dequantized values do.
+    #[test]
+    fn an_nvfp4_weight_survives_a_gguf_and_multiplies_like_its_values() {
+        let dev = Device::Cpu;
+        let (n, k) = (48usize, 320usize); // five blocks a row: no K-quant's width
+        let mut r = XorShift(0x0bad_cafe);
+        let w: Vec<f32> = (0..n * k)
+            .map(|_| (r.next() % 2001) as f32 / 1000.0 - 1.0)
+            .collect();
+        let w = Tensor::from_vec(w, (n, k), &dev).unwrap();
+        let q = QTensor::quantize(&w, GgmlDType::Nvfp4).unwrap();
+        assert_eq!(q.storage_size_in_bytes(), n * k / 64 * 36);
+
+        let mut file = std::io::Cursor::new(Vec::new());
+        gguf_file::write(&mut file, &[], &[("w", &q)]).unwrap();
+        let raw = file.get_ref();
+        let at = raw.windows(1).position(|s| s == b"w").unwrap();
+        let type_at = at + 1 + 4 + 2 * 8;
+        assert_eq!(
+            u32::from_le_bytes(raw[type_at..type_at + 4].try_into().unwrap()),
+            40
+        );
+        file.set_position(0);
+        let content = gguf_file::Content::read(&mut file).unwrap();
+        let weight = |file: &mut std::io::Cursor<Vec<u8>>| content.tensor(file, "w", &dev).unwrap();
+        let values = weight(&mut file).dequantize(&dev).unwrap();
+        for rows in [1usize, 3, 4, 9] {
+            let a: Vec<f32> = (0..rows * k)
+                .map(|_| (r.next() % 2001) as f32 / 1000.0 - 1.0)
+                .collect();
+            let a = Tensor::from_vec(a, (rows, k), &dev).unwrap();
+            let flat = |t: Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let got = flat(
+                QMatMul::from_qtensor(weight(&mut file))
+                    .unwrap()
+                    .forward(&a)
+                    .unwrap(),
+            );
+            let want = flat(a.matmul(&values.t().unwrap()).unwrap());
+            // The activations are rounded to Q8_0 on the way in.
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() <= 0.25, "{rows} rows: {g} against {w}");
+            }
         }
     }
 }

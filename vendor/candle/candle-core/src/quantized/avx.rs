@@ -1,7 +1,7 @@
 use super::k_quants::{
-    e8m0_half_bits, iq4_nl_block_dot, mxfp4_block_dot, BlockIq4Nl, BlockIq4Xs, BlockMxfp4,
+    e8m0_half_bits, iq4_nl_block_dot, mxfp4_block_dot, BlockIq4Nl, BlockIq4Xs, BlockMxfp4, BlockNvfp4,
     BlockQ2K, BlockQ3K, BlockQ4K, BlockQ4_0, BlockQ4_1, BlockQ5K, BlockQ5_0, BlockQ5_1, BlockQ6K,
-    BlockQ8K, BlockQ8_0, BlockQ8_1, IQ4NL_VALUES, MXFP4_VALUES, QK8_0, QK_K,
+    BlockQ8K, BlockQ8_0, BlockQ8_1, IQ4NL_VALUES, MXFP4_VALUES, QK8_0, QK_K, QK_NVFP4, UE4M3_HALF,
 };
 use byteorder::{ByteOrder, LittleEndian};
 use half::f16;
@@ -131,6 +131,83 @@ unsafe fn mxfp4_bytes(x: &BlockMxfp4) -> __m256i {
     let low = _mm_shuffle_epi8(values, _mm_and_si128(q4bits, m4b));
     let high = _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q4bits, 4), m4b));
     _mm256_set_m128i(high, low)
+}
+
+/// SwarmLLM patch: NVFP4 against Q8_0 on AVX2 — llama.cpp's
+/// `ggml_vec_dot_nvfp4_q8_0` (`ggml-cpu/arch/x86/quants.c`), operation for
+/// operation: two runs of 16 a register, each lane by its run's scale.
+#[inline(always)]
+pub(crate) fn vec_dot_nvfp4_q8_0(n: usize, xs: &[BlockNvfp4], ys: &[BlockQ8_0]) -> f32 {
+    let mut out = [0f32];
+    unsafe { nvfp4_rows::<1>(n, xs, ys, &mut out) };
+    out[0]
+}
+
+/// [`vec_dot_nvfp4_q8_0`] of several rows, four a pass.
+pub(crate) fn vec_dot_rows_nvfp4_q8_0(
+    n: usize,
+    xs: &[BlockNvfp4],
+    ys: &[BlockQ8_0],
+    rows: usize,
+    out: &mut [f32],
+) {
+    let kb = n / QK8_0;
+    let mut r = 0;
+    while r + 4 <= rows {
+        unsafe { nvfp4_rows::<4>(n, xs, &ys[r * kb..], &mut out[r..]) };
+        r += 4;
+    }
+    while r < rows {
+        unsafe { nvfp4_rows::<1>(n, xs, &ys[r * kb..], &mut out[r..]) };
+        r += 1;
+    }
+}
+
+#[inline(always)]
+unsafe fn nvfp4_rows<const R: usize>(
+    n: usize,
+    xs: &[BlockNvfp4],
+    ys: &[BlockQ8_0],
+    out: &mut [f32],
+) {
+    let kb = n / QK8_0;
+    assert!(
+        n.is_multiple_of(QK_NVFP4) && xs.len() * 2 >= kb && ys.len() >= R * kb && out.len() >= R,
+        "nvfp4: {n} values, {} blocks, {} activation blocks",
+        xs.len(),
+        ys.len()
+    );
+    let mut acc = [_mm256_setzero_ps(); R];
+    for (ib, x) in xs[..kb / 2].iter().enumerate() {
+        for half in 0..2 {
+            let levels = nvfp4_levels(&x.qs[16 * half..16 * half + 16]);
+            let (d0, d1) = (x.d[2 * half] as usize, x.d[2 * half + 1] as usize);
+            let scales = _mm256_set_m128(_mm_set1_ps(UE4M3_HALF[d1]), _mm_set1_ps(UE4M3_HALF[d0]));
+            for (r, acc) in acc.iter_mut().enumerate() {
+                let y = ys.get_unchecked(r * kb + 2 * ib + half);
+                let by = _mm256_loadu_si256(y.qs.as_ptr() as *const __m256i);
+                let yd = _mm_cvtph_ps(_mm_cvtsi32_si128(y.d.to_bits() as i32));
+                let d = _mm256_mul_ps(scales, _mm256_broadcastss_ps(yd));
+                *acc = _mm256_fmadd_ps(d, mul_sum_i8_pairs_float(levels, by), *acc);
+            }
+        }
+    }
+    for (o, acc) in out.iter_mut().zip(acc) {
+        *o = hsum_float_8(acc);
+    }
+}
+
+/// Two NVFP4 runs' levels, a run a lane: a run's low nibbles are its values
+/// 0-7, its high ones 8-15.
+#[inline(always)]
+unsafe fn nvfp4_levels(qs: &[u8]) -> __m256i {
+    debug_assert!(qs.len() >= 16);
+    let values = _mm_loadu_si128(MXFP4_VALUES.as_ptr() as *const __m128i);
+    let m4b = _mm_set1_epi8(0x0F);
+    let q4bits = _mm_loadu_si128(qs.as_ptr() as *const __m128i);
+    let low = _mm_shuffle_epi8(values, _mm_and_si128(q4bits, m4b));
+    let high = _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(q4bits, 4), m4b));
+    _mm256_set_m128i(_mm_unpackhi_epi64(low, high), _mm_unpacklo_epi64(low, high))
 }
 
 /// SwarmLLM patch: IQ4_NL against Q8_0 on AVX2 — llama.cpp's

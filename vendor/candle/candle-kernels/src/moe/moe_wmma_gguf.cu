@@ -186,6 +186,16 @@ __forceinline__ __device__ void dequantize_block_warp(
             }
             break;
         }
+        // SwarmLLM patch: NVFP4 (FUTURE_WORK #390); 32 lanes, two values each.
+        case 22: { // nvfp4
+            const int i = threadIdx.x;
+            const block_nvfp4* b = (const block_nvfp4*)quant_in;
+            if (i < QK_NVFP4 / 2) {
+                dequant_out[2 * i] = T(nvfp4_value(b, 2 * i));
+                dequant_out[2 * i + 1] = T(nvfp4_value(b, 2 * i + 1));
+            }
+            break;
+        }
         default:
             break;
     }
@@ -473,6 +483,8 @@ __global__ void moe_gemm_gguf_prefill_kernel(
         LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK4_NL, block_iq4_nl);\
     } else if (gguf_type == 21) {\
         LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK_K, block_iq4_xs);\
+    } else if (gguf_type == 22) {\
+        LAUNCH_MOE_GGUF_PREFILL_32(DTYPE, QK_NVFP4, block_nvfp4);\
     }
 
 
@@ -538,6 +550,10 @@ extern "C" void moe_gemm_gguf_prefill(
         qk = QK4_NL;
     } else if (gguf_type == 21) {//IQ4_XS: 21,
         block_size_bytes = sizeof(block_iq4_xs);
+    // SwarmLLM patch: NVFP4 (FUTURE_WORK #390).
+    } else if (gguf_type == 22) {//NVFP4: 22,
+        block_size_bytes = sizeof(block_nvfp4);
+        qk = QK_NVFP4;
     }
 
     // 1. A tile: [M_BLK, qk] (dequantized)

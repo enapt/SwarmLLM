@@ -34,11 +34,12 @@ pub fn extract_quant_tag(filename: &str) -> Option<String> {
         {
             return Some(up);
         }
-        // A type no pattern above shapes (`NVFP4`), named as the refused list
-        // names it, so a file of it is known by its name too.
-        if crate::inference::split::UNREADABLE_GGML_TYPES
-            .iter()
-            .any(|&(_, name)| name == up)
+        // `NVFP4` no pattern above shapes, nor a type the refused list names: a
+        // file of one is known by its name too.
+        if up == "NVFP4"
+            || crate::inference::split::UNREADABLE_GGML_TYPES
+                .iter()
+                .any(|&(_, name)| name == up)
         {
             return Some(up);
         }

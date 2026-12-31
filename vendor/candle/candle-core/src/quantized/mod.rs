@@ -142,6 +142,7 @@ impl QStorage {
                 GgmlDType::Q8K => metal::load_quantized(d, as_t_slice::<BlockQ8K>(&data)),
                 GgmlDType::BF16 => metal::load_quantized(d, as_t_slice::<bf16>(&data)),
                 GgmlDType::Mxfp4 => metal::load_quantized(d, as_t_slice::<BlockMxfp4>(&data)),
+                GgmlDType::Nvfp4 => metal::load_quantized(d, as_t_slice::<BlockNvfp4>(&data)),
                 GgmlDType::Iq4Nl => metal::load_quantized(d, as_t_slice::<BlockIq4Nl>(&data)),
                 GgmlDType::Iq4Xs => metal::load_quantized(d, as_t_slice::<BlockIq4Xs>(&data)),
             },
@@ -162,6 +163,7 @@ impl QStorage {
                 GgmlDType::Q8K => cuda::load_quantized(d, as_t_slice::<BlockQ8K>(&data)),
                 GgmlDType::BF16 => cuda::load_quantized(d, as_t_slice::<bf16>(&data)),
                 GgmlDType::Mxfp4 => cuda::load_quantized(d, as_t_slice::<BlockMxfp4>(&data)),
+                GgmlDType::Nvfp4 => cuda::load_quantized(d, as_t_slice::<BlockNvfp4>(&data)),
                 GgmlDType::Iq4Nl => cuda::load_quantized(d, as_t_slice::<BlockIq4Nl>(&data)),
                 GgmlDType::Iq4Xs => cuda::load_quantized(d, as_t_slice::<BlockIq4Xs>(&data)),
             },
@@ -312,6 +314,8 @@ pub enum GgmlDType {
     Q8K,
     /// SwarmLLM patch: GGML type 39 (gpt-oss's experts), `k_quants::BlockMxfp4`.
     Mxfp4,
+    /// SwarmLLM patch: GGML type 40 (Inkling 2's experts), `k_quants::BlockNvfp4`.
+    Nvfp4,
     /// SwarmLLM patch: GGML type 20, `k_quants::BlockIq4Nl` (#404).
     Iq4Nl,
     /// SwarmLLM patch: GGML type 23, `k_quants::BlockIq4Xs` (#404).
@@ -339,6 +343,7 @@ impl GgmlDType {
             30 => Self::BF16,
             // https://github.com/ggml-org/llama.cpp/blob/master/ggml/include/ggml.h (GGML_TYPE_MXFP4)
             39 => Self::Mxfp4,
+            40 => Self::Nvfp4,
             // ggml.h `GGML_TYPE_IQ4_NL` and `GGML_TYPE_IQ4_XS`.
             20 => Self::Iq4Nl,
             23 => Self::Iq4Xs,
@@ -366,6 +371,7 @@ impl GgmlDType {
             // https://github.com/ggerganov/ggml/blob/29d87fc6676e7ed0cdfdec0804b06001d9c2bb44/include/ggml.h#L389
             Self::BF16 => 30,
             Self::Mxfp4 => 39,
+            Self::Nvfp4 => 40,
             Self::Iq4Nl => 20,
             Self::Iq4Xs => 23,
         }
@@ -390,6 +396,7 @@ impl GgmlDType {
             Self::Q8K => Box::new(vec![BlockQ8K::zeros(); elem_count / BlockQ8K::BLCK_SIZE]),
             Self::BF16 => Box::new(vec![bf16::zeros(); elem_count]),
             Self::Mxfp4 => Box::new(vec![BlockMxfp4::zeros(); elem_count / BlockMxfp4::BLCK_SIZE]),
+            Self::Nvfp4 => Box::new(vec![BlockNvfp4::zeros(); elem_count / BlockNvfp4::BLCK_SIZE]),
             Self::Iq4Nl => Box::new(vec![BlockIq4Nl::zeros(); elem_count / BlockIq4Nl::BLCK_SIZE]),
             Self::Iq4Xs => Box::new(vec![BlockIq4Xs::zeros(); elem_count / BlockIq4Xs::BLCK_SIZE]),
         }
@@ -413,6 +420,7 @@ impl GgmlDType {
             Self::Q8K => Box::new(as_t_slice::<BlockQ8K>(&data).to_vec()),
             Self::BF16 => Box::new(as_t_slice::<bf16>(&data).to_vec()),
             Self::Mxfp4 => Box::new(as_t_slice::<BlockMxfp4>(&data).to_vec()),
+            Self::Nvfp4 => Box::new(as_t_slice::<BlockNvfp4>(&data).to_vec()),
             Self::Iq4Nl => Box::new(as_t_slice::<BlockIq4Nl>(&data).to_vec()),
             Self::Iq4Xs => Box::new(as_t_slice::<BlockIq4Xs>(&data).to_vec()),
         }
@@ -438,6 +446,7 @@ impl GgmlDType {
             Self::Q6K => std::mem::size_of::<BlockQ6K>(),
             Self::Q8K => std::mem::size_of::<BlockQ8K>(),
             Self::Mxfp4 => std::mem::size_of::<BlockMxfp4>(),
+            Self::Nvfp4 => std::mem::size_of::<BlockNvfp4>(),
             Self::Iq4Nl => std::mem::size_of::<BlockIq4Nl>(),
             Self::Iq4Xs => std::mem::size_of::<BlockIq4Xs>(),
         }
@@ -455,6 +464,7 @@ impl GgmlDType {
             Self::Q8_0 => k_quants::QK8_0,
             Self::Q8_1 => k_quants::QK8_1,
             Self::Mxfp4 => k_quants::QK_MXFP4,
+            Self::Nvfp4 => k_quants::QK_NVFP4,
             Self::Iq4Nl => k_quants::QK4_NL,
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K | Self::Iq4Xs => {
                 k_quants::QK_K
@@ -599,19 +609,19 @@ macro_rules! quantized_type_over_blocks {
         // input can serve several weights: same zeroed blocks, same direct copy or
         // one `from_float` per row.
         fn quantize_rows(&self, xs: &[f32], k: usize) -> Box<dyn QuantizedBlocks> {
-            let k_in_blocks = k.div_ceil(T::BLCK_SIZE);
+            let act_blocks = k.div_ceil(T::VecDotType::BLCK_SIZE);
             let rows = xs.len() / k;
-            let mut blocks = vec![T::VecDotType::zeros(); rows * k_in_blocks];
+            let mut blocks = vec![T::VecDotType::zeros(); rows * act_blocks];
             if T::DIRECT_COPY {
                 T::VecDotType::direct_copy(xs, &mut blocks);
             } else if rows < QUANTIZE_ROWS_IN_PARALLEL {
-                for (b, x) in blocks.chunks_mut(k_in_blocks).zip(xs.chunks(k)) {
+                for (b, x) in blocks.chunks_mut(act_blocks).zip(xs.chunks(k)) {
                     T::VecDotType::from_float(x, b);
                 }
             } else {
                 use rayon::prelude::*;
                 blocks
-                    .par_chunks_mut(k_in_blocks)
+                    .par_chunks_mut(act_blocks)
                     .zip(xs.par_chunks(k))
                     .for_each(|(b, x)| T::VecDotType::from_float(x, b));
             }
@@ -638,9 +648,10 @@ macro_rules! quantized_type_over_blocks {
                 )
             };
             let k_in_blocks = k.div_ceil(T::BLCK_SIZE);
+            let act_blocks = k.div_ceil(T::VecDotType::BLCK_SIZE);
             let rows = lhs_rows.len();
             if rows == 0
-                || lhs_rows.end * k_in_blocks > lhs.len()
+                || lhs_rows.end * act_blocks > lhs.len()
                 || !dst.len().is_multiple_of(rows)
                 || (first + dst.len() / rows) * k_in_blocks > (**self).len()
             {
@@ -652,7 +663,7 @@ macro_rules! quantized_type_over_blocks {
                     (**self).len()
                 )
             }
-            let lhs = &lhs[lhs_rows.start * k_in_blocks..lhs_rows.end * k_in_blocks];
+            let lhs = &lhs[lhs_rows.start * act_blocks..lhs_rows.end * act_blocks];
             let col = |j: usize| &self[(first + j) * k_in_blocks..(first + j + 1) * k_in_blocks];
             if rows == 1 {
                 for (j, out) in dst.iter_mut().enumerate() {
@@ -660,12 +671,12 @@ macro_rules! quantized_type_over_blocks {
                 }
                 return Ok(());
             }
-            let row_block = k_quants::row_block_for::<T>(k_in_blocks);
+            let row_block = k_quants::row_block_for::<T>(act_blocks);
             let width = dst.len() / rows;
             let mut base = 0;
             while base < rows {
                 let n = row_block.min(rows - base);
-                let block = &lhs[base * k_in_blocks..(base + n) * k_in_blocks];
+                let block = &lhs[base * act_blocks..(base + n) * act_blocks];
                 // SwarmLLM patch (2026-11-30): two columns a call, as
                 // `k_quants::matmul` makes them (a type's `vec_dot_rows2`: i8mm on
                 // ARM for Q4_K / Q6_K, AVX2 for Q8_0), an odd last column alone —
