@@ -3486,8 +3486,10 @@ reply; INFO `DIAG: the block drafter's guesses go as a tree only for a reply rea
 `Code` → chain, 4.10 / 3.18 and 3.90 / 3.99 against the chain's 3.27 and 4.12; the story read `Prose` → tree, 14.07 /
 16.13 against the chain's 22.67 (and 15.77 / 19.63 before). Prior art: EAGLE-2's dynamic trees size the tree by the
 drafter's confidence; arXiv 2604.14682 finds acceptance differs by task — no system found chooses tree or chain by a
-predicted kind of reply. Left: (1) capture the tree check on the card (would let code take a tree); then the field
-(here [0,8) ↔ AU, `~/swarmllm-gate/field428_1119/run.sh` pattern).
+predicted kind of reply. Left: (1) capture the tree check on the card (would let code take a tree; a whole model's is since
+2027-01-02, `layers::stage_a_tree_check`); then the field (here [0,8) ↔ AU, `~/swarmllm-gate/field428_1119/run.sh` pattern);
+(3) grow it by what held, as the end's is (17-26% more words a check): the ask carries the words since the last (`IpcBlockDraft::words`),
+`BlockGuesses::grown` and `BlockTree::taught_by` are there; `trunk` in `ngram_only_spec.rs` must become the tree's own line.
 
 #### #559 — A processor decodes a mixture-of-experts model ~5-7 % slower than ik_llama.cpp, and reads a Q8_0 prompt ~15 % slower (was: prompts ~35 %, MoE decode ~15 %)
 `P2` · perf-local · **PARTIAL** — Q4_K and Q6_K shipped v0.3.334 (2026-12-07); Q2_K, Q3_K, Q8_0, Q5_K built 2026-12-09; the one-row decode cost OPEN — 2026-12-06 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #559 · evidence: `docs/plans/processor_moe_ring.md` § 4.1, `docs/invariants/inference.md` § "A processor weight repacked"

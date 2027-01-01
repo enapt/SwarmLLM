@@ -22,7 +22,7 @@
 //! pace (Dinkelbach 1967, the ratio of two sums).
 
 /// Of a row of `scores`, the share of the likelihood its `best` has — the head's own
-/// probability of its guess. Scores [`FAR_BELOW`] under the best add nothing to the sum: of a
+/// probability of its guess. Scores `FAR_BELOW` under the best add nothing to the sum: of a
 /// quarter of a million nearly all are, and a whole softmax took a millisecond a guess. A row
 /// so flat that the best has under a tenth is read no further: no guess pays at that.
 pub(crate) fn how_sure(scores: &[f32], best: f32) -> f32 {
