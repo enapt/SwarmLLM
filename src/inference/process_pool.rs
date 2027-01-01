@@ -279,6 +279,9 @@ struct WholeRefit {
     /// The card's free memory as a run wholly on the card is weighed by it
     /// ([`CardRead::for_a_whole_run`]).
     load_reads_free_bytes: u64,
+    /// As the load reads it: what a PART on the card is sized by, here as in
+    /// [`SplitRefit`].
+    a_part_reads_free_bytes: u64,
     /// The cache the spawn charges for — the one the load must leave room for.
     kv: KvCharge,
     /// Whose request the spawn is for: the machine's share of a split made
@@ -12146,6 +12149,7 @@ impl ModelProcessPool {
         };
         let WholeRefit {
             load_reads_free_bytes,
+            a_part_reads_free_bytes,
             kv,
             requester,
         } = refit;
@@ -12208,13 +12212,24 @@ impl ModelProcessPool {
                 load_reads_free_bytes,
             )
             .or_else(|| {
-                split_in_room(
-                    &inputs,
-                    layers,
-                    room_mb,
-                    Some(load_reads_free_bytes),
-                    one_long_prompt,
-                )
+                // A part goes by its own reading, as one admitted as a split
+                // does (`refit_split_to_the_load`). By a whole run's, 734 MB
+                // lower under Windows, a 27B that all but fitted an 8 GB card
+                // was given 58 of its 64 layers where a node with 300 MB LESS
+                // to give placed 61 (15 words a second against 17).
+                let by = |reads: u64| {
+                    split_in_room(
+                        &inputs,
+                        layers.clone(),
+                        room_mb,
+                        Some(reads),
+                        one_long_prompt,
+                    )
+                };
+                by(a_part_reads_free_bytes)
+                    .filter(|split| split.is_short_of_the_card())
+                    // Every layer after all: then by the reading such a run goes by.
+                    .or_else(|| by(load_reads_free_bytes))
             });
         let Some(sized) = sized.filter(|split| split.is_short_of_the_card() || table_leaves) else {
             add_reserved(&self.vram_reserved_mb, model_id, charged_vram_mb);
@@ -12256,6 +12271,7 @@ impl ModelProcessPool {
         tracing::info!(
             model = %model_id,
             load_reads_free_mb = read_mb,
+            a_part_reads_free_mb = a_part_reads_free_bytes / MIB,
             short_by_mb = short_by.div_ceil(MIB),
             cache_tokens = positions,
             ?placement,
@@ -16412,6 +16428,7 @@ impl ModelProcessPool {
                                 &mut handle,
                                 WholeRefit {
                                     load_reads_free_bytes: read.for_a_whole_run(),
+                                    a_part_reads_free_bytes: read.free_bytes,
                                     kv,
                                     requester,
                                 },
@@ -33272,9 +33289,47 @@ mod admission_tests {
     fn whole_refit(read_mb: u64) -> WholeRefit {
         WholeRefit {
             load_reads_free_bytes: read_mb * MIB,
+            a_part_reads_free_bytes: read_mb * MIB,
             kv: KvCharge::Typical,
             requester: Requester::Owner,
         }
+    }
+
+    /// **The split of a whole placement is sized by a part's reading**
+    /// (2027-01-01). Under Windows the driver keeps back up to 750 MB the load
+    /// does not see: that decides whether a run stays WHOLE, not how many
+    /// layers a part of it gets, or a node offering more of its card would
+    /// place fewer layers there than one offering less. The control: where
+    /// both readings are the lower one, fewer layers stay.
+    #[tokio::test]
+    async fn the_split_of_a_whole_placement_is_sized_by_a_parts_reading() {
+        let segment = (0, 48);
+        let mut on_the_card = Vec::new();
+        for (name, part_mb) in [("part-by-its-own", 10_300), ("part-by-the-wholes", 9_600)] {
+            let (p, m, mut h, _worker_end, charged) = fourteen_b_spawned_whole(name, 100_000).await;
+            let refit = WholeRefit {
+                a_part_reads_free_bytes: part_mb * MIB,
+                ..whole_refit(9_600)
+            };
+            let _ = p
+                .fit_whole_placement_to_the_load(&m, segment, &mut h, refit, charged)
+                .await;
+            let Some(CardSplit::Layers { on_card, total: 48 }) = h.card_split else {
+                panic!("{name}: split by whole layers: {:?}", h.card_split);
+            };
+            assert!(on_card < 48, "{name}: {on_card}");
+            // The split a node that never thought it fitted whole would place.
+            let (mut inputs, layers) = p.segment_geometry(&m, Some(segment)).unwrap();
+            inputs.effective_context = inputs.effective_context.min(4_096);
+            inputs.planned_context = inputs.effective_context;
+            let as_a_part = split_in_room(&inputs, layers, 10_500, Some(part_mb * MIB), false);
+            assert_eq!(h.card_split, as_a_part, "{name}");
+            on_the_card.push(on_card);
+        }
+        assert!(
+            on_the_card[0] > on_the_card[1],
+            "the part's own reading keeps more on the card: {on_the_card:?}"
+        );
     }
 
     /// **A whole placement its load would leave too little room for a
@@ -33640,6 +33695,7 @@ mod admission_tests {
                 &mut h,
                 WholeRefit {
                     load_reads_free_bytes: read_mb * MIB,
+                    a_part_reads_free_bytes: read_mb * MIB,
                     kv,
                     requester: Requester::Owner,
                 },

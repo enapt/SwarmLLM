@@ -15065,6 +15065,14 @@ every request. `should_return_to_gpu` now also reads `promotion_missed`: such a 
 an idle quarter of an hour ends). And the driver's figure is asked only of a worker that holds no model: reading it may hand the
 pool's freed memory back to the driver, after `reusable_bytes` had counted it for a growth.
 
+**The split of a whole placement goes by a PART's reading.** The driver's figure decides whether a run stays whole; the part it is
+then split into is sized as one admitted as a split is (`WholeRefit::a_part_reads_free_bytes`). For a few hours it was sized by the
+whole run's, and offering MORE of the card placed fewer layers on it: at Maximum the 27B passed admission as a whole model with 20 MB
+to spare (budget 7,473 MB), was split by 7,102 MB, and got 58 of 64 layers, 15.1-15.4 words a second; at Minimal (budget 7,166 MB) it
+was a split from the start, sized by 7,836 MB, and got 61 and 17.1-17.3 (2026-12-31, `~/swarmllm-gate/n0101/run1.out`, `run2.out`). It
+was found by chance, timing threads at both levels: the thread count was not the cause, and the calibration's own pick was right.
+Test `the_split_of_a_whole_placement_is_sized_by_a_parts_reading`.
+
 ## A split's next guesses are made where it ends (2026-12-24, FUTURE_WORK #745, #751)
 
 A round of a split is a trip: the coordinator sends the last word and its guesses through the segments, the last one walks them and answers the
