@@ -3909,8 +3909,9 @@ mod tests {
                 assert_eq!(layer.wk.one_weight_with(&layer.wv), joined);
                 assert_eq!(layer.gate.one_weight_with(&layer.up), joined);
             }
-            // None of the three stood aside: two layers, four blocks; Q, K and V of each and K and
-            // V of what was read before; each layer's two convolutions, before and after.
+            // None of the three stood aside: two layers, four blocks; Q and K of each and K of what
+            // was read before, and V where it is a share of a joined product (alone it is a copy,
+            // which the kernel leaves be); each layer's two convolutions, before and after.
             let launched = || {
                 [
                     crate::inference::decode_attn::tiled_tree_calls(),
@@ -3927,7 +3928,8 @@ mod tests {
                 after[2] - before[2],
             );
             assert_eq!(attended, 8);
-            assert!(heads >= 24, "{heads} projections");
+            let values = if kept_as == eight { 10 } else { 0 };
+            assert_eq!(heads, 18 + values, "projections of {kept_as:?}");
             assert_eq!(convolved > 0, convolutions, "{convolved} convolutions");
             for (at, (a, b)) in composed.iter().zip(&on_kernels).enumerate() {
                 assert!(

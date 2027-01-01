@@ -12607,7 +12607,7 @@ mod flash_vs_standard {
 /// with nothing else on the card, and look for SKIPPED before believing a pass.
 #[cfg(all(test, feature = "candle-cuda"))]
 mod card_quantized_products {
-    use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
+    use candle_core::quantized::{GgmlDType, QMatMul, QStorage, QTensor};
     use candle_core::{Device, Module, Tensor};
 
     /// One card test at a time: [`a_product_that_finds_no_room_leaves_mmq_on`]
@@ -13183,8 +13183,16 @@ mod card_quantized_products {
                 16_384
             };
             for (n, widths) in [(256usize, every_width), (200, every_width), (large, few)] {
-                let w = Tensor::from_vec(values(n * k), (n, k), &card).unwrap();
+                // The large weight's rows come round again after a prime number of them: to
+                // quantize every row of these took four minutes of the suite.
+                let own = n.min(1021);
+                let w = Tensor::from_vec(values(own * k), (own, k), &Device::Cpu).unwrap();
                 let q = QTensor::quantize(&w, dtype).unwrap();
+                let row = q.storage_size_in_bytes() / own;
+                let all = q.data().unwrap().iter().copied().cycle();
+                let all: Vec<u8> = all.take(n * row).collect();
+                let all = QStorage::from_data(all.into(), &card, dtype).unwrap();
+                let q = QTensor::new(all, (n, k)).unwrap();
                 let bytes = q.storage_size_in_bytes();
                 assert!(
                     widths != few || bytes >= least_bytes,

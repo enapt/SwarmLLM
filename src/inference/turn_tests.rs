@@ -325,6 +325,7 @@ fn a_word_for_turned_weights_this_build_does_not_know_is_refused() {
 #[cfg(feature = "candle-cuda")]
 #[test]
 fn cuda_turned_weights_multiply_as_on_the_processor() {
+    use candle_core::quantized::cuda::rows_tc_products;
     let _card_to_itself = crate::inference::cuda_graph::card_to_itself();
     let Ok(card) = Device::new_cuda(0) else {
         eprintln!("SKIPPED: no card");
@@ -397,7 +398,7 @@ fn cuda_turned_weights_multiply_as_on_the_processor() {
                     if (rows <= 8 || tc) && dtype == GgmlDType::Ptq1_0 {
                         let ran = rows_tc_products() - before;
                         assert_eq!(ran, usize::from(tc), "{what}: on the tensor cores");
-                        let first = alone[usize::from(tc)].get_or_insert_with(|| got.clone());
+                        let first = alone[usize::from(tc)].get_or_insert_with(|| got[..n].to_vec());
                         assert_eq!(&got[..n], &first[..], "{what}: the first row");
                     }
                     let pair = QMatMul::forward_shared(&some, &[&there, &there]).unwrap();

@@ -174,7 +174,7 @@ impl Turn {
     }
 
     /// A weight read back as plain numbers (`[.., width]`) turned into the model's own.
-    pub(crate) fn back_of(&self, rows: &Tensor) -> Result<Tensor> {
+    pub fn back_of(&self, rows: &Tensor) -> Result<Tensor> {
         self.apply(rows, true)
     }
 

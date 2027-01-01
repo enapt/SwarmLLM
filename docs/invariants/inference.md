@@ -10444,6 +10444,10 @@ shared by several replies still checks lines.
 
 **Where a split ends** the tree is grown the same way (`EndDrafts`, A/B `SWARMLLM_END_TREE=marginals` for the drafter's bare shares). That
 computer learns what was kept from the words of the next check it answers (`BlockTree::taught_by`): nothing new crosses the line.
+Measured on the card (Qwen3.5 4B, its DFlash, layers 16 on, trees of 16, greedy, 256 words; words a check, `~/swarmllm-gate/n0102/endtree/run10.out`,
+`a_far_drafters_guesses_by_what_reaches_it_of_the_near_layers`): a story 1.97 for the line alone, 2.14 by the drafter's shares, **2.51** by what held;
+code 3.97 / 4.12 / **5.21**; an explanation 2.79 / 2.93 / **3.53**. The guesser beside a split's FIRST segment still grows by the shares
+(`GrownTree::from_marginals`): a draft there is not told which words were kept.
 
 **Tried and dropped: growing a sampled reply's tree for the words it will DRAW.** The noise each place is drawn with is known before the check,
 so a word half as likely whose noise is higher could go first. In a model of it the best guess was right 75% of the time against 50%. In nine
