@@ -62,14 +62,17 @@ const QWEN36_27B: PinnedDrafter = PinnedDrafter {
     sha256: "1a13e32db05bac10ce6d060370f5c5006178f19c60955ab619c669bfb67c760d",
 };
 
+/// Of 4 bits since 2027-01-02: beside the 9B on an 8 GB card, where its Q8_0 (1.4 GB) did not
+/// fit, replies are twice as fast. `oneiron-dev`'s DFlash 2 (867 MB) kept 2.84 guesses a round
+/// against 2.73 and its draft took 8.6 ms against 7.7: level, for 100 MB more of the card.
 const QWEN35_9B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen3.5 9B",
     target_architecture: "qwen35",
     target_width: 4096,
     repo: "Anbeeld/Qwen3.5-9B-DFlash-GGUF",
-    file: "qwen35-9b-dflash-Q8_0.gguf",
-    size_bytes: 1_383_767_744,
-    sha256: "a745a9cbad9a9869954643aa24fb800068003c452c5b85c91958b8008aa44957",
+    file: "qwen35-9b-dflash-Q4_K_M.gguf",
+    size_bytes: 765_959_872,
+    sha256: "56bf9df07d6f8b140c818d387d4758530bee1ba18f10d54982dba602471035e7",
 };
 
 const QWEN35_4B: PinnedDrafter = PinnedDrafter {
@@ -188,6 +191,26 @@ const ORNITH_15_9B: PinnedDrafter = PinnedDrafter {
     sha256: "6e982d27fcc4f9f5fd9fa38f13cbfd067c5ef503d51dff9fd190223367ff7c0d",
 };
 
+/// Ornith 1.5 35B, 6 million downloads a month, a DFlash 2 (6 layers, block 16, target layers 2
+/// to 38 of 40, width and vocabulary the model's own; both headers read 2027-01-02): the one
+/// `jzinno` trained, in the 4 bits `oneiron-dev` made of it, as the Qwen ones above. Not measured
+/// here: what it is worth a reply finds out by itself, as with every drafter.
+const ORNITH_15_35B: PinnedDrafter = PinnedDrafter {
+    target_name: "Ornith 1.5 35B",
+    target_architecture: "qwen35moe",
+    target_width: 2048,
+    repo: "oneiron-dev/Ornith-1.5-35B-A3B-DFlash2-GGUF",
+    file: "ornith-1.5-35b-a3b-dflash2-Q4_K_M.gguf",
+    size_bytes: 314_975_936,
+    sha256: "18dd98cf3e8b8023fbe21f3f46c203321610c6da08c6b680e175b794e5f08fe7",
+};
+
+/// The same model as others' uploads name it.
+const ORNITH_15_35B_A3B: PinnedDrafter = PinnedDrafter {
+    target_name: "Ornith 1.5 35B A3B",
+    ..ORNITH_15_35B
+};
+
 /// RadixArk's, a DFlash 2 (5 layers, block 8, target layers 19 to 35 of 40; the
 /// header read and the file hashed, 2026-12-27), as the publisher of the model's
 /// most downloaded files converted it. Chains only: Qwen4 reads no tree.
@@ -199,6 +222,33 @@ const QWEN4_35B: PinnedDrafter = PinnedDrafter {
     file: "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
     size_bytes: 240_357_440,
     sha256: "6105d5449d575c797247cd624b72fe8c36f5507d371285ce1036a902edb8b4ca",
+};
+
+/// PrismML's own drafter of its 9B with weights of three values, a DFlash 2 (6 layers, block 16,
+/// target layers 1 to 29 of 32; header read and the file hashed 2027-01-02): one file for the
+/// model's three packings, which are the same weights. It reads the model's table and head through
+/// their turn (`quantized::turn`), as the model does.
+const TERNARY_BONSAI_2_9B: PinnedDrafter = PinnedDrafter {
+    target_name: "Ternary Bonsai 2 9B",
+    target_architecture: "qwen35",
+    target_width: 4096,
+    repo: "prism-ml/Ternary-Bonsai-2-9B-gguf",
+    file: "Ternary-Bonsai-2-9B-DFlash2-Q8_0.gguf",
+    size_bytes: 1_574_233_856,
+    sha256: "95149abdd584f7a69ea5ead38790d5481454428d2c1616527ff0d45422a762b4",
+};
+
+/// The 27B's, a DFlash 2 (5 layers, block 16, target layers 6, 20, 34, 48 and 62 of 64; header
+/// read and the file hashed 2027-01-02), of 4 bits. Beside the model it needs a card of 12 GB: an
+/// 8 GB one holds the model with its guess head and no more.
+const TERNARY_BONSAI_25_27B: PinnedDrafter = PinnedDrafter {
+    target_name: "Ternary Bonsai 2.5 27B",
+    target_architecture: "qwen35",
+    target_width: 5120,
+    repo: "I3lueee/Bonsai-2.5-27B-DFlash2-b16-helper-GGUF",
+    file: "Bonsai25-DFlash2-b16-r16-Q4_K_M.gguf",
+    size_bytes: 1_143_006_144,
+    sha256: "918d2dec0928ee31ce1f523adbf621e544318ecda84a8846ea09dc81c0001a9e",
 };
 
 /// DFlash drafters for the models people run (#427's ranking), Q8_0, one
@@ -229,6 +279,10 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
     QWEN3_17B,
     MUSE_GLIMMER_15_30B,
     ORNITH_15_9B,
+    ORNITH_15_35B,
+    ORNITH_15_35B_A3B,
+    TERNARY_BONSAI_2_9B,
+    TERNARY_BONSAI_25_27B,
     QWEN4_35B,
     // z-lab's weights again, block 10, target layers 2, 9, 16, 23 and 30 of 32
     // (header read 2026-12-27; every tensor written with four dimensions).
@@ -581,6 +635,20 @@ impl Drop for FetchSlot {
     }
 }
 
+/// Files pinned once whose successor is fetched in their place, by the target they were pinned
+/// for and their bytes: too large to sit beside the model on the cards it is run on most, so a
+/// computer that kept one would stay at the speed of none. A file that only costs more than its
+/// successor is not listed: what works is not downloaded twice.
+const OUTGROWN: &[(&str, u64)] = &[
+    // Its Q8_0, until 2027-01-02: 1.4 GB, which an 8 GB card does not hold beside the 9B.
+    ("Qwen3.5 9B", 1_383_767_744),
+];
+
+/// Is the guesser of `bytes` on disk beside a model one that `pinned` took the place of?
+fn outgrown(pinned: &PinnedDrafter, bytes: u64) -> bool {
+    bytes != pinned.size_bytes && OUTGROWN.contains(&(pinned.target_name, bytes))
+}
+
 /// What this node should do about one model's drafter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
@@ -721,6 +789,17 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
             failed_lately,
             attaches,
         );
+        // The new file takes the old one's name once it is whole; until then the old one serves.
+        let step = match (step, pinned) {
+            (Step::Nothing, Some(p))
+                if !failed_lately
+                    && !state.model_is_in_use(model_id)
+                    && std::fs::metadata(&path).is_ok_and(|m| outgrown(p, m.len())) =>
+            {
+                Step::Fetch(p)
+            }
+            (step, _) => step,
+        };
         // On a processor it sits in the memory this computer's models share.
         let models_mb = crate::model::auto_manage::vram::node_ram_model_budget_mb(state);
         let step = match step {
@@ -843,7 +922,14 @@ fn linked_from_another_seat(
         .filter(|there| {
             std::fs::metadata(there).is_ok_and(|m| m.is_file() && m.len() == wanted.size_bytes)
         })
-        .any(|there| std::fs::hard_link(there, dir.join(guesser.file_here())).is_ok())
+        .any(|there| {
+            // Beside it first: a file it takes the place of ([`OUTGROWN`]) has the name until then.
+            let beside = dir.join(format!("{}.tmp", guesser.file_here()));
+            let _ = std::fs::remove_file(&beside);
+            std::fs::hard_link(there, &beside)
+                .and_then(|()| std::fs::rename(&beside, dir.join(guesser.file_here())))
+                .is_ok()
+        })
 }
 
 /// A model that left the disk waits for no guesser: `kept` are those still on it.
@@ -1064,6 +1150,41 @@ mod tests {
         }
     }
 
+    /// A computer that holds a file too large for its model's cards gets the smaller one that took
+    /// its place, and no other file on a disk is fetched again.
+    #[test]
+    fn a_drafter_too_large_for_its_models_cards_is_replaced() {
+        let p = pinned_for(PINNED, Some("Qwen3.5 9B"), "qwen35", 4096).expect("the 9B's");
+        assert!(outgrown(p, 1_383_767_744));
+        assert!(!outgrown(p, p.size_bytes), "the pinned file itself");
+        assert!(!outgrown(p, 5), "a file the user put there");
+        let other = pinned_for(PINNED, Some("Ornith 1.5 9B"), "qwen35", 4096).expect("Ornith's");
+        assert!(!outgrown(other, 1_383_767_744));
+        for (target, bytes) in OUTGROWN {
+            let now = (PINNED.iter().find(|p| p.target_name == *target)).expect("a pin");
+            assert!(
+                now.size_bytes < *bytes,
+                "{target}: replaced by a smaller one"
+            );
+        }
+    }
+
+    /// The two models of three-valued weights find the drafters made for them by their files'
+    /// names, in any packing; the 2B, which has none, and the models they came from do not.
+    #[test]
+    fn the_ternary_bonsai_models_find_their_own_drafters() {
+        let p = pinned_for(PINNED, Some("Ternary-Bonsai-2-9B"), "qwen35", 4096).expect("the 9B");
+        assert!(p.file.starts_with("Ternary-Bonsai-2-9B-DFlash2"));
+        let p = pinned_for(PINNED, Some("Ternary-Bonsai-2.5-27B"), "qwen35", 5120).expect("27B");
+        assert!(p.file.starts_with("Bonsai25-DFlash2"));
+        assert_eq!(
+            pinned_for(PINNED, Some("Ternary-Bonsai-2-2B"), "qwen35", 2048),
+            None
+        );
+        let q = pinned_for(PINNED, Some("Qwen3.5-9B"), "qwen35", 4096).expect("unsloth's 9B");
+        assert_eq!(q.repo, "Anbeeld/Qwen3.5-9B-DFlash-GGUF");
+    }
+
     /// Two uploads' spellings of one model find its drafter; a fine-tune, a
     /// model of another width or architecture finds none.
     #[test]
@@ -1081,6 +1202,14 @@ mod tests {
             pinned_for(PINNED, Some("Ornith-1.5-122B"), "qwen35moe", 3072),
             None
         );
+        for name in [
+            "Ornith-1.5-35B",
+            "Ornith-1.5-35B-A3B",
+            "Ornith 1.5 35B A3B Uncensored",
+        ] {
+            let found = pinned_for(PINNED, Some(name), "qwen35moe", 2048);
+            assert_eq!(found.map(|p| p.file), Some(ORNITH_15_35B.file), "{name}");
+        }
         // Ornith 1.5 9B, as its makers and those who took its refusals out name it.
         for name in [
             "Ornith-1.5-9B",
