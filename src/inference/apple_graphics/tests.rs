@@ -781,6 +781,33 @@ fn a_fault_stops_all_they_do_and_is_left_word_of() {
     }
 }
 
+/// A prompt goes in a Mac's larger pieces once the chip was handed products of the model that reads it: not for weights
+/// it does not read, not for a guesser's, not after a fault.
+#[test]
+fn a_larger_piece_waits_for_a_model_the_chip_reads() {
+    let g = graphics(Plant::Nothing).0;
+    let (read, other) = (
+        weight(132, 512, GgmlDType::Q4K, 3),
+        weight(132, 512, GgmlDType::Q2K, 3),
+    );
+    g.a_forward_begins(70);
+    ask(&g, &rows(70, 512, 5), &[&other]);
+    g.a_forward_is_over();
+    assert!(!g.reads_prompts(), "of a type the chip does not read");
+    ask(&g, &rows(70, 512, 5), &[&read]);
+    g.a_forward_is_over();
+    assert!(!g.reads_prompts(), "a guesser's");
+    g.a_forward_begins(70);
+    ask(&g, &rows(70, 512, 5), &[&read]);
+    g.a_forward_is_over();
+    assert!(g.reads_prompts());
+    lock(&g.chip).plant = Plant::NeverRan;
+    while g.reads_prompts() {
+        ask(&g, &rows(70, 512, 6), &[&read]);
+    }
+    assert!(g.off.load(Ordering::Relaxed));
+}
+
 /// What the node passes on of a worker's graphics, from the making of the kernels to a fault.
 #[test]
 fn what_they_did_is_told() {
@@ -825,24 +852,42 @@ fn what_they_did_is_told() {
     let timed = told().attention.expect("and here");
     assert_eq!((timed.rows, timed.processor_us), (70, 40_000));
 
-    // The reply's first word: its prompt is read, and whose work that was is told, once.
-    // Nor is it after an expert's single row, or as the forward that read the last of it ends.
-    ask(&g, &rows(1, 512, 6), &[&w]);
-    g.a_forward_is_over();
-    assert_eq!(told().last_prompt, None, "the prompt is still being read");
-    ask(&g, &rows(1, 512, 6), &[&w]);
-    g.a_forward_is_over();
+    // A prompt in two pieces, an expert's single row among them; then the reply's first word:
+    // the prompt is read, and whose work that was is told, once.
+    for (piece, word) in [(70, 6), (40, 7)] {
+        g.a_forward_begins(piece);
+        ask(&g, &rows(70, 512, word), &[&w]);
+        ask(&g, &rows(1, 512, word), &[&w]);
+        asking(&c, None, false, |a| {
+            g.attention_by_the_processor(a, Duration::from_millis(40))
+        });
+        g.a_forward_is_over();
+        assert_eq!(told().last_prompt, None, "the prompt is still being read");
+    }
+    let a_word = || {
+        g.a_forward_begins(1);
+        ask(&g, &rows(1, 512, 6), &[&w]);
+        g.a_forward_is_over();
+    };
+    a_word();
     let read = told().last_prompt.expect("a prompt was read");
-    let each = Times::TRIES;
-    assert_eq!(read.graphics_calls + read.processor_calls, 4 * each);
-    assert!(read.graphics_calls >= 2 * each, "{read:?}");
-    assert!(read.processor_ms >= 40 * each, "{read:?}");
-    ask(&g, &rows(1, 512, 7), &[&w]);
-    g.a_forward_is_over();
+    assert_eq!(read.graphics_calls + read.processor_calls, 4, "{read:?}");
+    assert!(read.processor_ms >= 80, "{read:?}");
+    assert_eq!((read.tokens, read.piece), (110, 70));
+    a_word();
     assert_eq!(
         told().last_prompt,
         Some(read),
         "a reply's words are no prompt"
+    );
+    // A guesser takes the prompt's rows in: a step as wide as a prompt's piece, of another model.
+    ask(&g, &rows(70, 512, 8), &[&w]);
+    g.a_forward_is_over();
+    a_word();
+    assert_eq!(
+        told().last_prompt,
+        Some(read),
+        "a guesser's reading is no prompt"
     );
     assert_eq!((told().troubles, told().trouble.as_str()), (0, ""));
 

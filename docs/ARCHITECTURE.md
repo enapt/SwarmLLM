@@ -1539,7 +1539,7 @@ where it ends.
 Long prompts are split into chunks for overlapped prefill and decode:
 - Prevents head-of-line blocking from long-context requests
 - Decode steps for other requests can interleave between prefill chunks
-- Chunk size is paced from measured ms-per-token while slots are shared, to land near `inference.prefill_target_ms` (default 200; `inference::prefill_pacer`, floor 8 tokens), capped by `inference.prefill_chunk_tokens` (default 128, a ceiling). A solo request is never paced
+- Chunk size is paced from measured ms-per-token while slots are shared, to land near `inference.prefill_target_ms` (default 200; `inference::prefill_pacer`, floor 8 tokens), capped by `inference.prefill_chunk_tokens` (default 128, a ceiling). A solo request is never paced, and reads at least 512 a forward on a graphics card or a Mac's graphics (`prompt_chunk_ceiling`)
 
 ### Prefix-Cache KV Sharing (Cross-Node)
 

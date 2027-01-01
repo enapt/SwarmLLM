@@ -6784,7 +6784,8 @@ tensor-core `mma` — which the vendored kernels do not. llama.cpp's default `n_
   moves the threshold for a measurement; `SWARMLLM_QMATMUL_CUBLAS_ACC=32` accumulates every weight
   in f32 (below).
 - `prefill_pacer::prompt_chunk_ceiling(configured, reader)` — the configured ceiling, raised to
-  `CARD_CHUNK_TOKENS` (512) on a model that runs ENTIRELY on the card (`PromptReader::Card`).
+  `CARD_CHUNK_TOKENS` (512) on a model that runs ENTIRELY on the card (`PromptReader::Card`), to
+  `MAC_CHUNK_TOKENS` on a Mac whose graphics read prompts (`PromptReader::MacGraphics`, #1).
   Read by the batched table for a prompt with nobody waiting (`PrefillPacer::chunk_size_for`;
   while chats share the tick the pacer's choice stands), and by
   `SplitModel::forward_prompt_in_chunks`, which a segment's prompt pass and the drafter take.

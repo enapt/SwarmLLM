@@ -977,7 +977,8 @@ pub struct AppleGraphics {
     pub last_prompt: Option<SidesShared>,
 }
 
-/// A prompt's matrix products and attention, by who did them and how long they took.
+/// A prompt's matrix products and attention, by who did them and how long they took,
+/// and how much of it was read: `tokens`, at most `piece` of them in one go.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SidesShared {
@@ -985,6 +986,8 @@ pub struct SidesShared {
     pub processor_calls: u32,
     pub graphics_ms: u32,
     pub processor_ms: u32,
+    pub tokens: u32,
+    pub piece: u32,
 }
 
 /// One kind of call as a Mac's graphics and its processor did it.

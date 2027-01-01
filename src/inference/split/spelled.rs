@@ -367,6 +367,8 @@ impl SpelledWords {
 /// ([`super::SplitModel::guessing_in`]), and what its last calls left begun.
 #[derive(Debug, Default)]
 pub(crate) struct Spelling {
+    /// It guesses for another, whatever the vocabulary.
+    pub(super) guesses: bool,
     pub(super) words: Option<Arc<SpelledWords>>,
     /// What the rows of each request's last calls left begun, by position: the
     /// next call goes on from the word after one of them.

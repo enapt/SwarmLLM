@@ -264,10 +264,16 @@ impl Seen {
 struct Reading {
     /// Read at every step of a reply: no lock there.
     under_way: AtomicBool,
-    /// This forward did some of it. Not asked of a product: of a mixture of experts'
-    /// prompt an expert gets a few rows, as a reply's word does.
+    /// The forward that runs reads a piece of it. Said by the forward, not asked of a
+    /// product: of a mixture of experts' prompt an expert gets a few rows, as a
+    /// reply's word does, and a guesser beside the model takes the prompt's rows in
+    /// with a step of its own, which was told in the prompt's place (2027-01-01).
     in_this_forward: AtomicBool,
+    /// Products of the reply's own model are of a kind the chip reads.
+    it_reads_them: AtomicBool,
     did: Mutex<[Did; 2]>,
+    /// Tokens read, and the most in one forward.
+    read: Mutex<[u32; 2]>,
     last: Mutex<Option<SidesShared>>,
 }
 
@@ -279,16 +285,29 @@ struct Did {
 }
 
 impl Reading {
-    fn did(&self, side: usize, products: u32, attentions: u32, took: Duration) {
-        let did = &mut lock(&self.did)[side];
-        did.products += products;
-        did.attentions += attentions;
-        did.took += took;
+    /// The reply's own model begins a forward of `rows`.
+    fn a_forward_begins(&self, rows: usize) {
+        if rows < FEWEST_ROWS {
+            return;
+        }
+        let rows = u32::try_from(rows).unwrap_or(u32::MAX);
+        let mut read = lock(&self.read);
+        *read = [read[0].saturating_add(rows), read[1].max(rows)];
         self.under_way.store(true, Ordering::Relaxed);
         self.in_this_forward.store(true, Ordering::Relaxed);
     }
 
-    /// A forward ended. `true` where it was a reply's word, the first after a prompt: that one is read.
+    fn did(&self, side: usize, products: u32, attentions: u32, took: Duration) {
+        if !self.in_this_forward.load(Ordering::Relaxed) {
+            return;
+        }
+        let did = &mut lock(&self.did)[side];
+        did.products += products;
+        did.attentions += attentions;
+        did.took += took;
+    }
+
+    /// A forward ended, a guesser's too. `true` where it was the first after a prompt's last piece: that one is read.
     fn a_forward_is_over(&self) -> bool {
         if !self.under_way.load(Ordering::Relaxed)
             || self.in_this_forward.swap(false, Ordering::Relaxed)
@@ -297,8 +316,11 @@ impl Reading {
             return false;
         }
         let [graphics, processor] = std::mem::take(&mut *lock(&self.did));
+        let [tokens, piece] = std::mem::take(&mut *lock(&self.read));
         let ms = |d: Did| u32::try_from(d.took.as_millis()).unwrap_or(u32::MAX);
         tracing::info!(
+            tokens,
+            piece,
             graphics_products = graphics.products,
             graphics_attentions = graphics.attentions,
             graphics_ms = ms(graphics),
@@ -312,6 +334,8 @@ impl Reading {
             processor_calls: processor.products + processor.attentions,
             graphics_ms: ms(graphics),
             processor_ms: ms(processor),
+            tokens,
+            piece,
         });
         true
     }
@@ -514,6 +538,9 @@ impl<M: Multiplier> Graphics<M> {
             self.reading.did(PROCESSOR, 1, 0, began.elapsed());
             return Ok(out);
         };
+        if self.reading.in_this_forward.load(Ordering::Relaxed) {
+            self.reading.it_reads_them.store(true, Ordering::Relaxed);
+        }
         let turn = {
             let mut times = lock(&self.times);
             let t = times.entry(kind.clone()).or_default();
@@ -565,7 +592,21 @@ impl<M: Multiplier> Graphics<M> {
         }
     }
 
-    /// The model went through its layers once, for a piece of a prompt or a word of a reply.
+    /// Is a prompt read on the chip: nothing wrong with it, and this model's weights such as it reads? Known
+    /// from the first piece on. Of other weights a larger piece gains nothing (841 tokens in 21 s at 128 and
+    /// 23 at 512 on a processor alone, GitHub's M1) and keeps another chat waiting longer.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn reads_prompts(&self) -> bool {
+        !self.off.load(Ordering::Relaxed) && self.reading.it_reads_them.load(Ordering::Relaxed)
+    }
+
+    /// The reply's own model goes through its layers once, for `rows` of a prompt or a word of the reply.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn a_forward_begins(&self, rows: usize) {
+        self.reading.a_forward_begins(rows);
+    }
+
+    /// It did, or a guesser beside it.
     pub(crate) fn a_forward_is_over(&self) {
         if self.reading.a_forward_is_over() {
             self.tell();
@@ -926,6 +967,32 @@ pub(crate) fn products(
         Some(Some(graphics)) => graphics.products(xs, ws, here),
         _ => here(),
     }
+}
+
+/// The reply's own model begins a forward of `rows` (`pace::Step::reads`).
+#[cfg(target_os = "macos")]
+pub(crate) fn a_forward_begins(rows: usize) {
+    if let Some(Some(graphics)) = OURS.get() {
+        graphics.a_forward_begins(rows);
+    }
+}
+
+/// Do this worker's graphics read its prompts now ([`Graphics::reads_prompts`])?
+#[cfg(target_os = "macos")]
+pub(crate) fn read_prompts_now() -> bool {
+    may_read_prompts() && matches!(OURS.get(), Some(Some(g)) if g.reads_prompts())
+}
+
+/// May a model worker of this computer have them read prompts? Asked by the node, and by a
+/// worker before they are open ([`open_for_this_process`] says what may still keep them off).
+/// `SWARMLLM_APPLE_PIECES=0` leaves their prompts the processor's pieces, for A/B inside one binary.
+#[cfg(target_os = "macos")]
+pub(crate) fn may_read_prompts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let refused = |switch: &str| std::env::var(switch).as_deref() == Ok("0");
+        cfg!(target_arch = "aarch64") && !refused(ASKED) && !refused("SWARMLLM_APPLE_PIECES")
+    })
 }
 
 /// A worker's forward ended (`pace::Step`, which every one of them opens).

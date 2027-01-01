@@ -47,7 +47,7 @@ and a model-independent speed lever every night that reaches processors and the 
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.372, first**: why a Mac's `last_prompt` told of 32 calls after a Qwen3.5 4B prompt (#1; the graphics themselves were read on a real chip 2027-01-01 and are right, `docs/plans/apple_gpu.md`); what the reported virtual machine's host gives back now (#793: `host_asked`, tens of seconds); `expert_banks` of a split's part (#366 (5)).
+- **Owed from v0.3.372, first**: what the reported virtual machine's host gives back now (#793: `host_asked`, tens of seconds); `expert_banks` of a split's part (#366 (5)).
 - **Owed from v0.3.370**: on somebody else's computer, a mixture beside a card (#366 (5): `a bank's step timed both ways`), a long question beside one (#829) and a chat's next turn (#830).
 - **Owed from v0.3.369**: #827 on a Windows computer short of memory; a mixture
   beside a card on Linux (#663's log line, #824's `registered_mb`).
@@ -96,7 +96,7 @@ model picker), #422 (a picture reader reaches a second computer only by hand), #
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
 #440 (C) (macOS thermal state), #434.
 
-**6. Reach:** **#788** (Qwen4 35B-A3B is on for everyone; left: its speed), #1 Apple Silicon (prompts go 128 tokens at a time on the graphics), #326 (cards newer than the release), #390 (families people
+**6. Reach:** **#788** (Qwen4 35B-A3B is on for everyone; left: its speed), #1 Apple Silicon (the longest prompts on the graphics), #326 (cards newer than the release), #390 (families people
 run), #228 / #425 / #431 (Qwen 3.5 guessing).
 
 **Watch — nothing to build until it recurs:** #217, #220, #90, #49. Everything else is ranked by its own `P` line.
@@ -4134,15 +4134,15 @@ in a flow or, since 2026-12-26, in rounds from one state kept a call (`docs/plan
   `ModelArch::is_supported` without a real-file comparison (`examples/logits_reference_probe.rs` +
   `compare_logits_reference.py`).
 
-#### #1 — Macs read prompts on their graphics, but only 128 tokens at a time
-`P1` · platform · **PARTIAL — on for everyone since 2027-01-01 and right on a real chip; left: the piece's size, `last_prompt`** — 2026-09-07 · history: archive row #1 and § "GPU on Apple Silicon: no backend is compiled, on either path"
+#### #1 — A Mac's graphics read prompts; left is the longest ones, and what they do not read yet
+`P2` · platform · **PARTIAL — on for everyone since 2027-01-01, right on a real chip, 512 tokens a piece since the same day** — 2026-09-07 · history: archive row #1 and § "GPU on Apple Silicon: no backend is compiled, on either path"
 
 **Now:** a prompt's matrix products and its attention are read on the graphics of an M1 or newer, the weights where they lie, every answer checked, one miss and they
-are off, for good where it was a wrong answer or the Mac went down (`inference::apple_graphics`; `docs/plans/apple_gpu.md` § 5-6). The processor writes the reply: both
-wait for the same memory. Seen on a real chip in the swarm 2027-01-01: no trouble, the words llama.cpp's own.
-**Next:** (1) `prefill_pacer::prompt_chunk_ceiling` knows a card and a processor, no Mac: its prompts go in the processor's pieces of 128 tokens (`prefill_chunk_tokens`), where a
-product gained most at 512 rows on GitHub's M1. Measure 128 / 256 / 512 there first (`bench/mac-prompt`), and what a longer piece does to a second chat's words.
-(2) `last_prompt` told of 32 calls after a Qwen3.5 4B prompt of 1,642 tokens: what ends a reading there (`Reading::a_forward_is_over`).
+are off, for good where it was a wrong answer or the Mac went down (`inference::apple_graphics`; `docs/plans/apple_gpu.md` § 5-7). The processor writes the reply: both
+wait for the same memory. Seen on a real chip in the swarm 2027-01-01: no trouble, the words llama.cpp's own. Pieces of 512 (`prefill_pacer::MAC_CHUNK_TOKENS`) read 1.1 to 2.0
+times as fast as 128 on GitHub's M1.
+**Next:** (1) the larger pieces on a real chip: `last_prompt` tells `tokens`, `piece` and the time since this change. (2) 2,048 a piece read 3,927 tokens in 29.8 s against 40.5,
+one forward lasting 15 s: only for a prompt that long, with nobody waiting. (3) Q8_0 weights are not read there (`metal.rs`: Q4_K and Q6_K), which is what Qwen3.5's guess head is stored in.
 **Keep:** a Metal failure is silent, so every product is checked and one miss turns it off for good (the plan, § 3).
 
 #### #115 — Gemma 4's drafters are unsupported

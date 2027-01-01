@@ -337,6 +337,17 @@ impl Step {
         }
     }
 
+    /// The step is a forward of the model that writes the reply, over `rows`. Not said of a
+    /// guesser's: a Mac's record of who read the prompt is of the reply's model alone.
+    pub(crate) fn reads(self, rows: usize) -> Self {
+        #[cfg(target_os = "macos")]
+        if self.outermost {
+            crate::inference::apple_graphics::a_forward_begins(rows);
+        }
+        let _ = rows;
+        self
+    }
+
     /// End the step. An outermost judged step is timed first — its own time,
     /// before any synchronize or pause: the stall it looks for holds this
     /// thread inside the driver (gotcha #1151). Then, while the computer is

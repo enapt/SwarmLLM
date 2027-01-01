@@ -370,7 +370,7 @@ fn resident_footprint(
         i,
         rows_on_demand,
         kv_admission_context,
-        crate::inference::prefill_pacer::PromptReader::Processor,
+        crate::inference::prefill_pacer::PromptReader::off_the_card(),
     )
 }
 
@@ -393,7 +393,8 @@ fn resident_footprint_on(
     // On a card, only the weights the card holds: the loader keeps the
     // host-resident ones in the machine's memory (#296).
     let held = match reader {
-        crate::inference::prefill_pacer::PromptReader::Processor => i.quantized_weight_bytes,
+        crate::inference::prefill_pacer::PromptReader::Processor
+        | crate::inference::prefill_pacer::PromptReader::MacGraphics => i.quantized_weight_bytes,
         crate::inference::prefill_pacer::PromptReader::Card
         | crate::inference::prefill_pacer::PromptReader::CardCopyingWeights { .. } => {
             i.card_weight_bytes()

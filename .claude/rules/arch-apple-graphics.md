@@ -41,4 +41,12 @@ switches a Mac's graphics off. A command given up on keeps its mark (`Inside::ov
 
 → `docs/plans/apple_gpu.md` § 5, § 6
 
+## A lone prompt goes 512 tokens a piece, once the chip reads this model
+
+**`prefill_pacer::prompt_chunk_ceiling`** with `PromptReader::off_the_card_now` (now) and `off_the_card` (what a cache must hold, planned
+before they are open). Only the reply's own model is counted in `last_prompt`: its forwards say so (`pace::Step::reads`), a guesser's do not
+(`SplitModel::guessing_in`; a guess head's step is its own). A/B `SWARMLLM_APPLE_PIECES=0`.
+
+→ `docs/plans/apple_gpu.md` § 7
+
 Decisions and checks stay in `mod.rs`, which every system tests; only what needs the chip is in `metal.rs`.
