@@ -1637,14 +1637,23 @@ it), 3 h after its first give-back of the week, doubled for each further one, ne
 swarm (#518; asked first) or a model its owner chose — a hold that keeps the swarm from a part it lacks costs more than
 the churn. What the OWNER downloads or removes is never recorded, so never told. A retried fetch is one move.
 
-**A part the storage limit took back waits in a run too** (2026-12-30, #817). A part of this computer's card run is
-exempt from the hold, since a run is given up only whole (#703) and one part held back would hold back the run. The
-storage limit is above that rule: it takes parts of a run as well. A card in Australia, its disk at the limit, gave back
-all five parts of a small model within a second, planned a run of the last of them into the room that was left over,
-fetched it 116 s later, gave it back after 43 minutes and fetched it again (`fleet_report.py`, 2026-12-29). So the
-exemption covers every give-back but `GaveBackOverTheLimit`: that part waits as any part wanted here does, 3 h and then
-doubled, and its run with it (`whole_runs::a_part_waits`). Test:
-`a_run_the_storage_limit_took_a_part_of_waits_before_it_is_begun_again`.
+**A part of a run waits like any other wanted here** (2027-01-01; before it, #817, 2026-12-30). A part of this computer's
+card run was exempt from the hold, since a run is given up only whole (#703) and one part held back for a day would hold
+back the run. Twice that exemption was the churn, both times on a card in Australia with its disk at the limit
+(`fleet_report.py`). 12-29: the limit took all five parts of a small model within a second, a run of the last of them was
+planned into the room that left over, fetched 116 s later, given back after 43 minutes and fetched again; so a part the
+limit took waited, and its run with it. 12-31 and 01-01: a quiet Llama 3.2 3B was given up FOR ROOM, for a run worth more,
+and begun again 2 and 45 minutes later, when the other run had stopped: it had left the plan the first time; the second
+time the storage limit had taken part 5 of that Gemma 4 12B, a part of the 3B came into its place, and four minutes later
+the limit took part 6 too. A run is given up for room only after a day unused and for one worth more, so room for it
+within the hour means the other run failed, not that this one is wanted again. Now every part wanted here waits 3 h after
+its first give-back of the week, then doubled, whichever rule took it, and its run with it (`whole_runs::a_part_waits`).
+Keeping the run made room for in the plan (the fix first thought of) would have covered the first case and not the second.
+Prior art: Kueue queues a whole group of pods again after a wait that doubles (60 s to an hour), but only one evicted for never
+becoming ready (`waitForPodsReady.requeuingStrategy`); one another group pushed out is tried again at once, which is the case here.
+Tests: `a_run_a_part_was_given_back_of_waits_before_it_is_begun_again`, `a_part_given_back_holds_its_run_back_for_hours_not_a_day`;
+the evenings simulated in `whole_runs` (`a_full_computer_ends_an_evening_with_whole_runs`,
+`two_runs_do_not_trade_the_one_room_there_is`) end as before.
 
 **And peers say why** (`NodeCapability::part_moves`, additive, the newest 16 of the last day, bounded at the door by
 `keep_part_moves_bounded`; `/api/admin/peers`, `examples/fleet_report.py`): a parts list says what a computer holds,

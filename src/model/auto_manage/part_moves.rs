@@ -246,18 +246,17 @@ impl AutoShardManager {
     /// Did this computer's own rules give `candidate` back so lately that
     /// fetching it again is churn? Never of a part nobody holds, nor of a
     /// model the owner chose; the parts a computer needs to use the swarm
-    /// are let through before this is asked (`fetch_passes_over`). Nor of a
-    /// part of this computer's card run: a run is begun only where all of it
-    /// fits and is given up only whole (#703), and one part held back for a day
-    /// would hold back the run.
+    /// are let through before this is asked (`fetch_passes_over`).
     ///
-    /// But a part the storage limit took back waits, in a run too (#817): the
-    /// limit outranks the rule that a run goes only whole. A full card in
-    /// Australia gave back all five parts of a small model, planned a run of
-    /// the last one into the room that left over, fetched it two minutes later
-    /// from others' uplinks, gave it back 43 minutes on, and fetched it again
-    /// (2026-12-29). It waits as any part wanted here does, and its run with it
-    /// (`whole_runs::a_part_waits`).
+    /// A part of this computer's card run waits as any part wanted here does
+    /// (three hours, doubled), and its run with it (`whole_runs::a_part_waits`),
+    /// whichever rule gave it back. Runs were exempt once, as one part held back
+    /// for a day would hold back the run (#703), then but for what the storage
+    /// limit took (#817). A run is given up for room only after a day unused and
+    /// for one worth more, so what finds room for it again within the hour is
+    /// the other run failing: a full card in Australia gave up a 3B for a 12B
+    /// twice in two days, and fetched parts of it back 2 and 45 minutes later,
+    /// the second time at the cost of a part of the 12B (#682).
     pub(super) fn gave_back_lately(&self, candidate: &ShardCandidate) -> bool {
         if candidate.holder_count == 0
             || candidate.asks_room == Some(RoomFor::Hole)
@@ -275,12 +274,6 @@ impl AutoShardManager {
         else {
             return false;
         };
-        if how != PartMoveKind::GaveBackOverTheLimit
-            && candidate.asks_room == Some(RoomFor::Placed)
-            && self.in_a_run_taken_whole(&part)
-        {
-            return false;
-        }
         let hold = hold_secs(candidate.asks_room.is_some(), times);
         if ago >= hold {
             return false;

@@ -160,11 +160,6 @@ impl AutoShardManager {
         Some(parts)
     }
 
-    /// Is `part` in the run planned here now, by the rules of this module?
-    pub(super) fn in_a_run_taken_whole(&self, part: &ShardId) -> bool {
-        whole_runs_on() && self.card_range_copy(part) == CardRangeCopy::InThisRun
-    }
-
     /// Is `shard_id` in this computer's run of its model?
     pub(super) fn in_a_run_here(&self, shard_id: &ShardId) -> bool {
         self.card_range_copy(shard_id) == CardRangeCopy::InThisRun
@@ -1282,58 +1277,65 @@ mod tests {
         assert_eq!(f.manager.not_spare_for_room(&part, &holders, &ask), None);
     }
 
-    /// The part a run lacks is not held back for having been given back: held
-    /// back a day, it held back the whole run. Control: outside the run it is.
+    /// The part a run lacks waits three hours where it was given back, not the
+    /// day one more copy waits: held back a day, it held back the whole run.
     #[tokio::test]
-    async fn a_part_given_back_does_not_hold_its_run_back() {
+    async fn a_part_given_back_holds_its_run_back_for_hours_not_a_day() {
         let f = full(9, &["mine"]);
         let mine = &f.models[0];
         let run = f.run(mine);
-        let outside = (0..8).find(|i| !run.contains(i)).unwrap();
-        let held_back = |index: u32| {
-            f.state.models.part_moves.note(
-                &f.part(mine, index),
-                crate::types::PartMoveKind::GaveBackForRoom,
-                chrono::Utc::now().timestamp() - 60,
-            );
-            f.manager.gave_back_lately(&candidate(mine, index))
-        };
-        assert!(!held_back(run[0]));
-        assert!(held_back(outside));
+        f.state.models.part_moves.note(
+            &f.part(mine, run[0]),
+            crate::types::PartMoveKind::GaveBackForRoom,
+            chrono::Utc::now().timestamp() - 60,
+        );
+        let (of_the_run, one_more_copy) = (
+            candidate(mine, run[0]),
+            ShardCandidate {
+                asks_room: None,
+                ..candidate(mine, run[0])
+            },
+        );
+        assert!(f.manager.gave_back_lately(&of_the_run));
+        f.state.models.part_moves.age(4 * 3600);
+        assert!(!f.manager.gave_back_lately(&of_the_run));
+        assert!(f.manager.gave_back_lately(&one_more_copy));
     }
 
-    /// A part the storage limit took back is not fetched straight back into its
-    /// run (#817): the run waits three hours, and is then begun again. A card in
-    /// Australia took one back two minutes after the limit had given it up, and
-    /// gave it up again within the hour (2026-12-29).
+    /// A run waits three hours after a part of it was given back, and is then
+    /// begun again: whether the storage limit took the part (#817; a card in
+    /// Australia fetched one back after two minutes and gave it up again within
+    /// the hour, 2026-12-29), or it made room for another model's run that then
+    /// came to nothing (#682; the same card, 2 and 45 minutes later, 2026-12-31
+    /// and 2027-01-01).
     #[tokio::test]
-    async fn a_run_the_storage_limit_took_a_part_of_waits_before_it_is_begun_again() {
-        let f = full(9, &["mine"]);
-        let mine = &f.models[0];
-        let run = f.run(mine);
-        let offered = || {
-            let local = f.state.identity.node_id().clone();
-            let report = f.manager.remaining_budget(&local);
-            f.manager
-                .runs_worth_fetching(f.manager.gather_candidates(&local, 0), &report)
-                .iter()
-                .filter(|c| c.asks_room == Some(RoomFor::Placed))
-                .count()
-        };
-        let gave_back = |how, secs_ago: i64| {
+    async fn a_run_a_part_was_given_back_of_waits_before_it_is_begun_again() {
+        for how in [
+            crate::types::PartMoveKind::GaveBackOverTheLimit,
+            crate::types::PartMoveKind::GaveBackForRoom,
+        ] {
+            let f = full(9, &["mine"]);
+            let mine = &f.models[0];
+            let run = f.run(mine);
+            let offered = || {
+                let local = f.state.identity.node_id().clone();
+                let report = f.manager.remaining_budget(&local);
+                f.manager
+                    .runs_worth_fetching(f.manager.gather_candidates(&local, 0), &report)
+                    .iter()
+                    .filter(|c| c.asks_room == Some(RoomFor::Placed))
+                    .count()
+            };
+            assert_eq!(offered(), run.len(), "control: nothing was given back");
             f.state.models.part_moves.note(
                 &f.part(mine, run[0]),
                 how,
-                chrono::Utc::now().timestamp() - secs_ago,
+                chrono::Utc::now().timestamp() - 60,
             );
-        };
-        gave_back(crate::types::PartMoveKind::GaveBackForRoom, 120);
-        assert_eq!(offered(), run.len(), "control: given back for another part");
-        gave_back(crate::types::PartMoveKind::GaveBackOverTheLimit, 60);
-        assert!(f.manager.gave_back_lately(&candidate(mine, run[0])));
-        assert_eq!(offered(), 0, "the disk had no room for it a minute ago");
-        f.state.models.part_moves.age(6 * 3600);
-        assert_eq!(offered(), run.len(), "and the run is begun again later");
+            assert_eq!(offered(), 0, "{how:?} a minute ago");
+            f.state.models.part_moves.age(6 * 3600);
+            assert_eq!(offered(), run.len(), "{how:?}: and it is begun again later");
+        }
     }
 
     /// The Australian card's evening (2026-12-22): three models planned here,

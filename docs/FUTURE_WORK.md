@@ -1111,11 +1111,10 @@ names the rule at fault. Two shapes to confirm or drop by it: a fetch that itsel
 line (its size is counted, other fetches in flight may not be), and the origin's retry of a part peers failed to send,
 which weighs the disk as it stands and not the room it kept (`complete_pending_shard_fetches`).
 
-**Read 2026-12-31, v0.3.370, Australia (disk full, 30 min after its restart):** parts 1 and 2 of its Llama 3.2 3B run `gave_back_for_room` at 02:15Z,
-`took_its_place` 02:17-02:18Z, ~1 GB for nothing. Between them came two parts of an Ornith 1.5 9B run; after them that model's parts came as `took_a_scarce_part`
-and no run of it is planned there now. So the run that was made room for left the plan, and the quiet run broken into was finished again: a run's part is
-exempt from the hold unless the storage limit took it (`gave_back_lately`). Once in a day over five computers: act if a second read shows it, by keeping a run
-that prune has begun to make room for in the plan until it is whole (`RunsHere::makes_room_for`), not by a hold on the broken one.
+**Read twice, and built 2027-01-01 (on main):** a full card in Australia gave up a quiet Llama 3.2 3B run for room, 12-31 and 01-01, and fetched parts of
+it back 2 and 45 minutes later, once the other model's run had stopped. A part of a run was exempt from the hold unless the storage limit had taken it; now it
+waits three hours whichever rule took it (`docs/invariants/memory.md` § "A part given back is not fetched straight back"). **Read after the next release:** no part
+of a planned run comes back within three hours on any peer.
 
 **Keep:** the hold never covers a hole, a part nobody holds, the parts needed to use the swarm, or the owner's models.
 
