@@ -3,10 +3,13 @@
 //! `quantized::grid_quants`, checked against llama.cpp's own code:
 //! `examples/grid_reference.c` runs its `to_float` and its processor's `vec_dot`
 //! on the blocks made here (the same xorshift32, step for step) and printed the
-//! figures asserted (llama.cpp master of 2026-12-10, AVX2 build).
+//! figures asserted (llama.cpp master of 2026-12-10, AVX2 build). The Ternary Bonsai
+//! uploads' PQ2_0 and PTQ1_0 (#837) are in no llama.cpp: their layout is checked against
+//! the makers' own reading of it, written out below.
 
 use candle_core::quantized::grid_quants::{
-    BlockIq1M, BlockIq1S, BlockIq2S, BlockIq2Xs, BlockIq2Xxs, BlockIq3S, BlockIq3Xxs, BlockQ2_0,
+    BlockIq1M, BlockIq1S, BlockIq2S, BlockIq2Xs, BlockIq2Xxs, BlockIq3S, BlockIq3Xxs, BlockPq2_0,
+    BlockPtq1_0, BlockQ2_0,
 };
 use candle_core::quantized::k_quants::{matmul, BlockQ8K, BlockQ8_0, GgmlType};
 use candle_core::quantized::{gguf_file, GgmlDType, QMatMul, QTensor};
@@ -154,6 +157,68 @@ fn the_low_bit_formats_read_and_multiply_as_llama_cpp_does() {
     as_llama_cpp::<BlockQ2_0>(0x80f6_b6f1_ac1b_c864, [0x3f5b_9ae6, 0x4056_e354], false);
 }
 
+/// Any bytes read as the makers' own loops read them (PrismML's llama.cpp,
+/// `dequantize_row_pq2_0` and `dequantize_row_ptq1_0`, 2027-01-01), and the vector
+/// kernels multiply what the plain one does.
+#[test]
+fn the_ternary_formats_read_as_their_makers_do() {
+    fn check<T: GgmlType<VecDotType = BlockQ8_0>>(read: impl Fn(&[u8], &mut Vec<f32>)) {
+        const COUNT: usize = 64;
+        let mut r = XorShift(0x1234_5678);
+        let bytes: Vec<u8> = (0..COUNT * std::mem::size_of::<T>())
+            .map(|i| match (T::DTYPE, i % std::mem::size_of::<T>()) {
+                // The scale: a small positive f16, first in one and last in the other.
+                (GgmlDType::Pq2_0, 1) | (GgmlDType::Ptq1_0, 27) => 0x20 | (r.next() & 0x0F) as u8,
+                _ => (r.next() & 0xFF) as u8,
+            })
+            .collect();
+        let x = blocks::<T>(&bytes);
+        let mut want = Vec::new();
+        bytes
+            .chunks_exact(std::mem::size_of::<T>())
+            .for_each(|b| read(b, &mut want));
+        let mut values = vec![0f32; COUNT * 128];
+        T::to_float(&x, &mut values);
+        assert_eq!(values, want, "{:?}", T::DTYPE);
+
+        let y: Vec<BlockQ8_0> = activations::<T>(&mut r);
+        for n in [128, 3 * 128, BLOCKS * SUPER] {
+            let (x, y) = (&x[..n / 128], &y[..n / 32]);
+            let (got, plain) = (T::vec_dot(n, x, y), T::vec_dot_unopt(n, x, y));
+            let mut acts = vec![0f32; BLOCKS * SUPER];
+            BlockQ8_0::to_float(y, &mut acts[..n]);
+            let terms = values[..n].iter().zip(&acts).map(|(a, b)| a * b);
+            let (sum, size) = terms.fold((0f64, 0f32), |(s, m), t| (s + f64::from(t), m + t.abs()));
+            for got in [got, plain] {
+                let off = (f64::from(got) - sum).abs();
+                assert!(
+                    off <= f64::from(1e-6 * size),
+                    "{:?}, {n}: {got} against {sum}",
+                    T::DTYPE
+                );
+            }
+        }
+    }
+    let half = |b: &[u8]| half::f16::from_le_bytes([b[0], b[1]]).to_f32();
+    check::<BlockPq2_0>(|b, out| {
+        let d = half(b);
+        for byte in &b[2..] {
+            out.extend((0..4).map(|n| f32::from((byte >> (2 * n) & 3) as i8 - 1) * d));
+        }
+    });
+    check::<BlockPtq1_0>(|b, out| {
+        let d = half(&b[26..]);
+        for (from, bytes, values) in [(0, 16, 5), (16, 8, 5), (24, 2, 4)] {
+            for n in 0..values {
+                out.extend(b[from..from + bytes].iter().map(|&q| {
+                    let q = q.wrapping_mul([1, 3, 9, 27, 81][n]);
+                    f32::from(((u16::from(q) * 3) >> 8) as i8 - 1) * d
+                }));
+            }
+        }
+    });
+}
+
 /// A call of several rows is each row's own product, to the bit, however many
 /// there are: a row of a prompt must not depend on the rows beside it (#179).
 fn rows_alone_and_together<T: GgmlType>() {
@@ -188,6 +253,8 @@ fn several_rows_of_a_low_bit_format_are_each_the_row_alone() {
     rows_alone_and_together::<BlockIq1S>();
     rows_alone_and_together::<BlockIq1M>();
     rows_alone_and_together::<BlockQ2_0>();
+    rows_alone_and_together::<BlockPq2_0>();
+    rows_alone_and_together::<BlockPtq1_0>();
 }
 
 /// A GGUF names each by ggml's own number, and a weight stored in one
@@ -206,6 +273,8 @@ fn a_low_bit_weight_survives_a_gguf_and_multiplies_like_its_values() {
         (GgmlDType::Iq1S, 19, 50, 0.6),
         (GgmlDType::Iq1M, 29, 56, 0.6),
         (GgmlDType::Q2_0, 42, 72, 0.6),
+        (GgmlDType::Pq2_0, 142, 68, 0.6),
+        (GgmlDType::Ptq1_0, 143, 56, 0.6),
     ] {
         let mut r = XorShift(0x0bad_cafe);
         let mut noise = |rows: usize, k: usize| {

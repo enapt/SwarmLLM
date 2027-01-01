@@ -7011,7 +7011,14 @@ impl PipelineScheduler {
                 // Private mode: skip nodes outside the allowed set
                 if let Some(ref allowed) = allowed_set {
                     if !allowed.contains(&node_id) {
-                        left_out.note(&node_id, || "outside the pool (private mode)".into());
+                        left_out.note(&node_id, || {
+                            crate::pool::scope::why_outside(
+                                &self.shared_state,
+                                &manifest.id,
+                                &node_id,
+                            )
+                            .into()
+                        });
                         continue;
                     }
                 }

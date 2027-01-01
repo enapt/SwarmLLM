@@ -2248,6 +2248,9 @@ mod mxfp4_tests {
 #[cfg(test)]
 mod grid_tests;
 
+#[cfg(test)]
+mod turn_tests;
+
 /// NVFP4 (GGML type 40, Inkling 2's experts) in the vendored candle, checked
 /// against llama.cpp's own code: `examples/nvfp4_reference.c` runs
 /// `dequantize_row_nvfp4`, the CPU `vec_dot` and `quantize_row_nvfp4_ref` on the

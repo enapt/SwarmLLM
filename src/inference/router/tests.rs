@@ -1718,6 +1718,7 @@ async fn an_embedding_model_is_refused_before_it_is_queued() {
                 pooling_type,
                 kv_layout: None,
                 unbuilt_part: None,
+                turned: false,
                 shared_kv_layers: 0,
             },
         );

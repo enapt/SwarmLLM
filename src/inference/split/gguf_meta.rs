@@ -1414,6 +1414,13 @@ pub struct GgufTensorMeta {
     /// loader reads the header itself.
     #[serde(default)]
     pub(crate) unbuilt_part: Option<String>,
+    /// Weights stored TURNED (`candle_core::quantized::turn`, FUTURE_WORK #837):
+    /// a build that does not read the header's word for it multiplies them as they
+    /// stand and answers nonsense without an error, so a request for the model goes
+    /// only to computers that say they do (`pool::scope::request_scope`). `false`
+    /// in an older build's copy.
+    #[serde(default)]
+    pub(crate) turned: bool,
 }
 
 /// Why this build will not run a model to write replies, read off its header.
@@ -1837,6 +1844,7 @@ impl GgufTensorMeta {
                 .or_else(|| unbuilt_qwen4_part(ct))
                 .or_else(|| unbuilt_inkling_part(ct))
                 .map(str::to_string),
+            turned: candle_core::quantized::turn::is_said_in(&ct.metadata),
         };
         meta.kv_layout =
             super::kv_budget::KvLayout::read(ct, &meta, meta.context_length.max(1)).ok();
@@ -2862,6 +2870,7 @@ mod kv_layer_tests {
                             ggml_dtype: candle_core::quantized::GgmlDType::F32,
                             shape: candle_core::Shape::from(1usize),
                             offset: 0,
+                            stored: Default::default(),
                         },
                     )
                 })
@@ -2971,6 +2980,7 @@ mod active_bytes_tests {
             pooling_type: 0,
             kv_layout: None,
             unbuilt_part: None,
+            turned: false,
             shared_kv_layers: 0,
         }
     }
@@ -3690,6 +3700,7 @@ pub(super) mod sliding_window_tests {
                 ggml_dtype: candle_core::quantized::GgmlDType::F32,
                 shape: candle_core::Shape::from((16, 128)),
                 offset: 0,
+                stored: Default::default(),
             },
         );
         // A table no layer here reads: one piece of a file in several.
@@ -3748,6 +3759,7 @@ pub(super) mod sliding_window_tests {
                 ggml_dtype: candle_core::quantized::GgmlDType::F32,
                 shape: candle_core::Shape::from(1usize),
                 offset: 0,
+                stored: Default::default(),
             },
         );
         assert_eq!(unbuilt_granite_part(&biased), Some("biases"));

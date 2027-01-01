@@ -353,6 +353,54 @@ fn a_repo_offers_the_quantisation_its_download_would_take() {
     );
     // Of the files a node could host: none can take a TQ1_0.
     assert_eq!(offered_quant(["m-TQ1_0.gguf", "Q4_K_M/m.gguf"]), None);
+    assert_eq!(offered_quant(TERNARY_27B).as_deref(), Some("PTQ1_0"));
+}
+
+/// `prism-ml/Ternary-Bonsai-2.5-27B-gguf`'s files (2027-01-01).
+const TERNARY_27B: [&str; 9] = [
+    "README.md",
+    "Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf",
+    "Ternary-Bonsai-2.5-27B-PQ2_0.gguf",
+    "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+    "Ternary-Bonsai-2.5-27B-PTQ1_0.gguf",
+    "Ternary-Bonsai-2.5-27B-Q2_0-mtp.gguf",
+    "Ternary-Bonsai-2.5-27B-Q2_0.gguf",
+    "Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf",
+    "Ternary-Bonsai-2.5-27B-mmproj-Q8_0.gguf",
+];
+
+/// One set of weights packed three ways (#837): unasked, the tightest is taken, with
+/// the model's own guess head where the repository has it so. An asked one is found by
+/// its name, and a helper in the middle of whose name `DFlash2` stands is no model.
+#[test]
+fn of_one_set_of_weights_packed_in_several_ways_the_tightest_is_taken() {
+    use super::search::{choose_file, ternary_pick};
+    let repo = "prism-ml/Ternary-Bonsai-2.5-27B-gguf";
+    let of_27b = |quant| choose_file(repo, &TERNARY_27B, quant);
+    let tightest = "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf";
+    assert_eq!(ternary_pick(TERNARY_27B), Some(tightest));
+    assert_eq!(of_27b(None).as_deref(), Ok(tightest));
+    assert_eq!(of_27b(Some("ptq1_0")).as_deref(), Ok(tightest));
+    assert_eq!(
+        of_27b(Some("PQ2_0")).as_deref(),
+        Ok("Ternary-Bonsai-2.5-27B-PQ2_0-mtp.gguf")
+    );
+    assert_eq!(
+        of_27b(Some("Ternary-Bonsai-2.5-27B-PTQ1_0.gguf")).as_deref(),
+        Ok("Ternary-Bonsai-2.5-27B-PTQ1_0.gguf")
+    );
+    let of_9b = [
+        "Ternary-Bonsai-2-9B-DFlash2-Q8_0.gguf",
+        "Ternary-Bonsai-2-9B-PQ2_0-MTP-Q8_0.gguf",
+        "Ternary-Bonsai-2-9B-PQ2_0.gguf",
+        "Ternary-Bonsai-2-9B-PTQ1_0.gguf",
+        "Ternary-Bonsai-2-9B-Q2_0.gguf",
+    ];
+    assert!(!is_the_model_file(of_9b[0]));
+    assert_eq!(extract_quant_tag(of_9b[1]).as_deref(), Some("PQ2_0"));
+    assert_eq!(choose_file(repo, &of_9b, None).as_deref(), Ok(of_9b[3]));
+    // No packed file: the ordinary rule, where the smallest is the worst.
+    assert_eq!(ternary_pick(["m-Q2_0.gguf", "m-IQ1_S.gguf"]), None);
 }
 
 /// **The search lists only files that are the model itself** (field report
@@ -549,7 +597,7 @@ fn a_file_name_is_refused_for_every_type_the_header_check_refuses() {
     for name in [
         "Q2_K", "Q3_K_M", "Q4_0", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0", "F16", "BF16", "MXFP4",
         "NVFP4", "IQ4_NL", "IQ4_XS", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS",
-        "IQ3_S", "Q2_0",
+        "IQ3_S", "Q2_0", "PQ2_0", "PTQ1_0",
     ] {
         assert!(!quant_is_unreadable(name), "{name}");
         assert_eq!(cannot_host(&format!("m-{name}.gguf")), None, "{name}");

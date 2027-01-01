@@ -3809,7 +3809,7 @@ pub(crate) fn for_products(q: std::sync::Arc<super::QTensor>) -> std::sync::Arc<
                 _ => None,
             };
             match repacked {
-                Some(r) => std::sync::Arc::new(super::QTensor { storage: super::QStorage::Cpu(r), shape: t.shape }),
+                Some(r) => std::sync::Arc::new(super::QTensor { storage: super::QStorage::Cpu(r), ..t }),
                 None => std::sync::Arc::new(t),
             }
         }

@@ -138,7 +138,7 @@ impl QMatMul {
     /// copied, a weight by themselves. A weight whose products a card sums in f32
     /// ([`Self::accumulate_in_f32`]) is summed so in the copy too.
     pub(crate) fn copy_on(&self, device: &Device) -> CandleResult<(Self, u64)> {
-        use candle_core::quantized::{QMatMul as Q, QStorage};
+        use candle_core::quantized::QMatMul as Q;
         let (weight, own) = match &self.inner {
             QMatMulInner::Standard(m) => (m, None),
             QMatMulInner::FusedSlice { fused, offset, len } => {
@@ -155,10 +155,9 @@ impl QMatMul {
         };
         let mut copy = match weight {
             Q::QTensor(q) => {
-                let (all, cols) = q.shape().dims2()?;
+                let (all, _) = q.shape().dims2()?;
                 let rows: Vec<usize> = own.unwrap_or(0..all).collect();
-                let storage = QStorage::from_data(q.rows_bytes(&rows)?.into(), device, q.dtype())?;
-                Self::from_qtensor(QTensor::new(storage, (rows.len(), cols))?)?
+                Self::from_qtensor(q.rows_on(&rows, device)?)?
             }
             Q::Tensor(t) => Self::wrap(QMatMulInner::Standard(Q::Tensor(plain(t)?))),
             Q::TensorF16(t) => Self::wrap(QMatMulInner::Standard(Q::TensorF16(plain(t)?))),
@@ -693,20 +692,14 @@ impl QMatMul {
         card: &Device,
         m: &candle_core::quantized::QMatMul,
     ) -> CandleResult<candle_core::quantized::QMatMul> {
-        use candle_core::quantized::{QMatMul as Q, QStorage};
+        use candle_core::quantized::QMatMul as Q;
         let mut copy = match m {
             Q::QTensor(q) => {
                 note_how_prompt_copies_run(card);
                 PROMPT_WEIGHT_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let storage = if prompt_copies_run_beside() {
-                    QStorage::from_data_beside(q.data()?, card, q.dtype())?
-                } else {
-                    QStorage::from_data(q.data()?, card, q.dtype())?
-                };
-                Q::QTensor(std::sync::Arc::new(QTensor::new(
-                    storage,
-                    q.shape().clone(),
-                )?))
+                Q::QTensor(std::sync::Arc::new(
+                    q.copied_to(card, prompt_copies_run_beside())?,
+                ))
             }
             Q::Tensor(t) => Q::Tensor(sent_to_card(t, card)?),
             Q::TensorF16(t) => Q::TensorF16(sent_to_card(t, card)?),
@@ -12642,6 +12635,8 @@ mod card_quantized_products {
         for dtype in [
             G::Q2K,
             G::Q2_0,
+            G::Pq2_0,
+            G::Ptq1_0,
             G::Iq1S,
             G::Iq1M,
             G::Iq2Xxs,
@@ -13104,6 +13099,8 @@ mod card_quantized_products {
             GgmlDType::Iq1S,
             GgmlDType::Iq1M,
             GgmlDType::Q2_0,
+            GgmlDType::Pq2_0,
+            GgmlDType::Ptq1_0,
         ];
         for dtype in types {
             let every_width: &[usize] = &[5, 8, 9, 16, 33, 64, 300];
@@ -13210,6 +13207,8 @@ mod card_quantized_products {
             GgmlDType::Iq1S,
             GgmlDType::Iq1M,
             GgmlDType::Q2_0,
+            GgmlDType::Pq2_0,
+            GgmlDType::Ptq1_0,
         ] {
             let on = |device: &Device| {
                 let w = Tensor::from_vec(w.clone(), (n, k), device).unwrap();

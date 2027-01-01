@@ -30,6 +30,9 @@ use half::f16;
 /// Weights a Q2_0 block holds (llama.cpp `QK2_0`): two activation blocks.
 pub const QK2_0: usize = 64;
 
+/// Weights a PQ2_0 and a PTQ1_0 block hold: four activation blocks.
+pub const QK_TERNARY: usize = 128;
+
 /// Groups of eight weights in a super-block.
 const GROUPS: usize = QK_K / 8;
 /// Weights that share one scale at least.
@@ -123,6 +126,28 @@ pub struct BlockQ2_0 {
     pub(crate) qs: [u8; QK2_0 / 4],
 }
 const _: () = assert!(std::mem::size_of::<BlockQ2_0>() == 18);
+
+/// PQ2_0 (type 142, the Ternary Bonsai uploads' own): Q2_0 with one f16 for 128 values.
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockPq2_0 {
+    pub(crate) d: f16,
+    pub(crate) qs: [u8; QK_TERNARY / 4],
+}
+const _: () = assert!(std::mem::size_of::<BlockPq2_0>() == 34);
+
+/// PTQ1_0 (type 143, likewise): 128 values, -1, 0 or 1, times one f16, 1.75 bits each. Five
+/// values a byte as llama.cpp's TQ1_0 packs them: a byte times 3, 9, 27 and 81, and the top of
+/// its product with 3 again is the value. `qs` holds value `16·n + m` in byte `m` of the first
+/// sixteen and `80 + 8·n + m` in byte `m` of the next eight, `qh` four a byte, `120 + 2·n + m`.
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockPtq1_0 {
+    pub(crate) qs: [u8; 24],
+    pub(crate) qh: [u8; 2],
+    pub(crate) d: f16,
+}
+const _: () = assert!(std::mem::size_of::<BlockPtq1_0>() == 28);
 
 /// 32 weights as every format here can be said: weight `i` is its row's byte,
 /// negative (or, of an IQ1 row, `8·byte + 1` and `8·byte − 1`) where its flag is
@@ -1071,83 +1096,282 @@ low_bit_formats! {
     BlockIq1M: Iq1M,
 }
 
-/// Value `i` of a Q2_0 block, in steps of its scale.
-#[inline(always)]
-fn q2_0_value(x: &BlockQ2_0, i: usize) -> i8 {
-    (x.qs[i / 4] >> (2 * (i % 4)) & 3) as i8 - 1
+/// A block of small whole values, -1 to 2, under one scale, multiplied with Q8_0
+/// rows: Q2_0, PQ2_0 and PTQ1_0. Each is only the way its values are taken apart,
+/// once for all the rows of a call.
+trait Small: GgmlType<VecDotType = BlockQ8_0> {
+    /// Its activation blocks: runs of 32 values.
+    const RUNS: usize = Self::BLCK_SIZE / QK8_0;
+    fn scale(&self) -> f32;
+    /// Value `i`, in steps of the scale.
+    fn value(&self, i: usize) -> i8;
+    /// The values, 32 a register, `RUNS` of them (the rest unspecified), and
+    /// their magnitudes.
+    #[cfg(target_feature = "avx2")]
+    unsafe fn taken(&self) -> [[std::arch::x86_64::__m256i; 2]; 4];
+    #[cfg(target_feature = "neon")]
+    unsafe fn taken(&self) -> [std::arch::aarch64::int8x16x2_t; 4];
 }
 
-impl GgmlType for BlockQ2_0 {
-    const DTYPE: GgmlDType = GgmlDType::Q2_0;
-    const BLCK_SIZE: usize = QK2_0;
-    type VecDotType = BlockQ8_0;
+/// Two bits a value at `qs`, 32 of them, each less one.
+#[cfg(target_feature = "avx2")]
+#[inline(always)]
+unsafe fn two_bits(qs: *const u8) -> [std::arch::x86_64::__m256i; 2] {
+    use std::arch::x86_64::*;
+    // A nibble's low and high pair of bits, each less one.
+    let low = _mm_setr_epi8(-1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2);
+    let high = _mm_setr_epi8(-1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2);
+    let nibble = _mm_set1_epi8(0x0F);
+    let q = _mm_loadl_epi64(qs.cast());
+    let first = _mm_and_si128(q, nibble);
+    let second = _mm_and_si128(_mm_srli_epi16(q, 4), nibble);
+    let nibbles = _mm_unpacklo_epi8(first, second);
+    let (a, b) = (_mm_shuffle_epi8(low, nibbles), _mm_shuffle_epi8(high, nibbles));
+    let values = _mm256_set_m128i(_mm_unpackhi_epi8(a, b), _mm_unpacklo_epi8(a, b));
+    [values, _mm256_abs_epi8(values)]
+}
 
-    fn to_float(xs: &[Self], ys: &mut [f32]) {
-        for (x, ys) in xs.iter().zip(ys.chunks_exact_mut(QK2_0)) {
-            let d = x.d.to_f32();
-            for (i, y) in ys.iter_mut().enumerate() {
-                *y = f32::from(q2_0_value(x, i)) * d;
+#[cfg(target_feature = "neon")]
+#[inline(always)]
+unsafe fn two_bits(qs: *const u8) -> std::arch::aarch64::int8x16x2_t {
+    use std::arch::aarch64::*;
+    let low: [i8; 16] = [-1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2];
+    let high: [i8; 16] = [-1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2];
+    let (low, high) = (vld1q_s8(low.as_ptr()), vld1q_s8(high.as_ptr()));
+    let q = vld1_u8(qs);
+    let nibbles = vzip_u8(vand_u8(q, vdup_n_u8(0x0F)), vshr_n_u8::<4>(q));
+    let nibbles = vcombine_u8(nibbles.0, nibbles.1);
+    vzipq_s8(vqtbl1q_s8(low, nibbles), vqtbl1q_s8(high, nibbles))
+}
+
+macro_rules! two_bit_block {
+    ($block:ty, $dtype:ident) => {
+        impl Small for $block {
+            fn scale(&self) -> f32 {
+                self.d.to_f32()
+            }
+
+            #[inline(always)]
+            fn value(&self, i: usize) -> i8 {
+                (self.qs[i / 4] >> (2 * (i % 4)) & 3) as i8 - 1
+            }
+
+            #[cfg(target_feature = "avx2")]
+            #[inline(always)]
+            unsafe fn taken(&self) -> [[std::arch::x86_64::__m256i; 2]; 4] {
+                let mut out = [[std::arch::x86_64::_mm256_setzero_si256(); 2]; 4];
+                for (run, out) in out.iter_mut().take(Self::RUNS).enumerate() {
+                    *out = two_bits(self.qs.as_ptr().add(8 * run));
+                }
+                out
+            }
+
+            #[cfg(target_feature = "neon")]
+            #[inline(always)]
+            unsafe fn taken(&self) -> [std::arch::aarch64::int8x16x2_t; 4] {
+                use std::arch::aarch64::{int8x16x2_t, vdupq_n_s8};
+                let mut out = [int8x16x2_t(vdupq_n_s8(0), vdupq_n_s8(0)); 4];
+                for (run, out) in out.iter_mut().take(Self::RUNS).enumerate() {
+                    *out = two_bits(self.qs.as_ptr().add(8 * run));
+                }
+                out
             }
         }
-    }
 
-    // llama.cpp `quantize_row_q2_0_ref`: the largest magnitude is one step.
-    fn from_float(xs: &[f32], ys: &mut [Self]) {
-        debug_assert_eq!(xs.len(), ys.len() * QK2_0);
-        for (xs, y) in xs.chunks_exact(QK2_0).zip(ys) {
-            let d = xs.iter().fold(0f32, |most, x| most.max(x.abs()));
-            let id = if d > 0.0 { 1.0 / d } else { 0.0 };
-            y.d = f16::from_f32(d);
-            y.qs = [0; QK2_0 / 4];
+        small_block!($block, GgmlDType::$dtype, |xs: &[f32], id: f32, y: &mut $block| {
+            y.qs.fill(0);
             for (i, x) in xs.iter().enumerate() {
                 let q = ((x * id).round() as i32 + 1).clamp(0, 3) as u8;
                 y.qs[i / 4] |= q << (2 * (i % 4));
             }
+        });
+    };
+}
+
+/// [`GgmlType`] for a [`Small`] block: `$pack(values, steps a one, block)` stores
+/// the values, which llama.cpp's `quantize_row_*_ref` of each scale by the largest
+/// magnitude.
+macro_rules! small_block {
+    ($block:ty, $dtype:expr, $pack:expr) => {
+        impl GgmlType for $block {
+            const DTYPE: GgmlDType = $dtype;
+            const BLCK_SIZE: usize = <$block>::HOLDS;
+            type VecDotType = BlockQ8_0;
+
+            fn to_float(xs: &[Self], ys: &mut [f32]) {
+                for (x, ys) in xs.iter().zip(ys.chunks_exact_mut(Self::BLCK_SIZE)) {
+                    let d = x.scale();
+                    for (i, y) in ys.iter_mut().enumerate() {
+                        *y = f32::from(x.value(i)) * d;
+                    }
+                }
+            }
+
+            fn from_float(xs: &[f32], ys: &mut [Self]) {
+                debug_assert_eq!(xs.len(), ys.len() * Self::BLCK_SIZE);
+                for (xs, y) in xs.chunks_exact(Self::BLCK_SIZE).zip(ys) {
+                    let d = xs.iter().fold(0f32, |most, x| most.max(x.abs()));
+                    let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+                    y.d = f16::from_f32(d);
+                    $pack(xs, id, y);
+                }
+            }
+
+            #[allow(unreachable_code)]
+            fn vec_dot(n: usize, xs: &[Self], ys: &[BlockQ8_0]) -> f32 {
+                #[cfg(any(target_feature = "avx2", target_feature = "neon"))]
+                {
+                    let mut out = [0f32];
+                    small_rows(n, xs, ys, 1, &mut out);
+                    return out[0];
+                }
+                Self::vec_dot_unopt(n, xs, ys)
+            }
+
+            #[allow(unreachable_code)]
+            fn vec_dot_rows(n: usize, xs: &[Self], ys: &[BlockQ8_0], rows: usize, out: &mut [f32]) {
+                #[cfg(any(target_feature = "avx2", target_feature = "neon"))]
+                return small_rows(n, xs, ys, rows, out);
+
+                super::k_quants::vec_dot_rows_generic::<Self>(n, xs, ys, rows, out)
+            }
+
+            fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[BlockQ8_0]) -> f32 {
+                debug_assert!(n.is_multiple_of(Self::BLCK_SIZE), "{n} is not whole blocks");
+                let mut sumf = 0f32;
+                for (x, ys) in xs.iter().zip(ys.chunks_exact(Self::RUNS)) {
+                    let runs = ys.iter().enumerate().map(|(run, y)| {
+                        let each = y.qs.iter().enumerate();
+                        let sum: i32 = each
+                            .map(|(i, &q)| i32::from(x.value(run * QK8_0 + i)) * i32::from(q))
+                            .sum();
+                        y.d.to_f32() * sum as f32
+                    });
+                    sumf += x.scale() * runs.sum::<f32>();
+                }
+                sumf
+            }
         }
+    };
+}
+
+impl BlockQ2_0 {
+    const HOLDS: usize = QK2_0;
+}
+impl BlockPq2_0 {
+    const HOLDS: usize = QK_TERNARY;
+}
+impl BlockPtq1_0 {
+    const HOLDS: usize = QK_TERNARY;
+}
+two_bit_block!(BlockQ2_0, Q2_0);
+two_bit_block!(BlockPq2_0, Pq2_0);
+
+const POWERS_OF_3: [u8; 5] = [1, 3, 9, 27, 81];
+
+impl Small for BlockPtq1_0 {
+    fn scale(&self) -> f32 {
+        self.d.to_f32()
     }
 
-    #[allow(unreachable_code)]
-    fn vec_dot(n: usize, xs: &[Self], ys: &[BlockQ8_0]) -> f32 {
-        #[cfg(any(target_feature = "avx2", target_feature = "neon"))]
-        {
-            let mut out = [0f32];
-            q2_0_rows(n, xs, ys, 1, &mut out);
-            return out[0];
-        }
-        Self::vec_dot_unopt(n, xs, ys)
+    #[inline(always)]
+    fn value(&self, i: usize) -> i8 {
+        let (byte, n) = match i {
+            0..80 => (self.qs[i % 16], i / 16),
+            80..120 => (self.qs[16 + i % 8], (i - 80) / 8),
+            _ => (self.qh[i % 2], (i - 120) / 2),
+        };
+        ((u16::from(byte.wrapping_mul(POWERS_OF_3[n])) * 3) >> 8) as i8 - 1
     }
 
-    #[allow(unreachable_code)]
-    fn vec_dot_rows(n: usize, xs: &[Self], ys: &[BlockQ8_0], rows: usize, out: &mut [f32]) {
-        #[cfg(any(target_feature = "avx2", target_feature = "neon"))]
-        return q2_0_rows(n, xs, ys, rows, out);
-
-        super::k_quants::vec_dot_rows_generic::<Self>(n, xs, ys, rows, out)
+    /// All 128 at once. The bytes times 3 four times over, each byte 128 further on
+    /// (which times 3 is 128 further on again, modulo 256): a value is then two
+    /// signed comparisons, past 85 and past 170.
+    #[cfg(target_feature = "avx2")]
+    #[inline(always)]
+    unsafe fn taken(&self) -> [[std::arch::x86_64::__m256i; 2]; 4] {
+        use std::arch::x86_64::*;
+        let times_3 = |v: __m256i| _mm256_add_epi8(v, _mm256_add_epi8(v, v));
+        let first = _mm_loadu_si128(self.qs.as_ptr().cast());
+        let rest = _mm_loadl_epi64(self.qs.as_ptr().add(16).cast());
+        let rest = _mm_insert_epi16::<4>(rest, i32::from(u16::from_le_bytes(self.qh)));
+        let v0 = _mm256_xor_si256(_mm256_set_m128i(rest, first), _mm256_set1_epi8(-128));
+        let v1 = times_3(v0);
+        let v2 = times_3(v1);
+        let v3 = times_3(v2);
+        let v4 = times_3(v3);
+        // Into the values' order: a low half is sixteen of them, a high one eight and two.
+        let tails = _mm256_unpacklo_epi32(_mm256_unpackhi_epi16(v0, v1), _mm256_unpackhi_epi16(v2, v3));
+        let runs = [
+            _mm256_permute2x128_si256::<0x20>(v0, v1),
+            _mm256_permute2x128_si256::<0x20>(v2, v3),
+            _mm256_blend_epi32::<0xF0>(v4, _mm256_unpacklo_epi64(v0, v1)),
+            _mm256_permute2x128_si256::<0x31>(_mm256_unpacklo_epi64(v2, v3), _mm256_unpacklo_epi64(v4, tails)),
+        ];
+        let (least, most) = (_mm256_set1_epi8(-42), _mm256_set1_epi8(42));
+        let ones = _mm256_set1_epi8(1);
+        runs.map(|v| [_mm256_sub_epi8(_mm256_cmpgt_epi8(least, v), _mm256_cmpgt_epi8(v, most)), ones])
     }
 
-    fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[BlockQ8_0]) -> f32 {
-        debug_assert!(n.is_multiple_of(QK2_0), "{n} is not divisible by {QK2_0}");
-        let mut sumf = 0f32;
-        for (x, ys) in xs.iter().zip(ys.chunks_exact(QK2_0 / QK8_0)) {
-            let halves = ys.iter().enumerate().map(|(half, y)| {
-                let each = y.qs.iter().enumerate();
-                let sum: i32 = each
-                    .map(|(i, &q)| i32::from(q2_0_value(x, half * QK8_0 + i)) * i32::from(q))
-                    .sum();
-                y.d.to_f32() * sum as f32
-            });
-            sumf += x.d.to_f32() * halves.sum::<f32>();
-        }
-        sumf
+    #[cfg(target_feature = "neon")]
+    #[inline(always)]
+    unsafe fn taken(&self) -> [std::arch::aarch64::int8x16x2_t; 4] {
+        use std::arch::aarch64::*;
+        let first = vld1q_u8(self.qs.as_ptr());
+        let (qs, [h0, h1]) = (self.qs.as_ptr().add(16), self.qh);
+        let rest = vcombine_u8(vld1_u8(qs), vcreate_u8(u64::from(u16::from_le_bytes([h0, h1]))));
+        let value = |v: uint8x16_t| {
+            let (none, two) = (vcleq_u8(v, vdupq_n_u8(85)), vcgtq_u8(v, vdupq_n_u8(170)));
+            vsubq_s8(vreinterpretq_s8_u8(none), vreinterpretq_s8_u8(two))
+        };
+        let a = POWERS_OF_3.map(|p| value(vmulq_u8(first, vdupq_n_u8(p))));
+        let b = POWERS_OF_3.map(|p| value(vmulq_u8(rest, vdupq_n_u8(p))));
+        let eights = |x: int8x16_t, y: int8x16_t| {
+            vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(x), vreinterpretq_s64_s8(y)))
+        };
+        // Bytes 8 and 9 of the first four: the last eight values.
+        let pairs = |x: int8x16_t, y: int8x16_t| vzip2q_s16(vreinterpretq_s16_s8(x), vreinterpretq_s16_s8(y));
+        let tails = vzip1q_s32(
+            vreinterpretq_s32_s16(pairs(b[0], b[1])),
+            vreinterpretq_s32_s16(pairs(b[2], b[3])),
+        );
+        [
+            int8x16x2_t(a[0], a[1]),
+            int8x16x2_t(a[2], a[3]),
+            int8x16x2_t(a[4], eights(b[0], b[1])),
+            int8x16x2_t(eights(b[2], b[3]), eights(b[4], vreinterpretq_s8_s32(tails))),
+        ]
     }
 }
 
-/// One Q2_0 column against `rows` rows, each block's values spread once for up
-/// to four of them.
+small_block!(BlockPtq1_0, GgmlDType::Ptq1_0, |xs: &[f32], id: f32, y: &mut BlockPtq1_0| {
+    // The first value in the highest place, and a fraction of 256 that rounds up
+    // (llama.cpp `quantize_row_tq1_0_ref`): a byte of four values is five with none.
+    let pack = |at: usize, step: usize, count: usize| {
+        let mut q = 0u16;
+        for n in 0..5 {
+            let value = if n < count { ((xs[at + n * step] * id).round() as i32 + 1).clamp(0, 2) } else { 0 };
+            q = 3 * q + value as u16;
+        }
+        ((u32::from(q) * 256).div_ceil(243)) as u8
+    };
+    for m in 0..16 {
+        y.qs[m] = pack(m, 16, 5);
+    }
+    for m in 0..8 {
+        y.qs[16 + m] = pack(80 + m, 8, 5);
+    }
+    for m in 0..2 {
+        y.qh[m] = pack(120 + m, 2, 4);
+    }
+});
+
+/// One column of a [`Small`] type against `rows` rows, each block's values taken
+/// apart once for up to four of them.
 #[cfg(any(target_feature = "avx2", target_feature = "neon"))]
-fn q2_0_rows(n: usize, xs: &[BlockQ2_0], ys: &[BlockQ8_0], rows: usize, out: &mut [f32]) {
-    debug_assert!(n.is_multiple_of(QK2_0), "{n} is not divisible by {QK2_0}");
-    let (nb, kb) = (n / QK2_0, n / QK8_0);
+fn small_rows<B: Small>(n: usize, xs: &[B], ys: &[BlockQ8_0], rows: usize, out: &mut [f32]) {
+    debug_assert!(n.is_multiple_of(B::BLCK_SIZE), "{n} is not whole blocks of {}", B::BLCK_SIZE);
+    let (nb, kb) = (n / B::BLCK_SIZE, n / QK8_0);
     // The kernels below read that many blocks of the column and of every row.
     assert!(xs.len() >= nb && ys.len() >= rows * kb && out.len() >= rows);
     let xs = &xs[..nb];
@@ -1156,15 +1380,15 @@ fn q2_0_rows(n: usize, xs: &[BlockQ2_0], ys: &[BlockQ8_0], rows: usize, out: &mu
         let (ys, out) = (&ys[at * kb..], &mut out[at..rows]);
         at += match rows - at {
             1 => {
-                unsafe { q2_0_some::<1>(xs, ys, kb, out) };
+                unsafe { small_some::<B, 1>(xs, ys, kb, out) };
                 1
             }
             2..=3 => {
-                unsafe { q2_0_some::<2>(xs, ys, kb, out) };
+                unsafe { small_some::<B, 2>(xs, ys, kb, out) };
                 2
             }
             _ => {
-                unsafe { q2_0_some::<4>(xs, ys, kb, out) };
+                unsafe { small_some::<B, 4>(xs, ys, kb, out) };
                 4
             }
         };
@@ -1173,31 +1397,15 @@ fn q2_0_rows(n: usize, xs: &[BlockQ2_0], ys: &[BlockQ8_0], rows: usize, out: &mu
 
 #[cfg(target_feature = "avx2")]
 #[inline(always)]
-unsafe fn q2_0_some<const R: usize>(
-    xs: &[BlockQ2_0],
-    ys: &[BlockQ8_0],
-    kb: usize,
-    out: &mut [f32],
-) {
+unsafe fn small_some<B: Small, const R: usize>(xs: &[B], ys: &[BlockQ8_0], kb: usize, out: &mut [f32]) {
     use std::arch::x86_64::*;
-    // A nibble's low and high pair of bits, each less one.
-    let low = _mm_setr_epi8(-1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2);
-    let high = _mm_setr_epi8(-1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2);
-    let nibble = _mm_set1_epi8(0x0F);
     let ones = _mm256_set1_epi16(1);
     let mut accum = [_mm256_setzero_ps(); R];
     for (i, x) in xs.iter().enumerate() {
-        let d = x.d.to_f32();
-        for half in 0..QK2_0 / QK8_0 {
-            let q = _mm_loadl_epi64(x.qs.as_ptr().add(8 * half).cast());
-            let first = _mm_and_si128(q, nibble);
-            let second = _mm_and_si128(_mm_srli_epi16(q, 4), nibble);
-            let nibbles = _mm_unpacklo_epi8(first, second);
-            let (a, b) = (_mm_shuffle_epi8(low, nibbles), _mm_shuffle_epi8(high, nibbles));
-            let values = _mm256_set_m128i(_mm_unpackhi_epi8(a, b), _mm_unpacklo_epi8(a, b));
-            let magnitudes = _mm256_sign_epi8(values, values);
+        let d = x.scale();
+        for (run, [values, magnitudes]) in x.taken().into_iter().take(B::RUNS).enumerate() {
             for (r, accum) in accum.iter_mut().enumerate() {
-                let y = &ys[r * kb + 2 * i + half];
+                let y = &ys[r * kb + B::RUNS * i + run];
                 let q8 = _mm256_loadu_si256(y.qs.as_ptr().cast());
                 let pairs = _mm256_maddubs_epi16(magnitudes, _mm256_sign_epi8(q8, values));
                 let sum = _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones));
@@ -1212,26 +1420,14 @@ unsafe fn q2_0_some<const R: usize>(
 
 #[cfg(target_feature = "neon")]
 #[inline(always)]
-unsafe fn q2_0_some<const R: usize>(
-    xs: &[BlockQ2_0],
-    ys: &[BlockQ8_0],
-    kb: usize,
-    out: &mut [f32],
-) {
+unsafe fn small_some<B: Small, const R: usize>(xs: &[B], ys: &[BlockQ8_0], kb: usize, out: &mut [f32]) {
     use std::arch::aarch64::*;
-    let low: [i8; 16] = [-1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2, -1, 0, 1, 2];
-    let high: [i8; 16] = [-1, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2];
-    let (low, high) = (vld1q_s8(low.as_ptr()), vld1q_s8(high.as_ptr()));
     let mut accum = [vdupq_n_f32(0.0); R];
     for (i, x) in xs.iter().enumerate() {
-        let d = x.d.to_f32();
-        for half in 0..QK2_0 / QK8_0 {
-            let q = vld1_u8(x.qs.as_ptr().add(8 * half));
-            let nibbles = vzip_u8(vand_u8(q, vdup_n_u8(0x0F)), vshr_n_u8::<4>(q));
-            let nibbles = vcombine_u8(nibbles.0, nibbles.1);
-            let values = vzipq_s8(vqtbl1q_s8(low, nibbles), vqtbl1q_s8(high, nibbles));
+        let d = x.scale();
+        for (run, values) in x.taken().into_iter().take(B::RUNS).enumerate() {
             for (r, accum) in accum.iter_mut().enumerate() {
-                let y = &ys[r * kb + 2 * i + half];
+                let y = &ys[r * kb + B::RUNS * i + run];
                 let sum = vaddq_s32(
                     super::neon::vdotq_s32(values.0, vld1q_s8(y.qs.as_ptr())),
                     super::neon::vdotq_s32(values.1, vld1q_s8(y.qs.as_ptr().add(16))),

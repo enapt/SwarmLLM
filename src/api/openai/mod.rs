@@ -677,6 +677,7 @@ async fn routed(
         if !is_forwarded {
             if let Some(peer) =
                 find_peer_with_model(&state.shared_state, &req.model, req.keep_asked())
+                    .await
                     .map_err(ApiError)?
             {
                 tracing::info!(
@@ -763,6 +764,7 @@ async fn routed(
                 if !is_forwarded {
                     if let Some(peer) =
                         find_peer_with_model(&state.shared_state, &req.model, req.keep_asked())
+                            .await
                             .map_err(ApiError)?
                     {
                         tracing::info!(

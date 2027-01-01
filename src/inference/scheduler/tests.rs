@@ -390,6 +390,7 @@ fn plan_over(
             pooling_type: 0,
             kv_layout: None,
             unbuilt_part: None,
+            turned: false,
             shared_kv_layers,
         },
     );
@@ -547,6 +548,7 @@ fn a_cards_room_is_charged_only_the_weights_the_card_holds() {
                 pooling_type: 0,
                 kv_layout: None,
                 unbuilt_part: None,
+                turned: false,
                 shared_kv_layers: 20,
             },
         );
@@ -5866,6 +5868,7 @@ fn a_peers_room_for_a_prompt_charges_a_windowed_layer_its_window() {
     let unread = crate::inference::split::GgufTensorMeta {
         kv_layout: None,
         unbuilt_part: None,
+        turned: false,
         ..meta.clone()
     };
     assert_eq!(
@@ -5910,6 +5913,7 @@ fn a_prompt_position_is_priced_like_the_worker_charges_it() {
         pooling_type: 0,
         kv_layout: None,
         unbuilt_part: None,
+        turned: false,
         shared_kv_layers: 0,
     };
     // GQA on a card that keeps the half cache: f16 alone → 2 bytes per element.
@@ -9327,6 +9331,7 @@ fn this_nodes_candidate_weighs_a_range_ending_the_model_with_its_head() {
             pooling_type: 0,
             kv_layout: None,
             unbuilt_part: None,
+            turned: false,
             shared_kv_layers: 0,
         },
     );
@@ -11248,6 +11253,7 @@ fn a_prompt_crossing_to_a_segment_is_charged_the_bytes_that_cross() {
             pooling_type: 0,
             kv_layout: None,
             unbuilt_part: None,
+            turned: false,
             shared_kv_layers: 0,
         },
     );
@@ -11321,6 +11327,7 @@ fn a_prompt_crossing_to_a_peer_that_reads_rotated_rows_is_charged_its_narrow_byt
             pooling_type: 0,
             kv_layout: None,
             unbuilt_part: None,
+            turned: false,
             shared_kv_layers: 0,
         },
     );
@@ -11816,6 +11823,7 @@ fn a_peers_count_of_what_fits_is_weighed_in_its_own_unit() {
             pooling_type: 0,
             kv_layout: None,
             unbuilt_part: None,
+            turned: false,
             shared_kv_layers: 0,
         },
     );

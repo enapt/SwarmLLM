@@ -205,6 +205,8 @@ pub(crate) fn bits_per_weight(quant: &str) -> Option<f64> {
         "IQ3_XXS" => 3.06,
         "Q2_K" => 2.63,
         "Q2_0" => 2.25,
+        "PQ2_0" => 2.125,
+        "PTQ1_0" => 1.75,
         "IQ2_M" => 2.7,
         "IQ2_S" => 2.5,
         "IQ2_XS" => 2.31,

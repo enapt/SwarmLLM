@@ -826,11 +826,20 @@ pub mod features {
         /// every computer it is connected to does.
         pub const READS_PACKED: Self = Self(1);
 
+        /// Multiplies weights stored turned, and reads the two formats such uploads
+        /// pack them in (FUTURE_WORK #837, the Ternary Bonsai models). An older
+        /// computer reads the same file without an error and answers nonsense, so a
+        /// request for such a model is never sent to one.
+        pub const TURNED_WEIGHTS: Self = Self(1 << 1);
+
         /// What THIS build implements of the second word.
-        pub const ALL: Self = Self(Self::READS_PACKED.0);
+        pub const ALL: Self = Self(Self::READS_PACKED.0 | Self::TURNED_WEIGHTS.0);
 
         /// Every one by its name, lowest first, as [`NAMED`] is for the first word.
-        pub const NAMED: [(Self, &'static str); 1] = [(Self::READS_PACKED, "READS_PACKED")];
+        pub const NAMED: [(Self, &'static str); 2] = [
+            (Self::READS_PACKED, "READS_PACKED"),
+            (Self::TURNED_WEIGHTS, "TURNED_WEIGHTS"),
+        ];
 
         /// Does this include everything in `needed`?
         pub fn supports(self, needed: Self) -> bool {

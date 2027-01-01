@@ -14,6 +14,7 @@ paths:
   - "src/inference/speculative.rs"
   - "src/inference/quant.rs"
   - "src/inference/grid_tests.rs"
+  - "src/inference/turn_tests.rs"
   - "src/inference/model_arch.rs"
   - "src/model/lora.rs"
   - "src/inference/tensor_util.rs"
@@ -37,7 +38,7 @@ paths:
 
 # Inference kernels, caches and the tokenizer
 
-Heading = rule; read its section first.
+Heading = rule; read its section
 
 ## A context that will not fit is shrunk, not refused
 
@@ -47,25 +48,21 @@ Heading = rule; read its section first.
 
 ## Cross-feature compile checks
 
-After changing a signature `cfg`-gated code calls, run `cargo check --features llama` and `--features flash-attn --all-targets` (`CANDLE_FLASH_ATTN_CHECK_ONLY=1`). Grep for `#[cfg(` before removing what an unused-warning names; never link (`[`…`]`) a `cfg(feature)` item from an ungated doc comment. A card's `SplitModel` is `Send` not `Sync`.
-
-`CANDLE_FLASH_ATTN_BUILD_DIR` (`.flash-attn-build`, outside `target/`) must exist; an empty env var is not unset.
+After changing a signature `cfg`-gated code calls, run `cargo check --features llama` and `--features flash-attn --all-targets` (`CANDLE_FLASH_ATTN_CHECK_ONLY=1`). Grep `#[cfg(` before removing what an unused-warning names. A card's `SplitModel` is `Send` not `Sync`. `CANDLE_FLASH_ATTN_BUILD_DIR` (outside `target/`) must exist.
 
 → `docs/invariants/inference.md` § "Cross-feature compile checks"
 
 ## Decode was bound by launches; a captured dense step is bound by the weight read
 
-Judge a fusion by launch count (`SWARMLLM_COUNT_KERNELS=1`, never in a benchmark).
-
-- A product's input is written as Q8_1 by the kernel that makes it (norms, SiLU·up; `residual_norm::q8_rows`, forgotten at every graph cut); a boundary's sum is added in place.
+- A product's input is written as Q8_1 by the kernel that makes it (norms, SiLU·up; `residual_norm::q8_rows`, forgotten at every graph cut).
 - **`CudaDevice::alloc_fully_overwritten`** only where the next kernel assigns it all; **`QMatMul::forward_shared`** for projections sharing one activation, joined at load (`layers::merge_projections_sharing_an_input`), read as one (`loader::read_as_one`) — on a card its shares are VIEWS (`fast_math::RowView`): `.contiguous()` before an op that needs it; **`layers::value_for_matmul`**: never `.contiguous()` a KV view before a matmul.
-- ONE CUDA stream per device (`SWARMLLM_CUDA_OWN_STREAM`; guard `the_vendored_attention_kernels_launch_on_the_devices_stream`). A card test takes `cuda_graph::card_to_itself()` first.
+- ONE CUDA stream per device (guard `the_vendored_attention_kernels_launch_on_the_devices_stream`). A card test takes `cuda_graph::card_to_itself()` first.
 
 → `docs/DIAGNOSTICS.md` § "Where a decode token actually goes"; `docs/invariants/inference.md` § "A decode token is bound by GPU submission COUNT", § "Q|K|V and gate|up are ONE weight"
 
 ## A card between a split's forwards keeps its clocks (#487)
 
-**`inference::clock_hold::ClockHold`** runs one `PIECE` every `PERIOD` on the device's stream, only in the worker's idle branch, at most one queued. `clock_hold::starts_a_hold` is the one match for what starts it. Off: `SWARMLLM_CARD_CLOCK_HOLD=0`.
+**`inference::clock_hold::ClockHold`** runs one `PIECE` every `PERIOD` on the device's stream, only in the worker's idle branch, at most one queued (`clock_hold::starts_a_hold`; off: `SWARMLLM_CARD_CLOCK_HOLD=0`).
 
 A reply with tools offered (`AfterTheReply::for_tools`, REQUIRED by `ModelProcessPool::generate`) and the owner typing (`ModelProcessPool::expect_a_prompt`, #699) hold `turn_hold_for` from the worker's next idle turn (`Hold::Turn`); never on battery (`on_mains_power`). A/B `SWARMLLM_CARD_TURN_HOLD_MS=0`.
 
@@ -81,9 +78,11 @@ A head is read in two goes for a caller that names its best: `SplitModel::readin
 
 ## Weights of three bits and less are one product; a card kernel is loaded alone (#404)
 
-**`grid_quants::Grid::run`** is all a table format adds: from the table into a register, never through memory. The owner's step of such weights may use every core (`SplitModel::a_step_may_use_every_core`). **`cuda_backend::ptx_parts`**: a card's first launch compiles ONE kernel, not its module (guard `every_card_kernel_loads_alone`; A/B `…_CARD_KERNELS=whole`).
+**`grid_quants::Grid::run`** is all a table format adds: table to register, never through memory. The owner's step of them may use every core (`SplitModel::a_step_may_use_every_core`). **`cuda_backend::ptx_parts`**: a card's first launch compiles ONE kernel, not its module (guard `every_card_kernel_loads_alone`; A/B `…_CARD_KERNELS=whole`).
 
-→ `docs/invariants/inference.md` § "The formats of three bits and less", § "A card kernel is compiled alone"
+**A weight stored turned answers as the weight it was** (`quantized::turn`, Ternary Bonsai, #837): the turn is the `QTensor`'s, never a family's code; nobody reads its bytes (`data()` errs), an unknown header is refused; only peers with `TURNED_WEIGHTS` are asked (`request_scope`).
+
+→ `docs/invariants/inference.md` § "The formats of three bits and less", § "Weights stored turned", § "A card kernel is compiled alone"
 
 ## Several rows on a card go to llama.cpp's int8 tensor-core MMQ (#325)
 

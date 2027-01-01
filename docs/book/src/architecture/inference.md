@@ -163,8 +163,10 @@ card; the card runs experts stored as Q2_K-Q6_K, Q8_0, Q4_0, Q4_1, Q5_0,
 Q5_1, IQ4_NL or IQ4_XS.
 Every `IQ*` quantization runs, on a card and on the processor, and so do Q2_0
 and NVIDIA's NVFP4. Below three bits a weight a model loses quality, so
-SwarmLLM does not pick such a file for you while another model can answer. The ternary types (TQ1_0, TQ2_0) and
-Q1_0 cannot be read and are refused, by name, before anything is downloaded.
+SwarmLLM does not pick such a file for you while another model can answer. The exception is a model trained to
+live in so little room: the Ternary Bonsai models (every weight is -1, 0 or 1) run from all three of their own
+file types, Q2_0, PQ2_0 and PTQ1_0, and a 27B of theirs is a 6 GB file. The types TQ1_0, TQ2_0 and Q1_0 cannot be
+read and are refused, by name, before anything is downloaded.
 
 A large model often comes as several files (`…-00001-of-00003.gguf`), in a
 folder of its repository. Pick it like any other: the model browser lists it

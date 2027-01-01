@@ -1819,6 +1819,7 @@ mod tests {
                     pooling_type: pooling,
                     kv_layout: None,
                     unbuilt_part: None,
+                    turned: false,
                     shared_kv_layers: 0,
                 },
             );

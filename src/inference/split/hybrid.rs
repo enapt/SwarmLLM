@@ -980,6 +980,7 @@ mod tests {
                         ggml_dtype,
                         shape,
                         offset: 0,
+                        stored: Default::default(),
                     };
                     (name.to_string(), info)
                 })
@@ -1344,6 +1345,7 @@ mod tests {
                             ggml_dtype: candle_core::quantized::GgmlDType::F32,
                             shape: candle_core::Shape::from(1usize),
                             offset: 0,
+                            stored: Default::default(),
                         },
                     )
                 })

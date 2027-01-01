@@ -5994,6 +5994,7 @@ mod tests {
                 pooling_type: 0,
                 kv_layout: None,
                 unbuilt_part: None,
+                turned: false,
                 shared_kv_layers: 0,
             },
         );
@@ -6946,6 +6947,7 @@ mod tests {
                 pooling_type: 0,
                 kv_layout: None,
                 unbuilt_part: None,
+                turned: false,
                 shared_kv_layers: 0,
             },
         );

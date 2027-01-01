@@ -13,8 +13,9 @@ use std::path::Path;
 use crate::inference::residual_norm::RmsNorm;
 use crate::inference::residual_streams::LayerInput;
 use candle_core::quantized::gguf_file;
+use candle_core::quantized::turn::Turn;
 use candle_core::quantized::QTensor;
-use candle_core::Device;
+use candle_core::{Device, Result as CandleResult};
 use candle_nn::Embedding;
 
 use crate::error::SwarmError;
@@ -1013,6 +1014,17 @@ fn read_as_one<R: std::io::Read + std::io::Seek>(
         spans.push((ct.tensor_data_offset + info.offset, bytes as u64));
         rows.push(r);
     }
+    // Turned alike, or not at all: one product turns one input. Else each is read by itself.
+    let turns = infos.iter().map(|i| i.turn());
+    let turns = turns.collect::<CandleResult<Vec<_>>>();
+    let turns = turns.map_err(|e| SwarmError::Internal(format!("{}: {e}", names.join("|"))))?;
+    let alike = |t: &Option<&std::sync::Arc<Turn>>| match (t, &turns[0]) {
+        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    if !turns.iter().all(alike) {
+        return Ok(None);
+    }
     let total = rows.iter().try_fold(0usize, |sum, r| sum.checked_add(*r));
     let Some(total) = total.filter(|t| t.checked_mul(cols).is_some()) else {
         return Ok(None);
@@ -1029,6 +1041,7 @@ fn read_as_one<R: std::io::Read + std::io::Seek>(
         vec![total, cols],
         device,
     )
+    .and_then(|weight| weight.turned_by(turns[0]))
     .map_err(|e| SwarmError::Internal(format!("Failed to load {} as one: {e}", names.join("|"))))?;
     let fused = QMatMul::make_fused(weight).map_err(SwarmError::internal)?;
     let mut offset = 0;

@@ -4790,7 +4790,9 @@ mod tests {
             "cdcdcdcdcdcdcdcd  v0.3.340-alpha  direct, by us (pex)  lacks SAMPLING_EXTRAS, PEX_CIRCUITS"
         );
         assert!(line(Some((all, more))).ends_with("lacks nothing this build has"));
-        assert!(line(Some((all, Default::default()))).ends_with("lacks READS_PACKED"));
+        assert!(
+            line(Some((all, Default::default()))).ends_with("lacks READS_PACKED, TURNED_WEIGHTS")
+        );
         assert!(line(None).ends_with("no capability heard yet"));
 
         links.down(&vm, libp2p::swarm::ConnectionId::new_unchecked(1));

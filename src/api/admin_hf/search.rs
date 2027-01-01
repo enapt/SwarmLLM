@@ -402,13 +402,17 @@ fn infer_task_tags_from_repo_name(repo_id: &str) -> Vec<String> {
 /// The file of a repo the search recommends: Q4_K_M, else the smallest Q4,
 /// else the first — of the files this node could host only
 /// (`huggingface::cannot_host`), and one of one to three bits only where there
-/// is nothing else, the largest then (`huggingface::is_a_last_resort`). The fallback took the first file whatever it
+/// is nothing else, the largest then (`huggingface::is_a_last_resort`), or of one set
+/// of weights packed in several ways the tightest (`huggingface::ternary_pick`). The fallback took the first file whatever it
 /// was, and a tester was recommended an IQ2_XS in a repository folder that no
 /// node could take (field report 2026-11-03). `None`: no file can be hosted.
 fn recommended_file(
     files: &[crate::model::huggingface::HfModelResult],
 ) -> Option<&crate::model::huggingface::HfModelResult> {
-    use crate::model::huggingface::{cannot_host, extract_quant_tag, is_a_last_resort};
+    use crate::model::huggingface::{
+        cannot_host, extract_quant_tag, is_a_last_resort, ternary_pick,
+    };
+    let ternary = ternary_pick(files.iter().map(|f| f.filename.as_str()));
     let hostable = || files.iter().filter(|f| cannot_host(&f.filename).is_none());
     let tag = |f: &crate::model::huggingface::HfModelResult| extract_quant_tag(&f.filename);
     hostable()
@@ -420,6 +424,7 @@ fn recommended_file(
         })
         // IQ4_XS and IQ4_NL are a Q4's size and quality, read everywhere (#404).
         .or_else(|| hostable().find(|f| tag(f).is_some_and(|q| q.starts_with("IQ4"))))
+        .or_else(|| hostable().find(|f| Some(f.filename.as_str()) == ternary))
         .or_else(|| hostable().find(|f| !tag(f).is_some_and(|q| is_a_last_resort(&q))))
         .or_else(|| hostable().max_by_key(|f| f.size_bytes))
 }
@@ -579,6 +584,17 @@ mod tests {
             .as_deref(),
             Some("Q4_K_M/m-Q4_K_M.gguf"),
             "a folder, and several files, are hostable since #404"
+        );
+        assert_eq!(
+            pick(&[
+                ("m-Q2_0.gguf", 77),
+                ("m-PQ2_0-mtp.gguf", 75),
+                ("m-PTQ1_0.gguf", 60),
+                ("m-PTQ1_0-mtp.gguf", 62),
+            ])
+            .as_deref(),
+            Some("m-PTQ1_0-mtp.gguf"),
+            "one set of weights packed three ways: the tightest, with its guess head"
         );
         assert_eq!(
             pick(&[

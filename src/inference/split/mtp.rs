@@ -21,11 +21,10 @@
 //! check, then drops the rejected rows), so no row is computed to be thrown
 //! away, and the first draft step rides on the same forward.
 
-use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use candle_core::quantized::{QStorage, QTensor};
+use candle_core::quantized::QTensor;
 use candle_core::{DType, Device, IndexOp, Tensor, D};
 use candle_nn::Module;
 
@@ -726,10 +725,9 @@ pub(crate) fn head_rows(output: &QMatMul, rows: HeadRows<'_>) -> Result<QMatMul,
     let q = output
         .quantized_weight()
         .ok_or_else(|| fail("the output head is not quantized".into()))?;
-    let (vocab, row_bytes) =
+    let (vocab, _) =
         rows_and_row_bytes(q).ok_or_else(|| fail(format!("an output head of {:?}", q.shape())))?;
-    let cols = q.shape().dims()[1];
-    // Row by row in the file's layout (`QTensor::rows_bytes`): a processor head
+    // Row by row in the file's layout (`QTensor::rows_on`): a processor head
     // repacked four rows at a time (#559) is never copied out whole for a few words.
     let picked: Vec<usize> = match rows {
         HeadRows::First(n) if n > vocab => return Err(fail(format!("{n} rows of {vocab}"))),
@@ -739,14 +737,10 @@ pub(crate) fn head_rows(output: &QMatMul, rows: HeadRows<'_>) -> Result<QMatMul,
             None => ids.iter().map(|&id| id as usize).collect(),
         },
     };
-    let n = picked.len();
-    if n == 0 {
+    if picked.is_empty() {
         return Err(fail("no rows".into()));
     }
-    let bytes = q.rows_bytes(&picked).map_err(|e| fail(e.to_string()))?;
-    debug_assert_eq!(bytes.len(), n * row_bytes);
-    QStorage::from_data(Cow::Owned(bytes), &q.device(), q.dtype())
-        .and_then(|storage| QTensor::new(storage, (n, cols)))
+    q.rows_on(&picked, &q.device())
         .and_then(QMatMul::from_qtensor)
         .map_err(|e| fail(e.to_string()))
 }
@@ -1672,6 +1666,7 @@ mod tests {
             ggml_dtype: GgmlDType::Q8_0,
             shape: q.shape().clone(),
             offset: 0,
+            stored: Default::default(),
         };
         let head = QMatMul::from_qtensor(q)?;
         let kept = hot_rows_for(Some(&head), false).expect("hot rows of a wide head");
@@ -1682,6 +1677,7 @@ mod tests {
             ggml_dtype: GgmlDType::Q8_0,
             shape: candle_core::Shape::from((rows, 64)),
             offset: 0,
+            stored: Default::default(),
         };
         assert_eq!(hot_rows_bytes_of(&narrow), 0);
         Ok(())

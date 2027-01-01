@@ -136,6 +136,8 @@ pub fn qtensor_over(
         GgmlDType::Iq1S => view::<grid_quants::BlockIq1S>(owner, offset, bytes, dims),
         GgmlDType::Iq1M => view::<grid_quants::BlockIq1M>(owner, offset, bytes, dims),
         GgmlDType::Q2_0 => view::<grid_quants::BlockQ2_0>(owner, offset, bytes, dims),
+        GgmlDType::Pq2_0 => view::<grid_quants::BlockPq2_0>(owner, offset, bytes, dims),
+        GgmlDType::Ptq1_0 => view::<grid_quants::BlockPtq1_0>(owner, offset, bytes, dims),
         _ => crate::bail!("host view: {dtype:?} is not a quantized block type"),
     }
 }

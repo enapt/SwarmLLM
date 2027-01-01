@@ -20,7 +20,7 @@
 use super::block_drafter::BlockDrafter;
 use super::SplitModel;
 use crate::error::SwarmError;
-use candle_core::quantized::{gguf_file, GgmlDType, QStorage, QTensor};
+use candle_core::quantized::{gguf_file, turn::Turn, GgmlDType, QStorage, QTensor};
 use candle_core::{Device, Tensor};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -66,6 +66,8 @@ pub(crate) struct TokenTable {
     rows: usize,
     width: usize,
     row_bytes: usize,
+    /// How its rows are stored turned, where the model's header says so.
+    turn: Option<std::sync::Arc<Turn>>,
 }
 
 impl TokenTable {
@@ -78,6 +80,7 @@ impl TokenTable {
             .ok_or_else(|| format!("the model's header names no {TOKEN_TABLE_TENSOR}"))?;
         let (rows, width) = info.shape.dims2().map_err(|e| e.to_string())?;
         let dtype = info.ggml_dtype;
+        let turn = info.turn().map_err(|e| e.to_string())?.cloned();
         let block = dtype.block_size();
         if rows == 0 || width == 0 || block == 0 || !width.is_multiple_of(block) {
             return Err(format!("{rows} rows of {width} {dtype:?} values"));
@@ -100,6 +103,7 @@ impl TokenTable {
             rows,
             width,
             row_bytes,
+            turn,
         })
     }
 
@@ -136,6 +140,7 @@ impl TokenTable {
         }
         QStorage::from_data(std::borrow::Cow::Owned(bytes), &Device::Cpu, self.dtype)
             .and_then(|data| QTensor::new(data, (ids.len(), self.width)))
+            .and_then(|rows| rows.turned_by(self.turn.as_ref()))
             .and_then(|rows| rows.dequantize(&Device::Cpu))
             .and_then(|rows| rows.unsqueeze(0))
             .map_err(|e| fail(e.to_string()))

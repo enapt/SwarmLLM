@@ -2,6 +2,7 @@
 //!
 //! Spec: https://github.com/ggml-org/ggml/blob/master/docs/gguf.md  
 
+use super::turn::{Stored, Turn, Turns};
 use super::{GgmlDType, QTensor};
 use crate::{Context, Device, Result};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
@@ -52,6 +53,9 @@ pub struct TensorInfo {
     pub ggml_dtype: GgmlDType,
     pub shape: crate::Shape,
     pub offset: u64,
+    /// SwarmLLM patch: turned, where the header says so ([`super::turn`]). Whoever reads the
+    /// bytes by itself has to hand it on ([`Self::turn`], `QTensor::turned_by`).
+    pub stored: Stored,
 }
 
 /// SwarmLLM patch (#424 step 3): `SWARMLLM_LOAD_READ=fresh` reads every tensor
@@ -93,6 +97,16 @@ fn is_a_products_weight(name: &str) -> bool {
 }
 
 impl TensorInfo {
+    /// SwarmLLM patch: how the tensor is stored turned (`None`: it is not), an error where this
+    /// build does not read it so.
+    pub fn turn(&self) -> Result<Option<&std::sync::Arc<Turn>>> {
+        match &self.stored {
+            Stored::Plain => Ok(None),
+            Stored::Turned(turn) => Ok(Some(turn)),
+            Stored::Unreadable(why) => crate::bail!("{why}"),
+        }
+    }
+
     pub fn read<R: std::io::Seek + std::io::Read>(
         &self,
         reader: &mut R,
@@ -109,6 +123,7 @@ impl TensorInfo {
         device: &Device,
         for_products: bool,
     ) -> Result<QTensor> {
+        let turn = self.turn()?;
         let tensor_elems = self.shape.elem_count();
         let block_size = self.ggml_dtype.block_size();
         if !tensor_elems.is_multiple_of(block_size) {
@@ -127,7 +142,8 @@ impl TensorInfo {
                 super::ggml_file::products_weight_read(self.ggml_dtype, reader, dims, device)
             } else {
                 super::ggml_file::qtensor_read(self.ggml_dtype, reader, dims, device)
-            };
+            }?
+            .turned_by(turn);
         }
         let mut raw_data = vec![0u8; size_in_bytes];
         reader.read_exact(&mut raw_data)?;
@@ -136,7 +152,8 @@ impl TensorInfo {
             &raw_data,
             self.shape.dims().to_vec(),
             device,
-        )
+        )?
+        .turned_by(turn)
     }
 }
 
@@ -553,8 +570,27 @@ impl Content {
                     shape: crate::Shape::from(dimensions),
                     offset,
                     ggml_dtype,
+                    stored: Stored::Plain,
                 },
             );
+        }
+        // SwarmLLM patch: the tensors the header says are stored turned. What of it is not read
+        // here is said by the tensor that is asked for, so a header can still be looked at.
+        match Turns::read(&metadata) {
+            Ok(None) => {}
+            Ok(Some(mut turns)) => {
+                for (name, info) in tensor_infos.iter_mut() {
+                    info.stored = turns
+                        .stored(name, &info.shape)
+                        .unwrap_or_else(|e| Stored::Unreadable(e.to_string().into()));
+                }
+            }
+            Err(e) => {
+                let why: std::sync::Arc<str> = e.to_string().into();
+                for info in tensor_infos.values_mut() {
+                    info.stored = Stored::Unreadable(why.clone());
+                }
+            }
         }
         let position = reader.stream_position()?;
         let alignment = match metadata.get("general.alignment") {
@@ -610,7 +646,9 @@ impl Content {
             return info.read_as(reader, self.tensor_data_offset, device, true);
         }
         reader.seek(std::io::SeekFrom::Start(self.tensor_data_offset + info.offset))?;
-        super::ggml_file::output_head_read(info.ggml_dtype, reader, info.shape.dims().to_vec(), device)
+        let turn = info.turn()?;
+        super::ggml_file::output_head_read(info.ggml_dtype, reader, info.shape.dims().to_vec(), device)?
+            .turned_by(turn)
     }
 }
 
@@ -626,6 +664,10 @@ pub fn write<W: std::io::Seek + std::io::Write>(
     metadata: &[(&str, &Value)],
     tensors: &[(&str, &QTensor)],
 ) -> Result<()> {
+    // SwarmLLM patch: a turned tensor's bytes mean nothing without what says so.
+    if let Some((name, _)) = tensors.iter().find(|(_, t)| t.turn().is_some()) {
+        crate::bail!("{name} is stored turned, which is not written")
+    }
     w.write_u32::<LittleEndian>(0x46554747)?;
     w.write_u32::<LittleEndian>(2)?; // version 2.
     w.write_u64::<LittleEndian>(tensors.len() as u64)?;

@@ -153,6 +153,14 @@ impl QMetalStorage {
                 let vec: Vec<crate::quantized::BlockQ2_0> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockQ2_0::to_float(&vec, &mut out);
             }
+            GgmlDType::Pq2_0 => {
+                let vec: Vec<crate::quantized::BlockPq2_0> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockPq2_0::to_float(&vec, &mut out);
+            }
+            GgmlDType::Ptq1_0 => {
+                let vec: Vec<crate::quantized::BlockPtq1_0> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockPtq1_0::to_float(&vec, &mut out);
+            }
         }
 
         let buffer = self.device.new_buffer_with_data(&out)?;
@@ -435,6 +443,8 @@ fn has_metal_kernel(dtype: GgmlDType) -> bool {
             | GgmlDType::Iq1S
             | GgmlDType::Iq1M
             | GgmlDType::Q2_0
+            | GgmlDType::Pq2_0
+            | GgmlDType::Ptq1_0
     )
 }
 
@@ -476,7 +486,9 @@ impl From<GgmlDType> for candle_metal_kernels::GgmlDType {
             | GgmlDType::Iq3S
             | GgmlDType::Iq1S
             | GgmlDType::Iq1M
-            | GgmlDType::Q2_0 => {
+            | GgmlDType::Q2_0
+            | GgmlDType::Pq2_0
+            | GgmlDType::Ptq1_0 => {
                 unreachable!("{value:?} is refused before a Metal kernel is chosen")
             }
         }

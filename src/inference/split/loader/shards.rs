@@ -545,6 +545,7 @@ fn drafter_head_info(
         ggml_dtype: info.ggml_dtype,
         shape: info.shape.clone(),
         offset: info.offset,
+        stored: info.stored.clone(),
     })
 }
 

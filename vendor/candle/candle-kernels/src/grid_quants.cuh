@@ -1,5 +1,6 @@
 // SwarmLLM patch: llama.cpp's low-bit formats (FUTURE_WORK #404) on a card —
-// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M and Q2_0: their blocks,
+// IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ1_S, IQ1_M and Q2_0, and the Ternary
+// Bonsai uploads' PQ2_0 and PTQ1_0 (`grid_quants.rs`): their blocks,
 // their products with a Q8_1 activation, and eight values of a block read back.
 // One header for `quantized.cu` and `moe/gguf.cuh`, included where both have
 // `block_q8_1`, `get_int_b2`, `get_int_b4` and `ggml_cuda_dp4a`.
@@ -76,6 +77,22 @@ typedef struct {
     uint8_t qs[QK2_0 / 4];      // 2 bits a value: -1, 0, 1, 2
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == 18, "wrong q2_0 block size/padding");
+
+#define QK_TERNARY 128
+#define QI_PQ2_0 (QK_TERNARY / 32)
+typedef struct {
+    half    d;
+    uint8_t qs[QK_TERNARY / 4]; // as Q2_0's
+} block_pq2_0;
+static_assert(sizeof(block_pq2_0) == 34, "wrong pq2_0 block size/padding");
+
+#define QI_PTQ1_0 (QK_TERNARY / 32)
+typedef struct {
+    uint8_t qs[24];             // five values a byte: 16*n + m in byte m, then 80 + 8*n + m
+    uint8_t qh[2];              // four a byte: 120 + 2*n + m
+    half    d;
+} block_ptq1_0;
+static_assert(sizeof(block_ptq1_0) == 28, "wrong ptq1_0 block size/padding");
 
 // An IQ1 row is shifted by this much, up or down.
 #define IQ1_SHIFT 0.125f
@@ -314,6 +331,83 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     return __half2float(bq2->d) * __low2float(bq8->ds) * sumi;
 }
 
+// `iqs` is 0 to 3 (QI 4, VDR 1): a quarter of the block, as Q2_0's half.
+#define VDR_PQ2_0_Q8_1_MMVQ 1
+
+static __device__ __forceinline__ float vec_dot_pq2_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & iqs) {
+
+    const block_pq2_0 * bq2 = (const block_pq2_0 *) vbq;
+    const block_q8_1 * bq8 = bq8_1 + iqs;
+    const uint16_t * qs = (const uint16_t *) bq2->qs + 4*iqs;
+
+    int sumi = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t q = qs[j];
+        const uint32_t even = __byte_perm(0x020100FF, 0x020100FF, q >> 0);
+        const uint32_t odd  = __byte_perm(0x020100FF, 0x020100FF, q >> 2);
+        sumi = ggml_cuda_dp4a(get_int_b4(bq8->qs, 2*j + 0), __byte_perm(even, odd, 0x5140), sumi);
+        sumi = ggml_cuda_dp4a(get_int_b4(bq8->qs, 2*j + 1), __byte_perm(even, odd, 0x7362), sumi);
+    }
+
+    return __half2float(bq2->d) * __low2float(bq8->ds) * sumi;
+}
+
+// The next value of four bytes, 0 to 2 each, and what is left of them: a byte times 3
+// carries its value out on top. The bytes are kept two a word, so that none carries
+// into its neighbour (the PrismML fork's `ptq1_0_trit_step`).
+static __device__ __forceinline__ uint32_t next_trits(uint32_t & low, uint32_t & high) {
+    const uint32_t a = low * 3;
+    const uint32_t b = high * 3;
+    low  = a & 0x00FF00FF;
+    high = b & 0x00FF00FF;
+    return __byte_perm(a, b, 0x7531);
+}
+
+// A whole block against its four activation blocks (`iqs` is always 0: QI 4, VDR 4).
+// The values are taken 0 to 2 and the activations' own sum off once.
+#define VDR_PTQ1_0_Q8_1_MMVQ 4
+
+static __device__ __forceinline__ float vec_dot_ptq1_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8, const int & iqs) {
+
+    const block_ptq1_0 * bq = (const block_ptq1_0 *) vbq;
+    int sums[4] = {0, 0, 0, 0};
+#pragma unroll
+    for (int w = 0; w < 32; ++w) {
+        sums[w/8] = ggml_cuda_dp4a(get_int_b4(bq8[w/8].qs, w%8), (int) 0xFFFFFFFF, sums[w/8]);
+    }
+    // Four values of the block are word `w` of its 32.
+#pragma unroll
+    for (int g = 0; g < 6; ++g) {
+        const uint32_t packed = get_int_b4(bq->qs, g);
+        uint32_t low  = __byte_perm(packed, 0, 0x4140);
+        uint32_t high = __byte_perm(packed, 0, 0x4342);
+#pragma unroll
+        for (int n = 0; n < 5; ++n) {
+            const int w = g < 4 ? 4*n + g : 20 + 2*n + (g - 4);
+            sums[w/8] = ggml_cuda_dp4a(get_int_b4(bq8[w/8].qs, w%8), next_trits(low, high), sums[w/8]);
+        }
+    }
+    uint32_t four = (uint32_t) bq->qh[0] | ((uint32_t) bq->qh[1] << 16);
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const uint32_t a = four * 3;
+        four = a & 0x00FF00FF;
+        const uint32_t b = four * 3;
+        four = b & 0x00FF00FF;
+        sums[3] = ggml_cuda_dp4a(get_int_b4(bq8[3].qs, 6 + n), __byte_perm(a, b, 0x7531), sums[3]);
+    }
+
+    float sumf = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        sumf += __low2float(bq8[k].ds) * sums[k];
+    }
+    return __half2float(bq->d) * sumf;
+}
+
 // Group `g` of a block, its eight values: what a whole-number table row says
 // times its scale, in the processor's order of products (`grid_quants.rs`
 // `to_float`), so that both read the same bits.
@@ -388,5 +482,28 @@ static __device__ __forceinline__ void grid_values(const block_q2_0 * b, const i
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         out[j] = (((b->qs[2*g + j/4] >> (2*(j%4))) & 0x03) - 1) * d;
+    }
+}
+
+static __device__ __forceinline__ void grid_values(const block_pq2_0 * b, const int g, float * out) {
+    const float d = __half2float(b->d);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        out[j] = (((b->qs[2*g + j/4] >> (2*(j%4))) & 0x03) - 1) * d;
+    }
+}
+
+static __device__ __forceinline__ void grid_values(const block_ptq1_0 * b, const int g, float * out) {
+    const float d = __half2float(b->d);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = 8*g + j;
+        const int n = i < 80 ? i/16 : i < 120 ? (i - 80)/8 : (i - 120)/2;
+        uint32_t q = i < 80 ? b->qs[i%16] : i < 120 ? b->qs[16 + i%8] : b->qh[i%2];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            q = k < n ? (q*3) & 0xFF : q;
+        }
+        out[j] = ((int) ((q*3) >> 8) - 1) * d;
     }
 }

@@ -32,6 +32,27 @@ pub(super) fn cold_start_slot<'a>(
     slots.try_acquire().map_err(|_| state.no_route_error(model))
 }
 
+/// [`pool_device_with_model`], the model's header fetched first where there is such a device
+/// and none is here: it says which computers can read the model's weights
+/// (`pool::scope::surely_reads_its_weights`, FUTURE_WORK #837).
+pub(super) async fn find_peer_with_model(
+    shared: &std::sync::Arc<crate::daemon::SharedState>,
+    model: &str,
+    asked: crate::types::KeepAsked,
+) -> Result<Option<PeerTarget>, crate::error::SwarmError> {
+    let model_id = ModelId(model.to_string());
+    if shared.gguf_meta_for(&model_id).is_none() {
+        let any = |_: &crate::types::PeerInfo| true;
+        if pool_device_with_model(shared, &model_id, asked, any)?.is_none() {
+            return Ok(None);
+        }
+        shared.model_header_here(&model_id).await;
+    }
+    pool_device_with_model(shared, &model_id, asked, |peer| {
+        crate::pool::scope::surely_reads_its_weights(shared, &model_id, peer)
+    })
+}
+
 /// Find a peer that hosts shards for this model and return how to reach it.
 /// This is a fallback for when not all layers are covered network-wide — the
 /// peer may be able to handle the request directly or assemble its own pipeline.
@@ -41,17 +62,17 @@ pub(super) fn cold_start_slot<'a>(
 /// peer renders the prompt from its text, and this node — which does not know
 /// the model — has no other way to serve it, so the caller hears the setting's
 /// refusal, not a "no model loaded" after the cold-start wait (#316's review).
-pub(super) fn find_peer_with_model(
+fn pool_device_with_model(
     shared: &crate::daemon::SharedState,
-    model: &str,
+    model_id: &ModelId,
     asked: crate::types::KeepAsked,
+    reads_it: impl Fn(&crate::types::PeerInfo) -> bool,
 ) -> Result<Option<PeerTarget>, crate::error::SwarmError> {
-    let model_id = ModelId(model.to_string());
     // The request's scope (#251) — a model kept on this computer, or a request
     // whose caller asked to keep it here, is never forwarded, and private mode
     // bounds the rest. Asked beside the pool check below, never instead of it:
     // no restriction is not trust.
-    let scope = crate::pool::scope::request_scope(shared, &model_id, asked);
+    let scope = crate::pool::scope::request_scope(shared, model_id, asked);
     for entry in shared.peer_registry.iter() {
         if scope.as_ref().is_some_and(|s| !s.contains(entry.key())) {
             continue;
@@ -83,25 +104,25 @@ pub(super) fn find_peer_with_model(
             continue;
         }
         let peer = entry.value();
-        if peer.capability.is_some() {
+        if peer.capability.is_some() && reads_it(peer) {
             // Its parts as its parts lists recorded (#91 (2j)) — the
             // capability carries none.
-            let has_model = shared.model_registry.holds_part_of(entry.key(), &model_id);
+            let has_model = shared.model_registry.holds_part_of(entry.key(), model_id);
             if has_model {
                 if let Some(url) = peer_http_url(peer, Reach::now(shared)) {
                     // No route override applies yet (the router records one),
                     // and the automatic default needs this node to hold the
                     // model, which it does not here: the model form is exact.
-                    let start_here = shared.encrypted_pipeline_for(&model_id);
+                    let start_here = shared.encrypted_pipeline_for(model_id);
                     if let Some(refusal) =
-                        shared.privacy_refuses_a_whole_hand_off(&model_id, start_here)
+                        shared.privacy_refuses_a_whole_hand_off(model_id, start_here)
                     {
                         return Err(refusal);
                     }
                     let load = crate::inference::pipeline::LoadAllowance::for_peer(
                         shared,
                         entry.key(),
-                        &model_id,
+                        model_id,
                     );
                     return Ok(Some(PeerTarget { url, load }));
                 }
@@ -1075,6 +1096,7 @@ mod tests {
                 pooling_type: 0,
                 kv_layout: None,
                 unbuilt_part: None,
+                turned: false,
                 shared_kv_layers: 0,
             },
         );
@@ -1225,6 +1247,43 @@ mod tests {
         state
     }
 
+    /// What a header says of `model`'s weights, held here.
+    fn with_a_header(state: &crate::daemon::SharedState, model: &str, turned: bool) {
+        let meta = serde_json::json!({
+            "tensors": {}, "tensor_data_offset": 0, "model_name": null, "head_count": 1,
+            "head_count_kv": 1, "block_count": 1, "embedding_length": 1, "rope_dim": 1,
+            "rope_freq_base": 1.0, "rms_norm_eps": 1e-6, "turned": turned,
+        });
+        let meta = serde_json::from_value(meta).unwrap();
+        state.gguf_meta.insert(ModelId(model.into()), meta);
+    }
+
+    /// A pool's device on a release that does not know turned weights would answer a model
+    /// stored so with nonsense and no error (#837): it is forwarded to only where a header
+    /// held here says the weights are plain. Fails with the check taken out.
+    #[tokio::test]
+    async fn the_http_forward_asks_a_device_that_reads_the_models_weights() {
+        let model = "m";
+        let chosen = |turned: Option<bool>, reads: bool| async move {
+            let state = pool_member_hosting(crate::config::Config::default(), model).await;
+            if let Some(turned) = turned {
+                with_a_header(&state, model, turned);
+            }
+            if reads {
+                for mut peer in state.peer_registry.iter_mut() {
+                    let said = peer.capability.as_mut().unwrap();
+                    said.features_more = swarmllm_types::features::More::ALL;
+                }
+            }
+            let found = find_peer_with_model(&state, model, crate::types::KeepAsked::Unasked);
+            found.await.unwrap().is_some()
+        };
+        assert!(chosen(Some(false), false).await, "plain weights");
+        assert!(!chosen(Some(true), false).await, "turned ones");
+        assert!(!chosen(None, false).await, "nobody can say");
+        assert!(chosen(Some(true), true).await && chosen(None, true).await);
+    }
+
     /// #316's review: the HTTP forward to a pool member hands the peer the
     /// request WHOLE, and the peer renders the prompt from its text — so it
     /// asks the privacy question the libp2p hand-off asks, which it never
@@ -1239,7 +1298,8 @@ mod tests {
             config.inference.local_embedding_privacy = embedding;
             config.inference.encrypted_pipeline = start_here;
             let state = pool_member_hosting(config, model).await;
-            find_peer_with_model(&state, model, crate::types::KeepAsked::Unasked)
+            with_a_header(&state, model, false);
+            find_peer_with_model(&state, model, crate::types::KeepAsked::Unasked).await
         };
 
         let open = pick(false, false).await;

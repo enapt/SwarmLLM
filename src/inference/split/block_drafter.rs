@@ -478,7 +478,6 @@ fn dynamic_conv(
 /// and read a row at a time.
 struct Codebook {
     table: candle_core::quantized::QTensor,
-    rank: usize,
     words: usize,
 }
 
@@ -501,7 +500,7 @@ impl Codebook {
                 table.dtype()
             ));
         }
-        Ok(Self { table, rank, words })
+        Ok(Self { table, words })
     }
 
     /// The row of `word`, as f32.
@@ -513,25 +512,14 @@ impl Codebook {
                 self.words
             )));
         }
-        let dtype = self.table.dtype();
-        // The one row, in the file's layout (`QTensor::rows_bytes`): never the
-        // whole table copied out for one word (#559).
-        let bytes = self
+        // The one row (`QTensor::rows_on`): never the whole table copied out for
+        // one word (#559).
+        let row = self
             .table
-            .rows_bytes(&[word])
+            .rows_on(&[word], &Device::Cpu)
+            .and_then(|t| t.dequantize(&Device::Cpu))
+            .and_then(|t| t.flatten_all()?.to_vec1::<f32>())
             .map_err(SwarmError::internal)?;
-        let row = candle_core::quantized::QTensor::new(
-            candle_core::quantized::QStorage::from_data(
-                std::borrow::Cow::Owned(bytes),
-                &Device::Cpu,
-                dtype,
-            )
-            .map_err(SwarmError::internal)?,
-            (self.rank,),
-        )
-        .and_then(|t| t.dequantize(&Device::Cpu))
-        .and_then(|t| t.to_vec1::<f32>())
-        .map_err(SwarmError::internal)?;
         Ok(row)
     }
 }

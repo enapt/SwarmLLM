@@ -1310,6 +1310,9 @@ pub async fn model_metadata(
         39 => "NVFP4",
         40 => "Q1_0",
         41 => "Q2_0",
+        // The Ternary Bonsai uploads' own (their `llama_ftype`; 142 is an older name).
+        141 | 142 => "PQ2_0",
+        143 => "PTQ1_0",
         _ => "Unknown",
     });
 

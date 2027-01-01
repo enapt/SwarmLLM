@@ -11631,6 +11631,77 @@ against the file's stamp, so asking again costs no parse.
 | IQ2_M | 0.999358, 119 | 0.99975, 119 |
 | IQ3_XXS | 0.999356, 118 | 0.99979, 118 |
 
+## Weights stored turned: the Ternary Bonsai models (2027-01-02, FUTURE_WORK #837)
+
+**What they are.** `prism-ml`'s Ternary Bonsai models are Qwen 3.5 files whose every weight is -1, 0 or 1 times a scale, trained to hold
+in that: 27 billion weights in 6 GB. They are quantized in another basis: a file stores `W·D·H`, `D` a sign a column and `H` a
+normalized Walsh-Hadamard transform a run of 512, 1,024 or 4,096 columns. Both are their own inverse, so `W·x = stored·(H·(D·x))`, and a
+row read out (the token table) is `D·(H·row)`. The header says so (`prism.hadamard.*`) and NOTHING ELSE does: the tensors' names, shapes and
+types are an ordinary model's.
+
+**What went wrong without it.** v0.3.372 reads `Q2_0`, one of the three packings they come in, and not the header's word: the published program answers the 2B's Q2_0
+file with "klang ourselves Newestizierr membersood" and the like to every question, at 22-24 tokens a second and with no error, where
+llama.cpp answers it sensibly (2027-01-01). So a request for such a model leaves this computer only for those that advertise
+`features::More::TURNED_WEIGHTS` (`pool::scope::that_read_its_weights`), and a pool's device that is handed a request over HTTP by a computer
+without the header has to advertise it too (`surely_reads_its_weights`).
+
+**Measured against llama.cpp** (7f5d6806, the 2B's Q2_0 file, 120 words, every position's scores, the processor): cosine 0.999979 in the
+median, 0.999822 at worst, the same first word at 120 of 120, and the same to the last figure from all three packings.
+
+**Where it lives: in the weight.** `candle_core::quantized::turn`: the GGUF reader hands each tensor its `Turn` (`TensorInfo::stored`), `QTensor` keeps it
+and every product, row, join and copy of it answers as the weight it was. No family's code knows. What would hand out the stored bytes as a
+weight's (`data`, `rows_bytes`, a GGUF written) is an error, and so is a header this build does not fully understand: a reader that
+forgets the turn must fail, never answer. One `Turn` is shared by the weights of one width, so a group of products (q, k, v; gate and up)
+turns its input once.
+
+**The linear-attention output's heads are in another order too** (`gdn_v_grouped`): the input arrives repeat by repeat and is read group by
+group (`turn::Heads`), inside the turn.
+
+**Three packings of one set of weights** (`grid_quants.rs`; 142 and 143 are the makers' own numbers, in no llama.cpp):
+
+| type | ggml | block | bits a weight | 27B |
+|---|---|---|---|---|
+| Q2_0 | 42 | 64 in 18 bytes | 2.25 | 7.67 GB |
+| PQ2_0 | 142 | 128 in 34 bytes | 2.125 | 7.25 GB |
+| PTQ1_0 | 143 | 128 in 28 bytes, five values a byte | 1.75 | 5.99 GB |
+
+A byte of PTQ1_0 is a fraction of 256 in base 3: times 3, what carries out on top is the next value. So a search or `get-model` without a
+named file takes the SMALLEST of these, the one place where that is not the worst (`huggingface::ternary_pick`), with the guess head inside where the
+repository has it so (`-mtp`).
+
+**PTQ1_0 has a product of its own on a card** (`candle-kernels/src/turn.cuh`, for 1 to 8 rows; prior art: PrismML's `mmvq-ptq1_0.cuh`, read,
+not copied). One launch turns the input AND makes it eight-bit, in planes of 16 values, so a thread takes the 128 values a block needs in
+nine aligned loads and keeps them for two rows of the weight. The aim is that the arithmetic hides behind the read, for a 27B's feed-forward
+weight of 19.5 MB (17,408 by 5,120; RTX 3070 Laptop, microseconds, the best of 12):
+
+| rows of the input | 1 | 2 | 3 | 4 | 8 |
+|---|---|---|---|---|---|
+| the read alone, at 370 GB/s | 52.7 | | | | |
+| its own product | 61.7 | 75.8 | 98.8 | 127 | 244 |
+| the product every format shares | 71.4 | 167.9 | | 297.5 | |
+
+The turn itself is 7-9 us for a width of 5,120 and up to eight rows, once for a group of products that share an input. So a guess checked
+beside the word costs a quarter of a step, where it cost 2.3 steps. Two rows an item held at every count of columns (one: 65.3 us, four:
+72.4); how many rows a block of threads answers is `ptq_rows_a_block`. Off: `SWARMLLM_PTQ_PLANAR=0`. Its bench:
+`n0102/rows/tern.cu` beside the release rigs. ⚠ A scale's place is its run's place in the 128 values, never in the CUDA block: a file whose
+runs are 64 long would have had two blocks write the same slot and two slots left as they were (found by review, before any release;
+`cuda_turned_weights_multiply_as_on_the_processor` holds a width of such runs).
+
+**Whole models on the 8 GB laptop card** (RTX 3070, PTQ1_0, 2027-01-01 night, `~/swarmllm-gate/n0102/card.sh`: six questions of 300 words
+each, the last three over a long text, the card cooled to 62 degrees before each model; scores on the card: 120 of 120 first words from all
+three packings of the 2B, worst cosine 0.999854, and 119 of 120 with 64 of them written one at a time):
+
+| model | memory on the card | tokens a second | first word, a short question | over the long text |
+|---|---|---|---|---|
+| Ternary Bonsai 2.5 27B | 5.7 GB | 31-59 | 0.5-0.7 s | 3.2-4.1 s |
+| the same without its guess head (`SWARMLLM_MTP=0`) | 5.5 GB | 33-37, 65 quoting | 0.5-0.6 s | 3.3-4.2 s |
+| Ternary Bonsai 2 9B | 2.1 GB | 71-97 | 0.13 s | 0.9-1.3 s |
+| Ternary Bonsai 2 2B | 0.5 GB | 276-320 | 0.03 s | 0.2-0.3 s |
+
+The smallest ordinary file of a 27B (Qwen3.8, IQ2_XXS) writes 10-15 on the same card. Where a step of the 9B goes, kernel by kernel
+(`n0102/kprof.sh`, nsys): the products 5.7 ms of 10.8, which is their weights' read; the turns 2.8.
+
+
 ## The popular models of 2026-11-02, checked against llama.cpp master on the processor and the card
 
 **Which.** The HuggingFace reading of 2026-11-01 15:29Z (`HfWatcher`): Qwen3.8-27B, Qwen3.6-35B-A3B,

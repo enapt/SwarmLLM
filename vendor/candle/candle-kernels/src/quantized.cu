@@ -3847,6 +3847,32 @@ static __device__ void dequantize_block_q2_0(const void * __restrict__ vx, dst_t
 }
 DEQUANTIZE(q2_0)
 
+// Two blocks of 128 a CUDA block, eight values a thread.
+template<typename block_t, typename dst_t>
+static __device__ void dequantize_block_ternary(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
+    const int64_t ib = 2*(int64_t) blockIdx.x + threadIdx.x/16;
+    const int g = threadIdx.x%16;
+    if (4*ib >= nb32) {
+        return;
+    }
+    float values[8];
+    grid_values((const block_t *) vx + ib, g, values);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        yy[QK_TERNARY*ib + 8*g + j] = values[j];
+    }
+}
+template<typename dst_t>
+static __device__ void dequantize_block_pq2_0(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
+    dequantize_block_ternary<block_pq2_0>(vx, yy, nb32);
+}
+DEQUANTIZE(pq2_0)
+template<typename dst_t>
+static __device__ void dequantize_block_ptq1_0(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
+    dequantize_block_ternary<block_ptq1_0>(vx, yy, nb32);
+}
+DEQUANTIZE(ptq1_0)
+
 #define GRID_MUL_MAT_VEC(NCOLS_Y, NAME, QK, QI, VDR) \
 extern "C" __global__ void mul_mat_vec_##NAME##_q8_1_cuda##NCOLS_Y( \
     const void * vx, const void * vy, float * dst, \
@@ -3871,6 +3897,10 @@ GRID_CARD_KERNELS(iq3_s, QK_K, QI3_S, VDR_IQ3_S_Q8_1_MMVQ)
 GRID_CARD_KERNELS(iq1_s, QK_K, QI1_S, VDR_IQ1_S_Q8_1_MMVQ)
 GRID_CARD_KERNELS(iq1_m, QK_K, QI1_M, VDR_IQ1_M_Q8_1_MMVQ)
 GRID_CARD_KERNELS(q2_0, QK2_0, QI2_0, VDR_Q2_0_Q8_1_MMVQ)
+GRID_CARD_KERNELS(pq2_0, QK_TERNARY, QI_PQ2_0, VDR_PQ2_0_Q8_1_MMVQ)
+GRID_CARD_KERNELS(ptq1_0, QK_TERNARY, QI_PTQ1_0, VDR_PTQ1_0_Q8_1_MMVQ)
+
+#include "turn.cuh"
 
 extern "C" __global__ void quantize_q8_1(const float * __restrict__ x, void * __restrict__ vy, const int kx, const int kx_padded) {
     const int ix = blockDim.x*blockIdx.x + threadIdx.x;

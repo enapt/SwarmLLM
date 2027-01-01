@@ -223,6 +223,12 @@ pub fn qtensor_from_ggml(
         GgmlDType::Q2_0 => {
             from_raw_data::<grid_quants::BlockQ2_0>(raw_data, size_in_bytes, dims, device)
         }
+        GgmlDType::Pq2_0 => {
+            from_raw_data::<grid_quants::BlockPq2_0>(raw_data, size_in_bytes, dims, device)
+        }
+        GgmlDType::Ptq1_0 => {
+            from_raw_data::<grid_quants::BlockPtq1_0>(raw_data, size_in_bytes, dims, device)
+        }
         _ => crate::bail!("quantized type {ggml_dtype:?} is not supported yet"),
     }
 }
@@ -312,6 +318,8 @@ fn qtensor_read_untold<R: std::io::Read>(
         GgmlDType::Iq1S => read_blocks::<grid_quants::BlockIq1S, R>(reader, size, dims, device),
         GgmlDType::Iq1M => read_blocks::<grid_quants::BlockIq1M, R>(reader, size, dims, device),
         GgmlDType::Q2_0 => read_blocks::<grid_quants::BlockQ2_0, R>(reader, size, dims, device),
+        GgmlDType::Pq2_0 => read_blocks::<grid_quants::BlockPq2_0, R>(reader, size, dims, device),
+        GgmlDType::Ptq1_0 => read_blocks::<grid_quants::BlockPtq1_0, R>(reader, size, dims, device),
         _ => crate::bail!("quantized type {ggml_dtype:?} is not supported yet"),
     }
 }

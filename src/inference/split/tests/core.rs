@@ -3304,6 +3304,7 @@ fn a_range_ending_the_model_shares_the_output_head_its_process_holds() {
             ggml_dtype: info.ggml_dtype,
             shape: info.shape.clone(),
             offset: info.offset,
+            stored: info.stored.clone(),
         }
     };
     let info = head_of_file(64);

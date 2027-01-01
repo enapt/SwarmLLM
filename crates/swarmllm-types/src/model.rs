@@ -166,6 +166,9 @@ pub enum Quantization {
     /// Read off a file's name only, as NVFP4: a manifest is never written with
     /// either, which a release that does not know the word could not read.
     Q2_0,
+    /// The Ternary Bonsai uploads' two own, likewise.
+    PQ2_0,
+    PTQ1_0,
     NVFP4,
     // Floats
     FP16,
@@ -218,6 +221,8 @@ impl Quantization {
             "IQ4XS" => Self::IQ4XS,
             "IQ4NL" => Self::IQ4NL,
             "Q20" => Self::Q2_0,
+            "PQ20" => Self::PQ2_0,
+            "PTQ10" => Self::PTQ1_0,
             "NVFP4" => Self::NVFP4,
             "F16" | "FP16" => Self::FP16,
             "BF16" => Self::BF16,
@@ -259,6 +264,8 @@ impl Quantization {
             Self::IQ4XS => 4.25,
             Self::IQ4NL => 4.5,
             Self::Q2_0 => 2.25,
+            Self::PQ2_0 => 2.125,
+            Self::PTQ1_0 => 1.75,
             Self::NVFP4 => 4.5,
             Self::FP16 | Self::BF16 => 16.0,
             Self::FP32 => 32.0,
@@ -289,7 +296,8 @@ impl Quantization {
             Self::Q4_0 => 80,
             Self::IQ4NL => 86,
             Self::NVFP4 => 84,
-            Self::Q2_0 => 42,
+            // One set of weights in three packings, trained to hold in it.
+            Self::Q2_0 | Self::PQ2_0 | Self::PTQ1_0 => 42,
             Self::IQ4XS => 83,
             Self::Q3KL => 75,
             Self::Q3KM => 72,
@@ -340,6 +348,8 @@ impl Quantization {
             Self::IQ4XS => "IQ4_XS",
             Self::IQ4NL => "IQ4_NL",
             Self::Q2_0 => "Q2_0",
+            Self::PQ2_0 => "PQ2_0",
+            Self::PTQ1_0 => "PTQ1_0",
             Self::NVFP4 => "NVFP4",
             Self::FP16 => "F16",
             Self::BF16 => "BF16",

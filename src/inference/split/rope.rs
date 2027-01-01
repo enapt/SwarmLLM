@@ -795,6 +795,7 @@ mod tests {
                             ggml_dtype: GgmlDType::F32,
                             shape: candle_core::Shape::from(256),
                             offset: 0,
+                            stored: Default::default(),
                         },
                     )
                 })

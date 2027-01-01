@@ -147,6 +147,8 @@ fn this_computer_and_its_pool(shared: &SharedState) -> HashSet<NodeId> {
 /// - The owner keeps this model on this computer → this node alone.
 /// - Private mode → [`allowed_node_set`], plus the foreign pools the owner
 ///   opted into when no pool device holds the model ([`cross_pool_extras`]).
+/// - Of those, for a model whose weights are stored turned, only the computers that
+///   say they can multiply them ([`that_read_its_weights`]).
 ///
 /// `None` is "unrestricted ROUTING", never trust: handing a peer a secret
 /// still needs [`is_pool_member`].
@@ -169,10 +171,65 @@ pub fn request_scope(
     // would refuse it (`dispatch::admits_a_new_request`). Foreign pools are
     // other people's computers too. Asked here, the one answer every path a
     // request leaves by asks, so no path can be added that forgets it.
-    if !shared.swarm_use_here().is_allowed() {
-        return Some(this_computer_and_its_pool(shared));
+    let scope = if shared.swarm_use_here().is_allowed() {
+        scope_once_the_swarm_is_allowed(shared, model_id)
+    } else {
+        Some(this_computer_and_its_pool(shared))
+    };
+    that_read_its_weights(shared, model_id, scope)
+}
+
+/// `scope`, without the computers that would read `model_id`'s weights wrongly: a
+/// release that does not know a header's word for turned weights (FUTURE_WORK #837)
+/// answers nonsense with no error to fall back on. Asked here, as the swarm's own
+/// rule above is, because every path a request leaves by asks. A header not held here
+/// says nothing, so both roads out fetch it first: the plan
+/// (`distributed_exec::ensure_model_geometry`), and the forward to a pool's device, which
+/// without one asks [`surely_reads_its_weights`].
+fn that_read_its_weights(
+    shared: &SharedState,
+    model_id: &ModelId,
+    scope: Option<HashSet<NodeId>>,
+) -> Option<HashSet<NodeId>> {
+    if !shared.gguf_meta_for(model_id).is_some_and(|m| m.turned) {
+        return scope;
     }
-    scope_once_the_swarm_is_allowed(shared, model_id)
+    let reads = shared.peer_registry.iter().filter_map(|p| {
+        let asked = scope.as_ref().is_none_or(|s| s.contains(p.key()));
+        (asked && reads_turned_weights(&p)).then(|| p.key().clone())
+    });
+    let mut reads: HashSet<NodeId> = reads.collect();
+    reads.insert(shared.identity.node_id().clone());
+    Some(reads)
+}
+
+/// Whether `peer` reads `model_id`'s weights whatever its header says: for a request handed
+/// over with no plan, by a computer that holds no header of the model.
+pub(crate) fn surely_reads_its_weights(
+    shared: &SharedState,
+    model_id: &ModelId,
+    peer: &crate::types::PeerInfo,
+) -> bool {
+    let plain = shared.gguf_meta_for(model_id).is_some_and(|m| !m.turned);
+    plain || reads_turned_weights(peer)
+}
+
+fn reads_turned_weights(peer: &crate::types::PeerInfo) -> bool {
+    const READS: swarmllm_types::features::More = swarmllm_types::features::More::TURNED_WEIGHTS;
+    let said = peer.capability.as_ref().map(|c| c.features_more);
+    said.is_some_and(|more| more.supports(READS))
+}
+
+/// Why `peer`, a holder of `model_id`, is not in its [`request_scope`], for the log
+/// line that says whom a plan left out.
+pub fn why_outside(shared: &SharedState, model_id: &ModelId, peer: &NodeId) -> &'static str {
+    let turned = shared.gguf_meta_for(model_id).is_some_and(|m| m.turned);
+    let peer = shared.peer_registry.get(peer);
+    if turned && !peer.is_some_and(|p| reads_turned_weights(&p)) {
+        "its version cannot read this model's weights"
+    } else {
+        "outside the pool (private mode)"
+    }
 }
 
 /// The scope a request for `model_id` has once this computer may use the
@@ -672,6 +729,83 @@ mod tests {
             !is_pool_member(&state, &stranger),
             "an unrestricted routing scope must not make a stranger trusted"
         );
+    }
+
+    /// **A model whose weights are stored turned reaches only computers that say
+    /// they read them** (#837): an older release multiplies them as they stand and
+    /// answers nonsense. Any other model is unrestricted as before.
+    #[test]
+    fn a_model_of_turned_weights_goes_only_to_computers_that_read_them() {
+        use swarmllm_types::features::More;
+        let state = make_state(Config::default());
+        let me = state.identity.node_id().clone();
+        let peer = |id: u8, more: More| {
+            let node = crate::types::NodeId([id; 32]);
+            let capability = serde_json::json!({
+                "node_id": node,
+                "ram_total_mb": 0,
+                "ram_available_mb": 0,
+                "disk_available_mb": 0,
+                "bandwidth_mbps": 0.0,
+                "hosted_shards": [],
+                "max_contribution": "Moderate",
+                "uptime_seconds": 0,
+                "version": "0.3.372-alpha",
+                "features_more": more,
+            });
+            let info = crate::types::PeerInfo {
+                node_id: node.clone(),
+                addresses: vec![],
+                capability: Some(serde_json::from_value(capability).unwrap()),
+                last_seen: chrono::Utc::now(),
+                latency_ms: Some(1),
+                trust_score: 0.5,
+                peer_id_bytes: None,
+                ack_srtt_ms: None,
+                active_request_count: 0,
+                first_seen: 0,
+                verified_transaction_count: 0,
+                is_lan_peer: false,
+                goodput_bytes_per_sec: None,
+                goodput_samples: 0,
+            };
+            state.peer_registry.insert(node.clone(), info);
+            node
+        };
+        let (old, new) = (peer(5, More::READS_PACKED), peer(6, More::ALL));
+        let header = |turned: bool| -> crate::inference::split::GgufTensorMeta {
+            serde_json::from_value(serde_json::json!({
+                "tensors": {},
+                "tensor_data_offset": 0,
+                "model_name": null,
+                "head_count": 1,
+                "head_count_kv": 1,
+                "block_count": 1,
+                "embedding_length": 1,
+                "rope_dim": 1,
+                "rope_freq_base": 1.0,
+                "rms_norm_eps": 1e-6,
+                "turned": turned,
+            }))
+            .unwrap()
+        };
+        let plain = crate::types::ModelId("plain".into());
+        let turned = crate::types::ModelId("turned".into());
+        state.gguf_meta.insert(plain.clone(), header(false));
+        state.gguf_meta.insert(turned.clone(), header(true));
+        assert!(request_scope(&state, &plain, KeepAsked::Unasked).is_none());
+        assert_eq!(
+            request_scope(&state, &turned, KeepAsked::Unasked),
+            Some(HashSet::from([me.clone(), new.clone()]))
+        );
+        assert!(why_outside(&state, &turned, &old).contains("version"));
+        // Inside private mode's set, not beside it.
+        state.credits.private_mode.store(true, Relaxed);
+        assert_eq!(
+            request_scope(&state, &turned, KeepAsked::Unasked),
+            Some(HashSet::from([me]))
+        );
+        assert!(!why_outside(&state, &turned, &new).contains("version"));
     }
 
     /// **A model kept on this computer reaches nobody else — private mode or

@@ -21,6 +21,8 @@ pub mod k_quants;
 pub mod metal;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod tokenizer;
+pub mod turn;
+use turn::Turn;
 #[cfg(not(feature = "metal"))]
 mod metal {
     pub use super::dummy_metal::*;
@@ -85,6 +87,76 @@ fn as_t_slice<T>(data: &[u8]) -> &[T] {
 pub struct QTensor {
     storage: QStorage,
     shape: Shape,
+    /// SwarmLLM patch: how this weight is stored turned ([`turn`]), where it is.
+    turn: Option<HeldTurn>,
+}
+
+/// SwarmLLM patch: a weight's turn, and its signs where the weight is.
+#[derive(Clone)]
+struct HeldTurn {
+    turn: std::sync::Arc<Turn>,
+    /// Held so that it stays on the card as long as the weight does.
+    #[cfg(feature = "cuda")]
+    card: Option<std::sync::Arc<cuda::CardTurn>>,
+}
+
+impl HeldTurn {
+    fn new(turn: &std::sync::Arc<Turn>, storage: &QStorage) -> Result<Self> {
+        #[cfg(feature = "cuda")]
+        let card = match storage {
+            QStorage::Cpu(_) => None,
+            QStorage::Cuda(s) => Some(turn.on_card(s.device())?),
+            QStorage::Metal(_) => crate::bail!("a turned weight is not read on Metal"),
+        };
+        #[cfg(not(feature = "cuda"))]
+        if !matches!(storage, QStorage::Cpu(_)) {
+            crate::bail!("a turned weight is not read there")
+        }
+        Ok(Self {
+            turn: turn.clone(),
+            #[cfg(feature = "cuda")]
+            card,
+        })
+    }
+
+    fn is(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.turn, &other.turn)
+    }
+
+    /// The products of `ws`, all turned so, by `xs`, where the card has a kernel for them that
+    /// takes them together ([`cuda::CardTurn::planar_products`]).
+    #[cfg(feature = "cuda")]
+    fn planar_products(&self, ws: &[&QTensor], xs: &Tensor) -> Result<Option<Vec<Tensor>>> {
+        let Some(card) = &self.card else { return Ok(None) };
+        let (storage, layout) = xs.storage_and_layout();
+        let crate::Storage::Cuda(xs) = &*storage else { return Ok(None) };
+        let mut weights = Vec::with_capacity(ws.len());
+        for w in ws {
+            let (QStorage::Cuda(weight), (n, _)) = (&w.storage, w.shape.dims2()?) else { return Ok(None) };
+            weights.push((weight, n));
+        }
+        if layout.shape().dims().last() != Some(&self.turn.width()) {
+            crate::bail!("{layout:?} for weights {} wide", self.turn.width())
+        }
+        let Some(products) = card.planar_products(&weights, xs, layout)? else { return Ok(None) };
+        let tensors = products.into_iter().zip(&weights).map(|(product, &(_, n))| {
+            let mut dims = layout.shape().dims().to_vec();
+            dims.pop();
+            dims.push(n);
+            let none = crate::op::BackpropOp::none();
+            crate::tensor::from_storage(crate::Storage::Cuda(product), dims, none, false)
+        });
+        Ok(Some(tensors.collect()))
+    }
+}
+
+/// Are two weights' inputs turned alike (not at all, both)?
+fn turned_alike(a: &Option<HeldTurn>, b: &Option<HeldTurn>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.is(b),
+        _ => false,
+    }
 }
 
 impl Device {
@@ -156,6 +228,8 @@ impl QStorage {
                 GgmlDType::Iq1S => metal::load_quantized(d, as_t_slice::<BlockIq1S>(&data)),
                 GgmlDType::Iq1M => metal::load_quantized(d, as_t_slice::<BlockIq1M>(&data)),
                 GgmlDType::Q2_0 => metal::load_quantized(d, as_t_slice::<BlockQ2_0>(&data)),
+                GgmlDType::Pq2_0 => metal::load_quantized(d, as_t_slice::<BlockPq2_0>(&data)),
+                GgmlDType::Ptq1_0 => metal::load_quantized(d, as_t_slice::<BlockPtq1_0>(&data)),
             },
             Device::Cuda(d) => match dtype {
                 GgmlDType::F32 => cuda::load_quantized(d, as_t_slice::<f32>(&data)),
@@ -185,6 +259,8 @@ impl QStorage {
                 GgmlDType::Iq1S => cuda::load_quantized(d, as_t_slice::<BlockIq1S>(&data)),
                 GgmlDType::Iq1M => cuda::load_quantized(d, as_t_slice::<BlockIq1M>(&data)),
                 GgmlDType::Q2_0 => cuda::load_quantized(d, as_t_slice::<BlockQ2_0>(&data)),
+                GgmlDType::Pq2_0 => cuda::load_quantized(d, as_t_slice::<BlockPq2_0>(&data)),
+                GgmlDType::Ptq1_0 => cuda::load_quantized(d, as_t_slice::<BlockPtq1_0>(&data)),
             },
         }
     }
@@ -356,6 +432,10 @@ pub enum GgmlDType {
     Iq1M,
     /// GGML type 42, Q2_0.
     Q2_0,
+    /// Type 142 of the Ternary Bonsai uploads, PQ2_0.
+    Pq2_0,
+    /// Type 143 of the same, PTQ1_0: five values a byte.
+    Ptq1_0,
 }
 
 impl GgmlDType {
@@ -391,6 +471,8 @@ impl GgmlDType {
             19 => Self::Iq1S,
             29 => Self::Iq1M,
             42 => Self::Q2_0,
+            142 => Self::Pq2_0,
+            143 => Self::Ptq1_0,
             _ => crate::bail!("unknown dtype for tensor {u}"),
         };
         Ok(dtype)
@@ -426,6 +508,8 @@ impl GgmlDType {
             Self::Iq1S => 19,
             Self::Iq1M => 29,
             Self::Q2_0 => 42,
+            Self::Pq2_0 => 142,
+            Self::Ptq1_0 => 143,
         }
     }
 
@@ -459,6 +543,8 @@ impl GgmlDType {
             Self::Iq1S => Box::new(vec![BlockIq1S::zeros(); elem_count / BlockIq1S::BLCK_SIZE]),
             Self::Iq1M => Box::new(vec![BlockIq1M::zeros(); elem_count / BlockIq1M::BLCK_SIZE]),
             Self::Q2_0 => Box::new(vec![BlockQ2_0::zeros(); elem_count / BlockQ2_0::BLCK_SIZE]),
+            Self::Pq2_0 => Box::new(vec![BlockPq2_0::zeros(); elem_count / BlockPq2_0::BLCK_SIZE]),
+            Self::Ptq1_0 => Box::new(vec![BlockPtq1_0::zeros(); elem_count / BlockPtq1_0::BLCK_SIZE]),
         }
     }
 
@@ -491,6 +577,8 @@ impl GgmlDType {
             Self::Iq1S => Box::new(as_t_slice::<BlockIq1S>(&data).to_vec()),
             Self::Iq1M => Box::new(as_t_slice::<BlockIq1M>(&data).to_vec()),
             Self::Q2_0 => Box::new(as_t_slice::<BlockQ2_0>(&data).to_vec()),
+            Self::Pq2_0 => Box::new(as_t_slice::<BlockPq2_0>(&data).to_vec()),
+            Self::Ptq1_0 => Box::new(as_t_slice::<BlockPtq1_0>(&data).to_vec()),
         }
     }
 
@@ -525,6 +613,8 @@ impl GgmlDType {
             Self::Iq1S => std::mem::size_of::<BlockIq1S>(),
             Self::Iq1M => std::mem::size_of::<BlockIq1M>(),
             Self::Q2_0 => std::mem::size_of::<BlockQ2_0>(),
+            Self::Pq2_0 => std::mem::size_of::<BlockPq2_0>(),
+            Self::Ptq1_0 => std::mem::size_of::<BlockPtq1_0>(),
         }
     }
 
@@ -543,6 +633,7 @@ impl GgmlDType {
             Self::Nvfp4 => k_quants::QK_NVFP4,
             Self::Iq4Nl => k_quants::QK4_NL,
             Self::Q2_0 => QK2_0,
+            Self::Pq2_0 | Self::Ptq1_0 => QK_TERNARY,
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K | Self::Q8K | Self::Iq4Xs => {
                 k_quants::QK_K
             }
@@ -848,13 +939,19 @@ pub struct QuantizedRows {
     vec_dot_dtype: GgmlDType,
     k: usize,
     rows: usize,
+    /// Turned for the weight they were made for, where it is stored turned.
+    turn: Option<HeldTurn>,
 }
 
 impl QuantizedRows {
     /// Can these rows be multiplied by `weight` as they are?
     pub fn fits(&self, weight: &QTensor) -> bool {
         match (&weight.storage, weight.shape.dims2()) {
-            (QStorage::Cpu(w), Ok((_, k))) => w.vec_dot_dtype() == self.vec_dot_dtype && k == self.k,
+            (QStorage::Cpu(w), Ok((_, k))) => {
+                w.vec_dot_dtype() == self.vec_dot_dtype
+                    && k == self.k
+                    && turned_alike(&self.turn, &weight.turn)
+            }
             _ => false,
         }
     }
@@ -876,6 +973,7 @@ impl QuantizedRows {
             vec_dot_dtype: self.vec_dot_dtype,
             k: self.k,
             rows: rows.len(),
+            turn: self.turn.clone(),
         })
     }
 }
@@ -901,11 +999,14 @@ impl QTensor {
         if k == 0 || xs.is_empty() || !xs.len().is_multiple_of(k) {
             crate::bail!("quantize_rows: {} values for a weight {k} wide", xs.len())
         }
+        let turned = self.turn.as_ref().map(|held| held.turn.inputs(xs)).transpose()?;
+        let xs = turned.as_deref().unwrap_or(xs);
         Ok(QuantizedRows {
             blocks: w.quantize_rows(xs, k),
             vec_dot_dtype: w.vec_dot_dtype(),
             k,
             rows: xs.len() / k,
+            turn: self.turn.clone(),
         })
     }
 }
@@ -1018,7 +1119,47 @@ impl QTensor {
     pub fn new<S: Into<Shape>>(storage: QStorage, shape: S) -> Result<Self> {
         let shape = shape.into();
         check_shape(&shape, storage.block_size())?;
-        Ok(Self { storage, shape })
+        Ok(Self { storage, shape, turn: None })
+    }
+
+    /// SwarmLLM patch: this tensor, its bytes those of a weight stored turned by `turn`
+    /// (`None`: as it is).
+    pub fn turned_by(mut self, turn: Option<&std::sync::Arc<Turn>>) -> Result<Self> {
+        self.turn = match turn {
+            None => None,
+            Some(turn) if self.shape.dims().last() != Some(&turn.width()) => {
+                crate::bail!("{:?} turned as a weight {} wide", self.shape, turn.width())
+            }
+            Some(turn) => Some(HeldTurn::new(turn, &self.storage)?),
+        };
+        Ok(self)
+    }
+
+    /// SwarmLLM patch: how this weight is stored turned, where it is.
+    pub fn turn(&self) -> Option<&std::sync::Arc<Turn>> {
+        self.turn.as_ref().map(|t| &t.turn)
+    }
+
+    /// SwarmLLM patch: rows `rows` of a 2-D tensor, in that order, as a tensor of their own on
+    /// `device`, still quantized and turned as this one is. Out of the file's layout, whatever
+    /// layout the processor keeps (#559).
+    pub fn rows_on(&self, rows: &[usize], device: &Device) -> Result<Self> {
+        let (_, cols) = self.shape.dims2()?;
+        let bytes = self.rows_stored(rows)?;
+        let storage = QStorage::from_data(Cow::Owned(bytes), device, self.dtype())?;
+        Self::new(storage, (rows.len(), cols))?.turned_by(self.turn())
+    }
+
+    /// SwarmLLM patch: this tensor copied to `device`, turned as this one is; `beside` on a
+    /// stream of the copy's own ([`QStorage::from_data_beside`]).
+    pub fn copied_to(&self, device: &Device, beside: bool) -> Result<Self> {
+        let (bytes, dtype) = (self.storage.data()?, self.dtype());
+        let storage = if beside {
+            QStorage::from_data_beside(bytes, device, dtype)?
+        } else {
+            QStorage::from_data(bytes, device, dtype)?
+        };
+        Self::new(storage, self.shape.clone())?.turned_by(self.turn())
     }
 
     pub fn quantize(src: &Tensor, dtype: GgmlDType) -> Result<Self> {
@@ -1038,6 +1179,7 @@ impl QTensor {
         Ok(Self {
             storage,
             shape: shape.clone(),
+            turn: None,
         })
     }
 
@@ -1073,6 +1215,7 @@ impl QTensor {
         Ok(Self {
             storage,
             shape: shape.clone(),
+            turn: None,
         })
     }
 
@@ -1116,6 +1259,7 @@ impl QTensor {
         Ok(Self {
             storage,
             shape: shape.clone(),
+            turn: None,
         })
     }
 
@@ -1144,6 +1288,7 @@ impl QTensor {
         Ok(Self {
             storage,
             shape: shape.clone(),
+            turn: None,
         })
     }
 
@@ -1166,22 +1311,26 @@ impl QTensor {
     pub fn dequantize(&self, device: &Device) -> Result<Tensor> {
         let storage = self.storage.dequantize(self.shape.elem_count())?;
         let none = crate::op::BackpropOp::none();
-        crate::tensor::from_storage(storage, self.shape.clone(), none, false).to_device(device)
+        let mut values = crate::tensor::from_storage(storage, self.shape.clone(), none, false);
+        if let Some(held) = &self.turn {
+            values = held.turn.back_of(&values)?;
+        }
+        values.to_device(device)
     }
 
     pub fn dequantize_f16(&self, device: &Device) -> Result<Tensor> {
         // In the CUDA case, we have a specialized kernel as this can be useful for volta
         // architectures. https://github.com/huggingface/candle/issues/2136
         match &self.storage {
-            QStorage::Cuda(s) => {
+            QStorage::Cuda(s) if self.turn.is_none() => {
                 let s = s.dequantize_f16(self.shape.elem_count())?;
                 let none = crate::op::BackpropOp::none();
                 crate::tensor::from_storage(Storage::Cuda(s), self.shape.clone(), none, false)
                     .to_device(device)
             }
             _ => {
-                let s = self.dequantize(device)?.to_dtype(crate::DType::F16)?;
-                Ok(s)
+                let s = self.dequantize(&self.device())?.to_dtype(crate::DType::F16)?;
+                s.to_device(device)
             }
         }
     }
@@ -1190,15 +1339,20 @@ impl QTensor {
         self.storage.size_in_bytes()
     }
 
+    /// The tensor's bytes in the file's layout. Not a turned weight's (SwarmLLM patch): what
+    /// reads them would take them for the weight ([`Self::rows_on`], [`Self::copied_to`]).
     pub fn data(&self) -> Result<Cow<'_, [u8]>> {
+        if let Some(held) = &self.turn {
+            crate::bail!("the bytes of a weight stored turned ({:?})", held.turn)
+        }
         self.storage.data()
     }
 
     /// SwarmLLM patch: a processor weight as its own kernels read it, in place — `None` where it
-    /// is not repacked, or not on the processor.
+    /// is not repacked, not on the processor, or stored turned.
     pub fn four_rows(&self) -> Option<repack::FourRows<'_>> {
         match &self.storage {
-            QStorage::Cpu(s) => s.four_rows(),
+            QStorage::Cpu(s) if self.turn.is_none() => s.four_rows(),
             _ => None,
         }
     }
@@ -1206,15 +1360,28 @@ impl QTensor {
     /// SwarmLLM patch: [`QuantizedType::rows_summed`] of a processor weight.
     pub fn rows_summed(&self, by: &[f32]) -> Option<Vec<f32>> {
         match &self.storage {
-            QStorage::Cpu(s) => s.rows_summed(by),
+            QStorage::Cpu(s) => {
+                let mut sums = s.rows_summed(by)?;
+                if let Some(held) = &self.turn {
+                    held.turn.back(&mut sums).ok()?;
+                }
+                Some(sums)
+            }
             _ => None,
         }
     }
 
     /// SwarmLLM patch (#559): rows `rows` of a 2-D quantized tensor, in that order, as the
     /// file's layout — on the processor without copying the whole tensor out of a repacked
-    /// layout; elsewhere sliced from [`Self::data`].
+    /// layout; elsewhere sliced from [`Self::data`]. Not a turned weight's, as there.
     pub fn rows_bytes(&self, rows: &[usize]) -> Result<Vec<u8>> {
+        if let Some(held) = &self.turn {
+            crate::bail!("the bytes of a weight stored turned ({:?})", held.turn)
+        }
+        self.rows_stored(rows)
+    }
+
+    fn rows_stored(&self, rows: &[usize]) -> Result<Vec<u8>> {
         let (n, cols) = self.shape.dims2()?;
         let block = self.dtype().block_size();
         if block == 0 || !cols.is_multiple_of(block) {
@@ -1227,7 +1394,7 @@ impl QTensor {
         match &self.storage {
             QStorage::Cpu(s) => s.rows_bytes(row_bytes, &mut rows.iter().copied()),
             _ => {
-                let all = self.data()?;
+                let all = self.storage.data()?;
                 Ok(rows.iter().flat_map(|&r| all[r * row_bytes..(r + 1) * row_bytes].to_vec()).collect())
             }
         }
@@ -1365,7 +1532,11 @@ impl QTensor {
         let mut rows = 0;
         for p in parts {
             let (r, c) = p.shape().dims2()?;
-            if p.dtype() != dtype || c != cols || !p.device().same_device(&device) {
+            if p.dtype() != dtype
+                || c != cols
+                || !p.device().same_device(&device)
+                || !turned_alike(&p.turn, &first.turn)
+            {
                 crate::bail!(
                     "rows_joined: a {:?} {:?} part beside {dtype:?} rows of {cols}",
                     p.dtype(),
@@ -1401,7 +1572,7 @@ impl QTensor {
                     None => {
                         let mut joined = Vec::with_capacity(parts.iter().map(|p| p.storage_size_in_bytes()).sum());
                         for p in parts {
-                            joined.extend_from_slice(&p.data()?);
+                            joined.extend_from_slice(&p.storage.data()?);
                         }
                         QStorage::from_data(Cow::Owned(joined), &device, dtype)?
                     }
@@ -1409,7 +1580,7 @@ impl QTensor {
             }
             Device::Metal(_) => crate::bail!("rows_joined: not implemented on Metal"),
         };
-        Self::new(storage, (rows, cols))
+        Ok(Self { turn: first.turn.clone(), ..Self::new(storage, (rows, cols))? })
     }
 
     /// SwarmLLM patch: rows of a `[vocab, hidden]` quantized tensor, gathered
@@ -1440,7 +1611,7 @@ impl QTensor {
         if ids.dtype() != crate::DType::U32 {
             crate::bail!("gather_rows: ids must be u32, got {:?}", ids.dtype())
         }
-        match &self.storage {
+        let gathered = match &self.storage {
             #[cfg(feature = "cuda")]
             QStorage::Cuda(s) => {
                 let ids_storage = ids.storage();
@@ -1453,7 +1624,7 @@ impl QTensor {
                     },
                     _ => crate::bail!("gather_rows: ids must be on the same CUDA device"),
                 };
-                QTensor::new(QStorage::Cuda(gathered), (n_ids, hidden))
+                QStorage::Cuda(gathered)
             }
             #[cfg(not(feature = "cuda"))]
             QStorage::Cuda(_) => crate::bail!("gather_rows: not compiled with CUDA support"),
@@ -1464,15 +1635,17 @@ impl QTensor {
                     crate::bail!("gather_rows: id {id} out of range for vocabulary {vocab}")
                 }
                 let gathered = s.rows_bytes(row_bytes, &mut ids.iter().map(|&id| id as usize))?;
-                let storage =
-                    QStorage::from_data(Cow::Owned(gathered), &Device::Cpu, self.dtype())?;
-                QTensor::new(storage, (n_ids, hidden))
+                QStorage::from_data(Cow::Owned(gathered), &Device::Cpu, self.dtype())?
             }
             QStorage::Metal(_) => crate::bail!("gather_rows is not implemented for Metal"),
-        }
+        };
+        Ok(Self { turn: self.turn.clone(), ..Self::new(gathered, (n_ids, hidden))? })
     }
 
     pub fn indexed_moe_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
+        if self.turn.is_some() {
+            crate::bail!("a stack of experts stored turned")
+        }
         match &self.storage {
             QStorage::Cuda(s) => match (&*x.storage(), &*ids.storage()) {
                 (Storage::Cuda(x_storage), Storage::Cuda(ids_storage)) => {
@@ -1627,6 +1800,25 @@ impl QMatMul {
     /// → `docs/invariants/inference.md` § "A decode token is bound by GPU
     ///   submission COUNT, not bandwidth"
     pub fn forward_shared(xs: &Tensor, ws: &[&Self]) -> Result<Vec<Tensor>> {
+        // SwarmLLM patch: weights stored turned alike read one turned input.
+        if let [Self::QTensor(first), _, ..] = ws {
+            if let (Some(held), Some(all)) = (&first.turn, Self::all_turned_as(ws, first)) {
+                #[cfg(feature = "cuda")]
+                if let Some(products) = held.planar_products(&all, xs)? {
+                    return Ok(products);
+                }
+                let xs = held.turn.of(xs)?;
+                let each = || all.iter().map(|w| xs.apply_op1_no_bwd(&AsStored(w))).collect();
+                #[cfg(feature = "cuda")]
+                if xs.device().is_cuda() {
+                    return cuda::with_an_activation_of_its_own(each);
+                }
+                return each();
+            }
+        }
+        if ws.iter().any(|w| matches!(w, Self::QTensor(t) if t.turn.is_some())) {
+            return ws.iter().map(|w| crate::Module::forward(*w, xs)).collect();
+        }
         #[cfg(feature = "cuda")]
         {
             // Only the quantized CUDA path shares anything: a dequantized
@@ -1647,6 +1839,16 @@ impl QMatMul {
             .collect()
     }
 
+    /// The quantized weights of `ws`, where every one is stored turned as `first` is.
+    fn all_turned_as<'a>(ws: &[&'a Self], first: &QTensor) -> Option<Vec<&'a QTensor>> {
+        ws.iter()
+            .map(|w| match w {
+                Self::QTensor(t) if turned_alike(&t.turn, &first.turn) => Some(t.as_ref()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// SwarmLLM patch (#800 (d)): `forward` for a caller that reads each output row's `best` highest
     /// scores alone ([`QuantizedType::likeliest`]). A weight that does nothing less for that — any on a
     /// card, any but an output head read for it — gives the whole product.
@@ -1654,6 +1856,8 @@ impl QMatMul {
         if let (Self::QTensor(t), DType::F32) = (self, xs.dtype()) {
             if let QStorage::Cpu(weight) = &t.storage {
                 let weight = weight.as_ref();
+                let turned = t.turn.as_ref().map(|held| held.turn.of(xs)).transpose()?;
+                let xs = turned.as_ref().unwrap_or(xs);
                 return xs.apply_op1_no_bwd(&Likeliest { weight, dims: t.shape.dims2()?, best });
             }
         }
@@ -1702,6 +1906,75 @@ impl crate::CustomOp1 for QTensor {
         "qmatmul"
     }
 
+    // SwarmLLM patch: a weight stored turned turns its input first ([`turn`]).
+    fn cpu_fwd(
+        &self,
+        storage: &crate::CpuStorage,
+        layout: &crate::Layout,
+    ) -> Result<(crate::CpuStorage, Shape)> {
+        let Some(held) = &self.turn else {
+            return AsStored(self).cpu_fwd(storage, layout);
+        };
+        let Some((from, to)) = layout.contiguous_offsets() else {
+            crate::bail!("input tensor is not contiguous {layout:?}")
+        };
+        let plain = crate::Layout::contiguous(layout.shape());
+        if let crate::CpuStorage::F16(xs) = storage {
+            let xs: Vec<f32> = xs[from..to].iter().map(|x| x.to_f32()).collect();
+            let turned = crate::CpuStorage::F32(held.turn.inputs(&xs)?);
+            let (out, shape) = AsStored(self).cpu_fwd(&turned, &plain)?;
+            let out = out.as_slice::<f32>()?.iter().map(|&x| f16::from_f32(x)).collect();
+            return Ok((crate::CpuStorage::F16(out), shape));
+        }
+        let turned = held.turn.inputs(&storage.as_slice::<f32>()?[from..to])?;
+        AsStored(self).cpu_fwd(&crate::CpuStorage::F32(turned), &plain)
+    }
+
+    fn metal_fwd(
+        &self,
+        storage: &crate::MetalStorage,
+        layout: &crate::Layout,
+    ) -> Result<(crate::MetalStorage, Shape)> {
+        if self.turn.is_some() {
+            crate::bail!("a turned weight is not read on Metal")
+        }
+        AsStored(self).metal_fwd(storage, layout)
+    }
+
+    fn cuda_fwd(
+        &self,
+        storage: &crate::CudaStorage,
+        layout: &crate::Layout,
+    ) -> Result<(crate::CudaStorage, Shape)> {
+        #[cfg(feature = "cuda")]
+        if let Some(held) = &self.turn {
+            let Some(card) = &held.card else { crate::bail!("a turned weight is off its card") };
+            if let (QStorage::Cuda(weight), Ok((n, _))) = (&self.storage, self.shape.dims2()) {
+                let products = card.planar_products(&[(weight, n)], storage, layout)?;
+                if let Some(product) = products.and_then(|mut all| all.pop()) {
+                    let mut dims = layout.shape().dims().to_vec();
+                    dims.pop();
+                    dims.push(n);
+                    return Ok((product, Shape::from(dims)));
+                }
+            }
+            let turned = card.turn(storage, layout, false)?;
+            let plain = crate::Layout::contiguous(layout.shape());
+            return cuda::with_an_activation_of_its_own(|| AsStored(self).cuda_fwd(&turned, &plain));
+        }
+        AsStored(self).cuda_fwd(storage, layout)
+    }
+}
+
+/// SwarmLLM patch: a weight's product as its bytes are — of a turned one, with an input
+/// already turned.
+struct AsStored<'a>(&'a QTensor);
+
+impl crate::CustomOp1 for AsStored<'_> {
+    fn name(&self) -> &'static str {
+        "qmatmul"
+    }
+
     fn cpu_fwd(
         &self,
         storage: &crate::CpuStorage,
@@ -1712,19 +1985,19 @@ impl crate::CustomOp1 for QTensor {
         }
         let src_shape = layout.shape();
         // self is transposed so n is first then k.
-        let (n, k) = self.shape.dims2()?;
+        let (n, k) = self.0.shape.dims2()?;
         if src_shape.rank() < 2 {
             crate::bail!("input tensor has only one dimension {layout:?}")
         }
         let mut dst_shape = src_shape.dims().to_vec();
         let last_k = dst_shape.pop().unwrap();
         if last_k != k {
-            crate::bail!("input tensor {layout:?} incompatible with {:?}", self.shape)
+            crate::bail!("input tensor {layout:?} incompatible with {:?}", self.0.shape)
         }
         dst_shape.push(n);
         let dst_shape = Shape::from(dst_shape);
         #[allow(clippy::infallible_destructuring_match)]
-        let self_storage = match &self.storage {
+        let self_storage = match &self.0.storage {
             QStorage::Cpu(storage) => storage,
             QStorage::Metal(_) | QStorage::Cuda(_) => crate::bail!("Invalid storage"),
         };
@@ -1762,11 +2035,11 @@ impl crate::CustomOp1 for QTensor {
         storage: &crate::MetalStorage,
         layout: &crate::Layout,
     ) -> Result<(crate::MetalStorage, Shape)> {
-        let self_storage = match &self.storage {
+        let self_storage = match &self.0.storage {
             QStorage::Metal(metal) => metal,
             _ => unreachable!("Cannot call metal matmul on non metal QTensor"),
         };
-        self_storage.fwd(&self.shape, storage, layout)
+        self_storage.fwd(&self.0.shape, storage, layout)
     }
 
     fn cuda_fwd(
@@ -1774,11 +2047,11 @@ impl crate::CustomOp1 for QTensor {
         storage: &crate::CudaStorage,
         layout: &crate::Layout,
     ) -> Result<(crate::CudaStorage, Shape)> {
-        let self_storage = match &self.storage {
+        let self_storage = match &self.0.storage {
             QStorage::Cuda(cuda) => cuda,
             _ => unreachable!("Cannot call cuda matmul on non cuda QTensor"),
         };
-        self_storage.fwd(&self.shape, storage, layout)
+        self_storage.fwd(&self.0.shape, storage, layout)
     }
 }
 

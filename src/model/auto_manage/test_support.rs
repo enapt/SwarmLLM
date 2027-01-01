@@ -386,6 +386,7 @@ pub(super) fn header() -> crate::inference::split::GgufTensorMeta {
         pooling_type: 0,
         kv_layout: None,
         unbuilt_part: None,
+        turned: false,
         shared_kv_layers: 0,
     }
 }

@@ -74,8 +74,8 @@ using namespace swarm_ggml;
 
 // The types this build instantiates (the ones candle's own MMQ covered, MXFP4 —
 // gpt-oss's experts, FUTURE_WORK #390 step 7 —, NVFP4 — Inkling 2's, #390 —,
-// IQ4_NL / IQ4_XS and the formats below three bits a weight, #404; llama.cpp
-// has none for IQ1_M).
+// IQ4_NL / IQ4_XS and the formats below three bits a weight, #404, with the
+// Ternary Bonsai uploads' own two, #837; llama.cpp has none for IQ1_M).
 static int swarm_mmq_block_size(const int type) {
     switch (type) {
         case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1:
@@ -83,6 +83,8 @@ static int swarm_mmq_block_size(const int type) {
             return 32;
         case GGML_TYPE_NVFP4: case GGML_TYPE_Q2_0:
             return 64;
+        case GGML_TYPE_PQ2_0: case GGML_TYPE_PTQ1_0:
+            return 128;
         case GGML_TYPE_Q2_K: case GGML_TYPE_Q3_K: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K: case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
@@ -181,6 +183,8 @@ static swarm_mmq_status swarm_mmq_dispatch(
         case GGML_TYPE_IQ3_S: return swarm_mmq_case<GGML_TYPE_IQ3_S>(dev, args, fixup, fixup_floats, needed, go, s);
         case GGML_TYPE_IQ1_S: return swarm_mmq_case<GGML_TYPE_IQ1_S>(dev, args, fixup, fixup_floats, needed, go, s);
         case GGML_TYPE_Q2_0: return swarm_mmq_case<GGML_TYPE_Q2_0>(dev, args, fixup, fixup_floats, needed, go, s);
+        case GGML_TYPE_PQ2_0: return swarm_mmq_case<GGML_TYPE_PQ2_0>(dev, args, fixup, fixup_floats, needed, go, s);
+        case GGML_TYPE_PTQ1_0: return swarm_mmq_case<GGML_TYPE_PTQ1_0>(dev, args, fixup, fixup_floats, needed, go, s);
         case GGML_TYPE_Q2_K: return swarm_mmq_case<GGML_TYPE_Q2_K>(dev, args, fixup, fixup_floats, needed, go, s);
         case GGML_TYPE_Q3_K: return swarm_mmq_case<GGML_TYPE_Q3_K>(dev, args, fixup, fixup_floats, needed, go, s);
         case GGML_TYPE_Q4_K: return swarm_mmq_case<GGML_TYPE_Q4_K>(dev, args, fixup, fixup_floats, needed, go, s);

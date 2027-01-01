@@ -24,14 +24,11 @@ pub fn extract_quant_tag(filename: &str) -> Option<String> {
     // e.g. "model-Q4_K_M.gguf" or "model.Q8_0.gguf"
     for segment in stem.split(&['-', '.'][..]) {
         let up = segment.to_uppercase();
-        let two_letters = up.starts_with("IQ") || up.starts_with("TQ");
-        if (up.starts_with('Q') || two_letters)
-            && up.len() >= 3
-            && up
-                .chars()
-                .nth(if two_letters { 2 } else { 1 })
-                .is_some_and(|c| c.is_ascii_digit())
-        {
+        // `Q4_K_M`, `IQ2_XS`, `TQ1_0`, and the Ternary Bonsai uploads' `PQ2_0`, `PTQ1_0`.
+        let digits = ["PTQ", "PQ", "IQ", "TQ", "Q"]
+            .iter()
+            .find_map(|family| up.strip_prefix(family));
+        if up.len() >= 3 && digits.is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit())) {
             return Some(up);
         }
         // `NVFP4` no pattern above shapes, nor a type the refused list names: a
@@ -119,6 +116,14 @@ pub fn is_the_model_file(filename: &str) -> bool {
         && !is_a_calibration(stem)
         && !stem.ends_with("-lora")
         && !COMPANION_PREFIXES.iter().any(|p| name.starts_with(p))
+        && !stem.split('-').any(is_a_block_drafter)
+}
+
+/// `…-DFlash2-Q8_0.gguf` names a guess helper in the middle of its name, beside the
+/// model it guesses for (`prism-ml/Ternary-Bonsai-2-9B-gguf`).
+fn is_a_block_drafter(word: &str) -> bool {
+    word.strip_prefix("dflash")
+        .is_some_and(|version| version.chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Is `stem`, a file's lower-case name without its ending, a quantizer's
@@ -218,8 +223,9 @@ pub(crate) fn choose_file(
         .copied()
         .filter(|f| is_the_model_file(f) && cannot_host(f).is_none())
         .collect();
-    // Of one quantisation in two shapes, the one every release can take.
-    hostable.sort_by_key(|f| !super::is_one_file_at_the_top(f));
+    // Of one quantisation in two shapes, the one every release can take, and the one
+    // with the model's own guess head.
+    hostable.sort_by_key(|f| (!super::is_one_file_at_the_top(f), !has_its_guess_head(f)));
     let mut offered: Vec<String> = hostable.iter().filter_map(|f| hub_quant_label(f)).collect();
     offered.sort();
     offered.dedup();
@@ -241,6 +247,9 @@ pub(crate) fn choose_file(
             .map(str::to_string)
     };
     let Some(asked) = quant else {
+        if let Some(packed) = ternary_pick(names.iter().copied()) {
+            return Ok(packed.to_string());
+        }
         let want = super::offered_quant(names.iter().copied());
         // A file whose name says no quantisation comes before a last resort, as
         // in the search (`admin_hf::search::recommended_file`).
@@ -301,10 +310,42 @@ pub fn quant_is_unreadable(tag: &str) -> bool {
 /// A quantisation taken by default only where a repository offers nothing else:
 /// llama.cpp's formats of one to three bits, read since #404. A person who
 /// names one gets it; the pick made for them was never one while none was
-/// read, and a reply suffers visibly below Q3_K.
+/// read, and a reply suffers visibly below Q3_K. Not PQ2_0 and PTQ1_0: nothing is
+/// crushed INTO them, their models were trained in them (the makers' own table puts the
+/// 27B's 6 GB 2.2 points of 84.3 behind the full one, ahead of every file of two and three
+/// bits), so one is a model like any other, for `auto` and for the lists too.
 pub fn is_a_last_resort(tag: &str) -> bool {
     let up = tag.to_ascii_uppercase();
     up == "Q2_0" || ["IQ1", "IQ2", "IQ3"].iter().any(|low| up.starts_with(low))
+}
+
+/// PQ2_0 or PTQ1_0 (`tag` in capitals): the Ternary Bonsai uploads' own formats
+/// (FUTURE_WORK #837). Their repositories offer ONE set of weights, each -1, 0 or 1
+/// times a scale, in three packings, Q2_0 the third.
+fn is_ternary_packed(tag: &str) -> bool {
+    matches!(tag, "PQ2_0" | "PTQ1_0")
+}
+
+/// Is the model's own guess head in the file, by its name (`…-PTQ1_0-mtp.gguf`)? A
+/// twentieth more to hold, and replies come faster.
+fn has_its_guess_head(filename: &str) -> bool {
+    let name = own_name(filename).to_ascii_lowercase();
+    let stem = name.strip_suffix(".gguf").unwrap_or(&name);
+    stem.split('-').skip(1).any(|word| word == "mtp")
+}
+
+/// Of a repository with packed ternary files ([`is_ternary_packed`]), the one to take
+/// unasked: the tightest packing, which loses nothing against the others and is read
+/// fastest, with the model's guess head where it comes so. `None` for every other
+/// repository, where the smallest of such files is the worst.
+pub fn ternary_pick<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    names
+        .into_iter()
+        .filter(|f| is_the_model_file(f) && cannot_host(f).is_none())
+        .filter_map(|f| Some((extract_quant_tag(f)?, f)))
+        .filter(|(tag, _)| is_ternary_packed(tag))
+        .min_by_key(|(tag, f)| (tag != "PTQ1_0", !has_its_guess_head(f)))
+        .map(|(_, f)| f)
 }
 
 /// `name-00001-of-00003.gguf`: digits, `-of-`, digits.

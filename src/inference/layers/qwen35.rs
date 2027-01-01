@@ -503,22 +503,11 @@ impl GroupedValueHeads {
 /// `device` — whole rows, so whole quantization blocks: nothing is
 /// dequantized. Every row asked for must be one of the matrix's.
 pub(crate) fn rows_in_order(t: &QTensor, rows: &[usize], device: &Device) -> CandleResult<QTensor> {
-    let (n_rows, cols) = t.shape().dims2()?;
-    let dtype = t.dtype();
-    if !cols.is_multiple_of(dtype.block_size()) {
-        candle_core::bail!("a row of {cols} is not whole {dtype:?} blocks")
-    }
+    let (n_rows, _) = t.shape().dims2()?;
     if let Some(row) = rows.iter().find(|&&row| row >= n_rows) {
         candle_core::bail!("row {row} of a {n_rows}-row matrix")
     }
-    // In the file's layout, whatever layout the processor keeps (#559).
-    let gathered = t.rows_bytes(rows)?;
-    candle_core::quantized::ggml_file::qtensor_from_ggml(
-        dtype,
-        &gathered,
-        vec![rows.len(), cols],
-        device,
-    )
+    t.rows_on(rows, device)
 }
 
 /// Why a tree of guesses is refused by a layer that keeps other rows beside its

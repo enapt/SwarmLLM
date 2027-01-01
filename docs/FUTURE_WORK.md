@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #837**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #838**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -3973,7 +3973,7 @@ lacks parts of (red today). Prior art: Kubernetes' scheduler fits a pod against 
 already requested — the one figure the kubelet admits by; Ceph's CRUSH weight is the one capacity both placement and
 backfill read.
 
-#### #404 — IQ/TQ quantizations: every IQ type, NVFP4 and Q2_0 run; the ternary ones do not
+#### #404 — IQ/TQ quantizations: every IQ type, NVFP4, Q2_0, PQ2_0 and PTQ1_0 run; llama.cpp's own ternary ones do not
 `P3` · models · **PARTIAL** — 2026-11-04 · field report 2026-11-03 (the model browser recommended an IQ2_XS inside a repo folder)
 
 **The search half is done (2026-11-04)**: `model::huggingface::cannot_host` reads a file's NAME and the
@@ -3996,7 +3996,8 @@ recommended a file, and a row the swarm runs read "Runs locally" in the browser)
    (a) **an IQ4 prompt on the processor** takes 3 times a Q4_K_M's (23-34 s against 8-12 s for the same documents, Llama 3.2 3B,
    2026-12-27): no repacked kernel. llama.cpp repacks IQ4_NL (`repack.cpp`, 8x8 for AVX2, 4x4 for ARM), not IQ4_XS, so look there first;
    (b) **TQ1_0, TQ2_0 and Q1_0** (ids 34, 35, 41: `split::UNREADABLE_GGML_TYPES`, the one list). No popular upload carries them (the headers
-   of the most downloaded models, 2026-12-31). The eight below four bits and NVFP4 run since 2027-01-01 → `docs/invariants/inference.md`
+   of the most downloaded models, 2026-12-31); the popular ternary models have formats of their own, PQ2_0 and PTQ1_0 (ids 142, 143), read
+   since 2027-01-02 (#837). The eight below four bits and NVFP4 run since 2027-01-01 → `docs/invariants/inference.md`
    § "The formats of three bits and less";
    (c) **unmeasured**: from how many rows a card's tile product pays for them (`mmq_fewest_rows_default` gives them a k-quant's line of 4);
    whether a repacked processor product pays (each unpacks its blocks once a call today).
@@ -6629,6 +6630,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #837 — The most downloaded low-bit models, prism-ml's Ternary Bonsai (2B, 4B, 9B, 27B; 9 million downloads a month), hold their weights in another basis, which only the header says: read as an ordinary file the 2B answered with word salad and no error — BUILT 2027-01-02 (llama.cpp's scores; the 27B whole on an 8 GB card at 31-59 tokens a second). A Mac's graphics chip leaves these products to its processor → `docs/invariants/inference.md` § "Weights stored turned"
 - #138 (1k) — A Qwen 3.5 or 3.8 model kept partly on the processor read a long question with its recurrence and norms on the processor, a layer's products crossing to the card one by one — BUILT 2027-01-01 (each such layer is read whole on the card; 1.6x) → `docs/invariants/inference.md` § "A split's processor-held layers read a prompt whole on the card"
 - #228 (6) — The delta rule read a prompt a row at a time where the card's tensor cores can take sixteen — BUILT 2027-01-01 (llama.cpp's chunked kernel) → same document § "Qwen 3.5's delta rule is ONE op per layer"
 - #507 (whole models) — A model split between the card and the processor kept its token table on the card, room for two or three of its layers — BUILT 2027-01-01 → same document § "A split's first segment keeps its token table"

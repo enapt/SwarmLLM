@@ -73,8 +73,10 @@ swarmllm/
 │   │                          quantized/repack.rs — a processor-only Q4_K, Q5_K, Q6_K, Q2_K, Q3_K or Q8_0 weight repacked four rows to a block at load
 │   │                          (`QMatMul::from_arc`), AVX2 + NEON kernels, one per width so every width gives the same bits;
 │   │                          `QStorage::data()` and `QTensor::rows_bytes` hand back the file's bytes (#559, `SWARMLLM_CPU_REPACK=0` = the file's layout);
-│   │                          quantized/grid_quants.rs + grid_tables.rs — llama.cpp's formats of three bits and less (IQ1, IQ2, IQ3, Q2_0; #404), one product for all
-│   │                          of them (kernels: candle-kernels/src/grid_quants.cuh); quantized/host_blocks.rs — a quantized tensor that is a VIEW of blocks another owner holds (an expert in a bank's pinned stack, #366 (5));
+│   │                          quantized/grid_quants.rs + grid_tables.rs — llama.cpp's formats of three bits and less (IQ1, IQ2, IQ3, Q2_0; #404) and the ternary PQ2_0 and PTQ1_0 (#837), one product for all
+│   │                          of them (kernels: candle-kernels/src/grid_quants.cuh); quantized/turn.rs — a weight stored TURNED (the Ternary Bonsai
+│   │                          files: signs and a Walsh-Hadamard transform, said by the header alone), undone in every product and row (kernels and
+│   │                          PTQ1_0's own product: candle-kernels/src/turn.cuh); quantized/host_blocks.rs — a quantized tensor that is a VIEW of blocks another owner holds (an expert in a bank's pinned stack, #366 (5));
 │   │                          QTensor::gather_rows — read rows out of a quantized tensor
 │   │                          without dequantizing it whole, CPU slice + CUDA index_select
 │   │                          over a byte view; the embedding table is the caller;
@@ -3431,6 +3433,14 @@ decode kernel's combine), biases, template and reply channels are read,
 and it runs since 2026-11-02 — checked on the real gpt-oss-20b against llama.cpp master and
 an exact forward of the file (`docs/invariants/inference.md` § "gpt-oss: the whole forward
 against llama.cpp's"; FUTURE_WORK #390).
+
+### A weight stored turned is read as the weight it was (2027-01-02)
+
+The Ternary Bonsai files (Qwen 3.5 models whose weights are -1, 0 or 1) store each weight times a column's sign and a
+Walsh-Hadamard transform. The `QTensor` carries the turn (`quantized::turn`) and undoes it in every product and row; no family's
+code knows. A computer on a release that does not know it would answer nonsense with no error, so a request for such a model goes only to
+those that say they do (`More::TURNED_WEIGHTS`, `pool::scope::request_scope`). Apple's graphics leave these models to the processor.
+→ `docs/invariants/inference.md` § "Weights stored turned".
 
 ### Every weight type of llama.cpp's below four bits is read, but the ternary ones (2027-01-01)
 

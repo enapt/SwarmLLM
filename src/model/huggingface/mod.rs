@@ -22,7 +22,7 @@ pub use probe::{
 };
 pub use search::{
     cannot_host, extract_quant_tag, file_for_quant, is_a_last_resort, is_the_model_file,
-    quant_is_unreadable, search_gguf_models, CannotHost, FileChoice,
+    quant_is_unreadable, search_gguf_models, ternary_pick, CannotHost, FileChoice,
 };
 pub use shards::{download_shard, parse_retry_after, DownloadedPart};
 pub use watcher::{
@@ -186,9 +186,14 @@ pub fn is_embedding_repo(pipeline_tag: Option<&str>, tags: &[String]) -> bool {
 /// trending list estimated every repo as Q4_K_M, so a repo offering only Q8_0
 /// read 337 MB there and 609.5 MB in the search (field report 2026-10-15).
 pub fn offered_quant<'a>(filenames: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    let quants: Vec<String> = filenames
+    let filenames: Vec<&str> = filenames
         .into_iter()
-        .filter(|f| f.ends_with(".gguf") && is_the_model_file(f))
+        .filter(|f| f.ends_with(".gguf"))
+        .collect();
+    let quants: Vec<String> = filenames
+        .iter()
+        .copied()
+        .filter(|f| is_the_model_file(f))
         .filter(|f| cannot_host(f).is_none())
         .filter_map(extract_quant_tag)
         .collect();
@@ -205,6 +210,7 @@ pub fn offered_quant<'a>(filenames: impl IntoIterator<Item = &'a str>) -> Option
         .find(|q| *q == "Q4_K_M")
         .or_else(|| quants.iter().find(|q| q.starts_with("Q4")))
         .cloned()
+        .or_else(|| extract_quant_tag(ternary_pick(filenames.iter().copied())?))
         .or_else(|| Some(lightest()?.1))
         .or_else(|| quants.iter().find(|q| !is_a_last_resort(q)).cloned())
         .or_else(|| Some(heaviest_of_the_rest()?.1))

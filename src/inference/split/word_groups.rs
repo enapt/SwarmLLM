@@ -592,6 +592,7 @@ mod tests {
             ggml_dtype: GgmlDType::F32,
             shape: (rows, width).into(),
             offset: 0,
+            stored: Default::default(),
         };
         let on_disk = TableOnDisk {
             path,

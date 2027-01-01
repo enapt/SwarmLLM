@@ -431,6 +431,9 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_COUNT   = 43,
+        // SwarmLLM: the Ternary Bonsai uploads' own (`swarm-ternary.cuh`).
+        GGML_TYPE_PQ2_0   = 142,
+        GGML_TYPE_PTQ1_0  = 143,
     };
 
     // [TAG_GGML_PREC]

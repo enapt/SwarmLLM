@@ -158,6 +158,8 @@ fn dequantize_f32(
         GgmlDType::Iq1S => ("dequantize_block_iq1_s_f32", true, 32, nb),
         GgmlDType::Iq1M => ("dequantize_block_iq1_m_f32", true, 32, nb),
         GgmlDType::Q2_0 => ("dequantize_block_q2_0_f32", false, 32, nb),
+        GgmlDType::Pq2_0 => ("dequantize_block_pq2_0_f32", false, 32, nb),
+        GgmlDType::Ptq1_0 => ("dequantize_block_ptq1_0_f32", false, 32, nb),
         GgmlDType::Q2K => ("dequantize_block_q2_K_f32", true, 64, nb),
         GgmlDType::Q3K => ("dequantize_block_q3_K_f32", true, 64, nb),
         GgmlDType::Q4K => ("dequantize_block_q4_K_f32", true, 32, nb),
@@ -230,6 +232,8 @@ fn has_dequantize_kernel(dtype: GgmlDType) -> bool {
             | GgmlDType::Iq1S
             | GgmlDType::Iq1M
             | GgmlDType::Q2_0
+            | GgmlDType::Pq2_0
+            | GgmlDType::Ptq1_0
     )
 }
 
@@ -338,6 +342,8 @@ fn dequantize_f16_from(
         GgmlDType::Iq1S => ("dequantize_block_iq1_s_f16", true, 32, nb),
         GgmlDType::Iq1M => ("dequantize_block_iq1_m_f16", true, 32, nb),
         GgmlDType::Q2_0 => ("dequantize_block_q2_0_f16", false, 32, nb),
+        GgmlDType::Pq2_0 => ("dequantize_block_pq2_0_f16", false, 32, nb),
+        GgmlDType::Ptq1_0 => ("dequantize_block_ptq1_0_f16", false, 32, nb),
         GgmlDType::Q2K => ("dequantize_block_q2_K_f16", true, 64, nb),
         GgmlDType::Q3K => ("dequantize_block_q3_K_f16", true, 64, nb),
         GgmlDType::Q4K => ("dequantize_block_q4_K_f16", true, 32, nb),
@@ -736,7 +742,7 @@ fn dequantize_mul_mat_vec(
 fn rows_a_block(dtype: GgmlDType) -> u32 {
     use GgmlDType as G;
     match dtype {
-        G::Q2K | G::Q2_0 | G::Iq1S | G::Iq1M => 4,
+        G::Q2K | G::Q2_0 | G::Pq2_0 | G::Ptq1_0 | G::Iq1S | G::Iq1M => 4,
         G::Iq2Xxs | G::Iq2Xs | G::Iq2S | G::Iq3Xxs | G::Iq3S => 4,
         _ => 1,
     }
@@ -811,6 +817,8 @@ fn mul_mat_vec_via_q8_1(
         GgmlDType::Iq1S => "mul_mat_vec_iq1_s_q8_1_cuda",
         GgmlDType::Iq1M => "mul_mat_vec_iq1_m_q8_1_cuda",
         GgmlDType::Q2_0 => "mul_mat_vec_q2_0_q8_1_cuda",
+        GgmlDType::Pq2_0 => "mul_mat_vec_pq2_0_q8_1_cuda",
+        GgmlDType::Ptq1_0 => "mul_mat_vec_ptq1_0_q8_1_cuda",
         GgmlDType::Q2K => "mul_mat_vec_q2_K_q8_1_cuda",
         GgmlDType::Q3K => "mul_mat_vec_q3_K_q8_1_cuda",
         GgmlDType::Q4K => "mul_mat_vec_q4_K_q8_1_cuda",
@@ -971,6 +979,176 @@ fn with_entries<T>(seed: Vec<SharedQ8>, f: impl FnOnce() -> T) -> T {
     SHARED_Q8.with(|s| *s.borrow_mut() = Some(entries));
     let _restore = Restore(before);
     f()
+}
+
+/// Run `f`, whose products are all of one activation that is nobody else's: what an
+/// enclosing group holds is of another (the input a turned weight turns first) and is out of
+/// sight until `f` ends.
+pub(crate) fn with_an_activation_of_its_own<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Vec<SharedQ8>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            SHARED_Q8.with(|s| *s.borrow_mut() = before);
+        }
+    }
+    let _restore = Restore(SHARED_Q8.with(|s| s.borrow_mut().replace(Vec::new())));
+    f()
+}
+
+/// SwarmLLM patch: a turned weight's signs on a card ([`super::turn::Turn`]).
+pub struct CardTurn {
+    /// A column's sign over the root of `block`.
+    scaled: CudaSlice<f32>,
+    width: usize,
+    block: usize,
+    /// `[each, groups, repeats]` of [`super::turn::Heads`], `[width, 1, 1]` without.
+    heads: [usize; 3],
+    dev: CudaDevice,
+}
+
+impl CardTurn {
+    pub(crate) fn new(turn: &super::turn::Turn, dev: &CudaDevice) -> Result<Self> {
+        let heads = match turn.heads() {
+            Some(h) => [h.each, h.groups, h.repeats],
+            None => [turn.width(), 1, 1],
+        };
+        Ok(Self {
+            scaled: dev.clone_htod(turn.scaled())?,
+            width: turn.width(),
+            block: turn.block(),
+            heads,
+            dev: dev.clone(),
+        })
+    }
+
+    pub(crate) fn is_on(&self, dev: &CudaDevice) -> bool {
+        crate::backend::BackendDevice::same_device(&self.dev, dev)
+    }
+
+    /// The values at `layout` of `xs`: whole rows of this width.
+    fn rows_of<'a>(&self, xs: &'a CudaStorage, layout: &crate::Layout) -> Result<(CudaView<'a, f32>, usize)> {
+        let Some((from, to)) = layout.contiguous_offsets() else {
+            Err(crate::Error::RequiresContiguous { op: "turn" }.bt())?
+        };
+        if !(to - from).is_multiple_of(self.width) {
+            crate::bail!("{} values for a turned weight {} wide", to - from, self.width)
+        }
+        Ok((xs.as_cuda_slice::<f32>()?.slice(from..to), (to - from) / self.width))
+    }
+
+    /// A launch over `rows` rows of the width, a block of threads a run of them.
+    fn grid(&self, rows: usize, threads: std::ops::RangeInclusive<usize>) -> cudarc::driver::LaunchConfig {
+        cudarc::driver::LaunchConfig {
+            grid_dim: ((self.width / self.block) as u32, rows as u32, 1),
+            block_dim: ((self.block / 2).clamp(*threads.start(), *threads.end()) as u32, 1, 1),
+            shared_mem_bytes: (self.block * std::mem::size_of::<f32>()) as u32,
+        }
+    }
+
+    /// The products of `ws`, each `(weight, its rows)`, by the rows at `layout` of `xs`, with the
+    /// kernel PTQ1_0 has of its own (`swarm_ptq1_0_rows*`, `candle-kernels/src/turn.cuh`), which
+    /// reads an input turned and made eight-bit in ONE launch. `None` where it is not for them:
+    /// another format, or more rows than a check of guesses has (MMQ's). A/B
+    /// `SWARMLLM_PTQ_PLANAR=0`.
+    pub(crate) fn planar_products(
+        &self,
+        ws: &[(&QCudaStorage, usize)],
+        xs: &CudaStorage,
+        layout: &crate::Layout,
+    ) -> Result<Option<Vec<CudaStorage>>> {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("SWARMLLM_PTQ_PLANAR").map_or(true, |v| v != "0"));
+        let rows = layout.shape().elem_count() / self.width.max(1);
+        let theirs = ws.iter().all(|(w, _)| w.dtype == GgmlDType::Ptq1_0)
+            && self.block >= 64
+            && self.width.is_multiple_of(GgmlDType::Ptq1_0.block_size());
+        if !*ON || !theirs || !(1..=8).contains(&rows) || xs.dtype() != crate::DType::F32 {
+            return Ok(None);
+        }
+        let blocks = self.width / GgmlDType::Ptq1_0.block_size();
+        let rows_a_block = ptq_rows_a_block(rows, blocks);
+        let sums = rows * rows_a_block * blocks * std::mem::size_of::<f32>();
+        if sums > 48 << 10 {
+            return Ok(None); // wider than a block of threads has shared memory for
+        }
+        for (w, nrows) in ws {
+            if *nrows == 0 || w.data.len < nrows * blocks * GgmlDType::Ptq1_0.type_size() {
+                crate::bail!("a weight of {} bytes for {nrows} rows of {}", w.data.len, self.width)
+            }
+        }
+        let (x, _) = self.rows_of(xs, layout)?;
+        // Nine bytes for eight values, as Q8_1.
+        let planar = self.dev.alloc_fully_overwritten::<u8>(rows * self.width / 8 * 9)?;
+        let func = self.dev.get_or_load_func("swarm_turn_planar", &candle_kernels::QUANTIZED)?;
+        let mut builder = func.builder();
+        builder.arg(&x);
+        builder.arg(&self.scaled);
+        builder.arg(&planar);
+        let [each, groups, repeats] = self.heads.map(|n| n as i32);
+        barg!(builder, self.width as i32, self.block as i32, each, groups, repeats);
+        unsafe { builder.launch(self.grid(rows, WARP_SIZE..=256)) }.w()?;
+
+        let func = self.dev.get_or_load_func(
+            &format!("swarm_ptq1_0_rows{rows}"),
+            &candle_kernels::QUANTIZED,
+        )?;
+        let product = |&(w, nrows): &(&QCudaStorage, usize)| {
+            let dst = self.dev.alloc_fully_overwritten::<f32>(rows * nrows)?;
+            let cfg = cudarc::driver::LaunchConfig {
+                grid_dim: (nrows.div_ceil(rows_a_block) as u32, 1, 1),
+                block_dim: (PTQ_THREADS as u32, 1, 1),
+                shared_mem_bytes: sums as u32,
+            };
+            let mut builder = func.builder();
+            builder.arg(&w.data.inner);
+            builder.arg(&planar);
+            builder.arg(&dst);
+            barg!(builder, blocks as i32, nrows as i32, rows_a_block as i32);
+            unsafe { builder.launch(cfg) }.w()?;
+            Ok(CudaStorage::wrap_cuda_slice(dst, self.dev.clone()))
+        };
+        ws.iter().map(product).collect::<Result<Vec<_>>>().map(Some)
+    }
+
+    /// The rows at `layout` of `xs` (f32) turned as the weight reads them, or, `back`, rows of
+    /// the weight turned into the model's own (`candle-kernels/src/turn.cuh`): a launch.
+    pub(crate) fn turn(&self, xs: &CudaStorage, layout: &crate::Layout, back: bool) -> Result<CudaStorage> {
+        let (xs, rows) = self.rows_of(xs, layout)?;
+        let dst = self.dev.alloc_fully_overwritten::<f32>(rows * self.width)?;
+        let func = self.dev.get_or_load_func("swarm_turn_rows", &candle_kernels::QUANTIZED)?;
+        const ROWS_A_LAUNCH: usize = 65535; // gridDim.y
+        for first in (0..rows).step_by(ROWS_A_LAUNCH) {
+            let rows = (rows - first).min(ROWS_A_LAUNCH);
+            let span = first * self.width..(first + rows) * self.width;
+            let (x, y) = (xs.slice(span.clone()), dst.slice(span));
+            let cfg = self.grid(rows, 1..=256);
+            let mut builder = func.builder();
+            builder.arg(&x);
+            builder.arg(&self.scaled);
+            builder.arg(&y);
+            let [each, groups, repeats] = self.heads.map(|n| n as i32);
+            barg!(builder, self.width as i32, self.block as i32, each, groups, repeats, i32::from(back));
+            unsafe { builder.launch(cfg) }.w()?;
+        }
+        Ok(CudaStorage::wrap_cuda_slice(dst, self.dev.clone()))
+    }
+}
+
+/// Threads of a block of the PTQ1_0 kernel.
+const PTQ_THREADS: usize = 128;
+
+/// The weight rows one block of threads answers, of a weight `blocks` of 128 wide: four, and
+/// twelve of a narrow one whose sums for several rows of the input still fit. Measured one
+/// 19.5 MB product at a time (RTX 3070 Laptop, 2027-01-01; the read alone takes 52.7 us): two
+/// input rows by a weight 5,120 wide 80.6 us by fours and 75.8 by twelves, four 140.8 and
+/// 127.0; by one 17,408 wide 75.3 and 108.8.
+fn ptq_rows_a_block(rows: usize, blocks: usize) -> usize {
+    if rows > 1 && blocks <= 40 {
+        12
+    } else {
+        4
+    }
 }
 
 /// SwarmLLM patch: an activation's Q8_1 rows as candle's vector kernels read
@@ -1351,7 +1529,7 @@ fn stream_is_capturing(dev: &CudaDevice) -> bool {
 }
 
 /// Per device ordinal (the first 16), one bit per weight type
-/// (`GgmlDType::to_u32`): the few-rows kernel's shared-memory limit is raised.
+/// (its place in `GgmlDType`): the few-rows kernel's shared-memory limit is raised.
 static MMQ_FEW_ROWS_READY: [std::sync::atomic::AtomicU64; 16] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
@@ -1363,7 +1541,7 @@ static MMQ_FEW_ROWS_TRIED: [std::sync::atomic::AtomicU64; 16] =
 /// The slot and bit of `dtype` on this device, or `None` past the 16th card.
 fn mmq_few_rows_slot(dev: &CudaDevice, dtype: GgmlDType) -> Option<(usize, u64)> {
     let ordinal = dev.cuda_stream().context().ordinal();
-    let bit = 1u64.checked_shl(dtype.to_u32())?;
+    let bit = 1u64.checked_shl(dtype as u32)?;
     (ordinal < MMQ_FEW_ROWS_READY.len()).then_some((ordinal, bit))
 }
 
@@ -2668,6 +2846,12 @@ impl QCudaStorage {
             GgmlDType::Q2_0 => {
                 deq::<crate::quantized::BlockQ2_0>(&buffer, block_len, &mut out)
             }
+            GgmlDType::Pq2_0 => {
+                deq::<crate::quantized::BlockPq2_0>(&buffer, block_len, &mut out)
+            }
+            GgmlDType::Ptq1_0 => {
+                deq::<crate::quantized::BlockPtq1_0>(&buffer, block_len, &mut out)
+            }
         }
 
         self.device
@@ -3123,6 +3307,8 @@ impl QCudaStorage {
                     | GgmlDType::Iq1S
                     | GgmlDType::Iq1M
                     | GgmlDType::Q2_0
+                    | GgmlDType::Pq2_0
+                    | GgmlDType::Ptq1_0
             );
             if let Some(out) = mma {
                 out
