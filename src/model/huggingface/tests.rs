@@ -550,6 +550,13 @@ fn the_search_lists_only_the_model_files_of_a_repo() {
         "vectors/autonomy/greedy.raw.gguf",
         "vectors/greedy.unit.gguf",
     ]);
+    let untagged = page(&["llava-v1.5-7b.gguf", "mmproj-model-f16.gguf"]);
+    let (files, family) = super::search::offered(untagged, Some("clip"));
+    assert_eq!(
+        (files.len(), family),
+        (1, None),
+        "a model that names no format"
+    );
     let (files, _) = super::search::offered(vectors, Some("controlvector"));
     assert!(files.is_empty());
     // Beside the models of the Hub's 100 most downloaded uploads, 2026-12-27, and of the

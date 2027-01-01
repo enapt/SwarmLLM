@@ -5655,8 +5655,9 @@ release holds and serves such parts like any other.
   build cannot run: of the fifteen most downloaded Qwen3.8 27B and Qwen4 uploads eight, 810,000,
   467,000, 401,000 and 368,000 downloads a month among them. `search::a_models_family` answers
   `None` for those, which is what a page without the field has: the file's own header judges it when
-  it is fetched. On such a page only a file that names its format is offered (`search::offered`),
-  because one of them holds a hundred steering vectors and no model. The table of word groups by
+  it is fetched. On a steering vector's page only a file that names its format is offered
+  (`search::offered`), because one of them holds a hundred vectors and no model; beside an image
+  reader a file without a format in its name (`llava-v1.5-7b.gguf`) is the model. The table of word groups by
   itself (`ple-…`, `…-PLE-Q4`, `…-engram-…`) and a build made to be used beside one (`…-no-ple`) are
   no model files (`is_a_word_table_or_lacks_it`).
 

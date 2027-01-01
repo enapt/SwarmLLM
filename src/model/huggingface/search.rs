@@ -162,15 +162,16 @@ fn a_models_family(named: &str) -> Option<&str> {
 }
 
 /// What a repository's own page offers: its model files ([`model_files`]) and their family
-/// ([`a_models_family`]). Where HuggingFace read a file beside the model, only a file that
-/// names its format is taken for one: a page may hold a hundred steering vectors and no model.
+/// ([`a_models_family`]). Where HuggingFace read a steering vector, only a file that names its
+/// format is taken for a model: a page may hold a hundred vectors and no model. Beside an image
+/// reader or a guess helper, which are told by their own names, `llava-v1.5-7b.gguf` is one.
 pub(super) fn offered(
     siblings: Vec<HfFileInfo>,
     named: Option<&str>,
 ) -> (Vec<HfFileInfo>, Option<String>) {
     let mut files = model_files(siblings);
     let family = named.and_then(a_models_family);
-    if named.is_some() && family.is_none() {
+    if named == Some("controlvector") {
         files.retain(|f| extract_quant_tag(&f.rfilename).is_some());
     }
     (files, family.map(String::from))
