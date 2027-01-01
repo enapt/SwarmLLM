@@ -14269,6 +14269,28 @@ one binary: with the drafter in system memory 8.9 and 8.8 words a second (a draf
 still pays. The read of 12-28 that found no gain compared it with the lessons, which had the card's place by then (§ "Every reply teaches its own guesser"). A drafter the card
 has room for is as before. A/B `SWARMLLM_BLOCK_DRAFTER_IN_RAM=1`. Card test: `a_drafter_goes_to_system_memory_only_where_the_card_guesses_nothing`.
 
+**It starts from the prompt's newest 64 rows, and from its last record (2027-01-01).** A drafter reads the model's outputs at the prompt's positions before its first
+guess, up to 2,048 of them (`BLOCK_PROMPT_ROWS`). On a card that is 15-30 ms. On a processor it was 1.3-3 ms a row of Qwen3.8 27B's (2 GB, Q8_0): 2-5 s of every reply to a long question, spent on
+a PROBE of a drafter the reply had already turned down, and seen in no figure — the closing line gives a draft's median. Three faults, one each:
+- **The rows** (`block_drafter::prompt_rows`): 64 on a processor (`PROMPT_WINDOW`, what a split's drafter always started from), 2,048 on a card. On a card the rows pay: Qwen3.5 4B, 256 words on
+  questions of 1,200-1,800 tokens, 4.06 / 5.73 / 3.50 and 3.63 / 4.25 / 3.13 words a check from all of them, 2.42 / 3.37 / 3.07 and 2.81 / 3.51 / 2.80 from 64, 2.88 / 3.37 / 3.20 from 256. On a
+  processor they cost at every draft after, too (Qwen3 4B, Q4_K_M, its pinned DFlash 2: 25-33 ms a draft from 2,048, 16-22 from 64), and the reply is slower for them: 16.0 / 24.8 / 18.8
+  words a second from 2,048, 22.8 / 23.0 / 21.3 from 64, 17.5 / 22.4 / 16.2 with no drafter; 256 and 64, two runs each: 23.7 and 23.4 on average. As built, with the last record carried: 22.5 / 26.9 / 17.9 against
+  17.7 / 24.0 / 16.6 with none.
+- **The price**: a draft that took in more than 64 rows is no longer recorded as what a draft costs (`BlockGuesses::A_ROUNDS_ROWS`): one such figure turned the drafter down for the rest of the reply.
+- **The cores**: a prompt's rows went through the drafter's first weight (`context_rows`, the larger half of the work) outside `in_phase_pool`, on the contribution level's cores, where the
+  layers' half ran on the owner's. In it: 3 → 1.34 ms a row.
+
+The 27B (UD-IQ2_XXS, 58 of 64 layers on an 8 GB card, drafter in system memory, 80 words, one binary's arms; `~/swarmllm-gate/n0101/{drafters,rows}.sh`), long summary / list / "who": 7.9-8.7 / 8.5-10.4 /
+14.5-16.4 words a second before, **13.6-15.0 / 13.2-14.0 / 21.5-24.5** now, 13.9-14.8 / 14.2-14.3 / 26.4-27.7 with no drafter. Short questions never paid for the rows. A drafter at a split's END on a processor is cut the same way
+(`take_the_prompt` is its first feed too), which was not measured apart.
+
+**A reply on the processor starts from the drafter's last record** (`BlockDrafter::last_record`, worth one round): tried afresh, a drafter that loses to plain steps there cost each reply a dozen dear
+rounds (the 27B's "explain": 11.9-12.3 words a second against 15.0-16.1 with none). Set aside from the start, it is probed as any guesser is and comes back when a probe pays: 0-1 rounds of it a reply
+where there were 11-12, "explain" 13.2 against 13.5 with none (the next runs of a warm computer, slower in both arms). Not on a card: a round is cheap there
+and one reply's all-or-nothing rounds say little of the next. A/B `SWARMLLM_BLOCK_PROMPT_ROWS=<rows>`, `SWARMLLM_BLOCK_RECORD=0`. Prior art: llama.cpp feeds its draft context every row as the prompt is
+read, on any device (`common_speculative_impl_draft_dflash::process`); BanditSpec judges by tokens a unit of time. Test `a_drafter_on_the_processor_starts_from_few_rows_and_its_last_record`.
+
 **Not beside a split's first segment — built, measured slower, dropped (2026-12-19).** The Qwen3.8-27B
 split TH `[0,21)` → AU `[21,62)` → TH `[62,64)` (#635) refused its 2.27 GB drafter for card room while
 its guess head's borrowed output head sat in system memory (#485), so the drafter was offered system

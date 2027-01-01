@@ -88,6 +88,44 @@ pub(crate) const BLOCK_DRAFTER_FILE: &str = "block_drafter.gguf";
 /// eight layers' rows are kept for each, so half as many).
 pub(crate) const BLOCK_PROMPT_ROWS: usize = 2_048;
 
+/// The newest of a prompt's rows a drafter starts from: [`BLOCK_PROMPT_ROWS`]
+/// on a card, and on the processor as few as a split's drafter starts from
+/// (`PROMPT_WINDOW`).
+///
+/// A card takes 1,800 rows in in 15-30 ms, and from all of them a Qwen3.5 4B's
+/// drafter kept 3.1-5.7 words a check of a long question, from 64 2.4-3.5. A
+/// processor took 1.3-3 ms a ROW of Qwen3.8 27B's, before the first guess: 2-5
+/// seconds of every reply to a long question. And each draft after read them
+/// all again: 25-33 ms of Qwen3 4B's against 16-20 from 64 rows, so questions
+/// of 1,200 to 1,800 tokens were answered at 16-25 words a second from 2,048
+/// rows, 21-23 from 64 and 16-22 with no drafter (2027-01-01). A/B
+/// `SWARMLLM_BLOCK_PROMPT_ROWS=<rows>` (read once), on any device.
+///
+/// Prior art: llama.cpp feeds its draft context every row as the prompt is read
+/// (`common_speculative_impl_draft_dflash::process`), on any device.
+fn prompt_rows(on_the_processor: bool) -> usize {
+    static ASKED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| {
+        std::env::var("SWARMLLM_BLOCK_PROMPT_ROWS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+    });
+    let rows = if on_the_processor {
+        crate::inference::pipeline::block_draft::PROMPT_WINDOW as usize
+    } else {
+        BLOCK_PROMPT_ROWS
+    };
+    asked.unwrap_or(rows).clamp(1, BLOCK_PROMPT_ROWS)
+}
+
+/// A/B `SWARMLLM_BLOCK_RECORD=0` (read once): every reply tries its drafter
+/// afresh on the processor too, as before 2027-01-01
+/// ([`BlockDrafter::last_record`]).
+fn a_drafters_record_is_carried() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_BLOCK_RECORD").as_deref() != Ok("0"))
+}
+
 /// The positions a drafter's rotation table covers and the reservation its
 /// cache may be handed; a cache that does not slide ends here
 /// ([`drafter_cache_ends_at`]).
@@ -646,6 +684,8 @@ pub(crate) struct BlockDrafter {
     pub(crate) bytes: u64,
     /// Of [`Self::bytes`], one reply's cache at its longest.
     pub(crate) cache_bytes: u64,
+    /// What its newest rounds wrote, for the next reply ([`Self::last_record`]).
+    record: std::sync::Mutex<crate::inference::dsd_controller::Delivered>,
 }
 
 /// One request's drafter cache: each layer's keys and values of the context
@@ -1387,6 +1427,7 @@ impl BlockDrafter {
             device,
             bytes,
             cache_bytes: shape.cache_at_longest(),
+            record: Default::default(),
         })
     }
 
@@ -1435,6 +1476,7 @@ impl BlockDrafter {
             device: Device::Cpu,
             bytes: 0,
             cache_bytes: 0,
+            record: Default::default(),
         }
     }
 
@@ -1449,10 +1491,54 @@ impl BlockDrafter {
         self.block_size
     }
 
+    /// The newest of a prompt's rows this drafter starts from
+    /// ([`prompt_rows`]).
+    pub(crate) fn prompt_rows(&self) -> usize {
+        prompt_rows(self.device.is_cpu())
+    }
+
+    /// What its newest rounds wrote, which a reply starts from: on the processor
+    /// alone, and worth one round. Tried afresh by every reply, a drafter that
+    /// loses to plain steps there cost each reply a dozen dear rounds (Qwen3.8
+    /// 27B beside an 8 GB card, drafter in system memory: 12 words a second
+    /// against 15-16 without it, 2027-01-01). Not on a card: there a round is
+    /// cheap, and one reply's all-or-nothing rounds say little of the next.
+    pub(crate) fn last_record(&self) -> crate::inference::dsd_controller::Delivered {
+        if !self.device.is_cpu() || !a_drafters_record_is_carried() {
+            return Default::default();
+        }
+        self.record
+            .lock()
+            .map(|r| r.worth_one_round())
+            .unwrap_or_default()
+    }
+
+    /// A reply's rounds so far ([`Self::last_record`]).
+    pub(crate) fn keep_the_record(&self, wrote: &crate::inference::dsd_controller::Delivered) {
+        if let Ok(mut record) = self.record.lock() {
+            *record = wrote.clone();
+        }
+    }
+
     /// Context rows (`[1, n, hidden]`) from the target's kept outputs — one
-    /// `[1, n, hidden]` per [`Self::target_layers`] entry, in that order.
-    pub(crate) fn context_rows(&self, kept: &[Tensor]) -> Result<Tensor, SwarmError> {
-        self.normed(&self.fused(kept)?)
+    /// `[1, n, hidden]` per [`Self::target_layers`] entry, in that order. A
+    /// prompt's on the cores the prompt itself is read on
+    /// (`cpu_pools::in_phase_pool`): the first weight is the larger half of
+    /// taking a row in, and read half the cores' worth of the owner's.
+    pub(crate) fn context_rows(
+        &self,
+        kept: &[Tensor],
+        for_the_owner: bool,
+    ) -> Result<Tensor, SwarmError> {
+        let rows = kept.first().map_or(0, |t| t.dim(1).unwrap_or(0));
+        let on_the_processor = usize::from(self.device.is_cpu() && rows > 1);
+        crate::inference::cpu_pools::in_phase_pool(
+            rows.max(2),
+            on_the_processor,
+            for_the_owner,
+            false,
+            || self.normed(&self.fused(kept)?),
+        )
     }
 
     /// The target's kept outputs through the drafter's first weight, which has

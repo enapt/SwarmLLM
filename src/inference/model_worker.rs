@@ -8562,8 +8562,13 @@ struct BlockGuesses {
     kv_reserve: usize,
     for_the_owner: bool,
     acceptance: crate::inference::dsd_controller::AcceptanceEstimate,
-    /// One round's draft time — one forward, whatever its count.
+    /// One round's draft time — one forward, whatever its count. Never of a
+    /// draft that first took in a prompt ([`Self::A_ROUNDS_ROWS`]).
     draft_ms: crate::inference::dsd_controller::RecentMedian,
+    /// The rows the newest draft took in before it guessed.
+    took_in: usize,
+    /// The reply's first draft, the prompt's rows in it: how many, and how long.
+    first_draft: Option<(usize, f64)>,
     /// A block round's time outside its check and its draft: the rows taken
     /// in, a refused guess's take-back, the bookkeeping. Charged to the
     /// block's record with them, as a plain round's is to the plain step's
@@ -8614,12 +8619,14 @@ impl BlockGuesses {
             for_the_owner: kv_store.serves_the_owner(req_id_str),
             acceptance: crate::inference::dsd_controller::AcceptanceEstimate::recent(),
             draft_ms: Default::default(),
+            took_in: 0,
+            first_draft: None,
             rest_ms: Default::default(),
             upkeep_ms: Default::default(),
             words: None,
             shadow: None,
             shadows: 0,
-            delivered: Default::default(),
+            delivered: drafter.last_record(),
             outpaced: 0,
             rounds: 0,
             proposed: 0,
@@ -8717,7 +8724,17 @@ impl BlockGuesses {
                 "block drafter: {n} prompt rows from {first} of {prompt_len}"
             )));
         }
-        self.make_rows(model, kept, n)?;
+        let most = model.block_drafter().map_or(n, |d| d.prompt_rows());
+        if n > most {
+            let newest = kept
+                .iter()
+                .map(|(layer, rows)| Ok((*layer, rows.narrow(1, n - most, most)?)))
+                .collect::<candle_core::Result<HashMap<_, _>>>()
+                .map_err(SwarmError::internal)?;
+            self.make_rows(model, &newest, most)?;
+        } else {
+            self.make_rows(model, kept, n)?;
+        }
         self.next_pos = prompt_len;
         Ok(())
     }
@@ -8799,6 +8816,11 @@ impl BlockGuesses {
         )
     }
 
+    /// The most rows a draft takes in and still says what a draft costs: a
+    /// prompt's, read before the first guess, took 3-5 s on a processor, and as
+    /// the drafter's price that turned it down for the rest of the reply.
+    const A_ROUNDS_ROWS: usize = Self::MOST_WAITING;
+
     /// Forwards whose rows wait before they are taken in without a draft: a
     /// reply that shares a batch's steps drafts nothing for a while, and nine
     /// layers' rows of every word would be held on the card (~90 KB a word for
@@ -8836,9 +8858,11 @@ impl BlockGuesses {
         let drafter = attached_block_drafter(model)?;
         let chunk = crate::inference::split::BLOCK_CATCH_UP_CHUNK;
         for piece in join_row_pieces(std::mem::take(&mut self.raw), chunk)? {
-            self.waiting.push(drafter.context_rows(&piece)?);
+            self.waiting
+                .push(drafter.context_rows(&piece, self.for_the_owner)?);
         }
         let mut waiting = std::mem::take(&mut self.waiting);
+        self.took_in = waiting.iter().map(|t| t.dim(1).unwrap_or(0)).sum();
         let last = waiting.pop();
         for piece in &waiting {
             drafter.take_in(&mut self.cache, piece, self.kv_reserve, self.for_the_owner)?;
@@ -11408,7 +11432,7 @@ impl LocalSpec {
         });
         let block = self.block.as_ref().map_or(String::new(), |b| {
             format!(
-                " block rounds {} guessed {} kept {} declined {} outpaced {} probes {} unchecked {} draft {} ms rest {} ms upkeep {} ms alpha {:.2} writes {}/s{}",
+                " block rounds {} guessed {} kept {} declined {} outpaced {} probes {} unchecked {} first {} draft {} ms rest {} ms upkeep {} ms alpha {:.2} writes {}/s{}",
                 b.rounds,
                 b.proposed,
                 b.accepted,
@@ -11416,6 +11440,8 @@ impl LocalSpec {
                 b.outpaced,
                 b.probing.probes,
                 b.shadows,
+                b.first_draft
+                    .map_or("-".to_string(), |(rows, ms)| format!("{rows} rows {ms:.0} ms")),
                 b.draft_ms
                     .median()
                     .map_or("-".to_string(), |ms| format!("{ms:.1}")),
@@ -12008,7 +12034,8 @@ impl LocalSpec {
             Ok(guesses) => guesses,
             Err(e) => return block.stop(e.to_string()),
         };
-        if made == ItsCheck::Alone {
+        block.first_draft.get_or_insert((block.took_in, ms));
+        if made == ItsCheck::Alone && block.took_in <= BlockGuesses::A_ROUNDS_ROWS {
             block.draft_ms.record(ms);
         }
         opened.block.draft_ms = ms;
@@ -12527,8 +12554,16 @@ impl LocalSpec {
                 block.delivered.fade();
             }
         }
+        let judged = shadow_kept.is_some();
         if let Some(shadow) = shadow_kept {
             self.judge_the_shadow(shadow);
+        }
+        if let (true, Some(block), Some(drafter)) = (
+            judged || block_round,
+            self.block.as_ref(),
+            model.block_drafter(),
+        ) {
+            drafter.keep_the_record(&block.delivered);
         }
         if let Some(card) = self.card.as_mut().filter(|_| card_round || card_declined) {
             if card_round {
@@ -22324,7 +22359,7 @@ mod local_speculation_tests {
             .iter()
             .map(|l| caught[l].clone())
             .collect();
-        let rows = drafter.context_rows(&kept).unwrap();
+        let rows = drafter.context_rows(&kept, true).unwrap();
         let block = drafter.block_size() - 1;
         // `SWARMLLM_GUESS_TEST_CONTEXT`: `reply` — the reply's own rows only
         // (a split's tail that never saw the prompt's, #428 stage 3); a
@@ -22412,7 +22447,7 @@ mod local_speculation_tests {
         // A fresh cache a draft, every row through `fc` again: the arms
         // differ only in the rows they are handed.
         let kept_by = |kept: Vec<Tensor>, p: usize| -> usize {
-            let rows = drafter.context_rows(&kept).unwrap();
+            let rows = drafter.context_rows(&kept, true).unwrap();
             let mut cache = crate::inference::split::BlockCache::default();
             let guesses = drafter
                 .draft(
@@ -22691,7 +22726,7 @@ mod local_speculation_tests {
             .iter()
             .map(|l| caught[l].clone())
             .collect();
-        let rows = drafter.context_rows(&kept).unwrap();
+        let rows = drafter.context_rows(&kept, true).unwrap();
         // (kept, the true outcome's place among the ranked ones, if any).
         let mut rounds: Vec<(usize, Option<usize>)> = Vec::new();
         let mut p = prompt.len();
@@ -22860,7 +22895,7 @@ mod local_speculation_tests {
             .iter()
             .map(|l| caught[l].clone())
             .collect();
-        let rows = drafter.context_rows(&kept).unwrap();
+        let rows = drafter.context_rows(&kept, true).unwrap();
         // Each anchor's rows, best `WIDEST` words first, as (word, log p).
         let mut ranked: std::collections::HashMap<usize, Vec<Vec<(u32, f32)>>> =
             std::collections::HashMap::new();
@@ -25430,6 +25465,72 @@ mod up_front_admission_tests {
         // The first reply's guesser was paid for: it stays.
         assert_eq!(free_the_guessers(table.active(), 1), 1);
         assert_eq!(left(&mut table), 1);
+    }
+
+    /// **On the processor a drafter starts from a prompt's newest 64 rows, and a
+    /// reply from what the last one's guesses wrote** (2027-01-01); a draft that
+    /// first took in a prompt is no price for the next.
+    #[test]
+    fn a_drafter_on_the_processor_starts_from_few_rows_and_its_last_record() {
+        use candle_core::{DType, Device, Tensor};
+        let growth = KvGrowth::flat(1000);
+        let budget = growth.bytes_for(8192) + (4 << 20);
+        let mut model = whole_windowed_model_with_budget(8192, &[None, None], growth, budget);
+        assert!(model.a_placeholder_drafter_beside(1 << 20));
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let starts_from = |prompt: usize| {
+            let wide = (1, prompt, model.hidden_dim);
+            let rows = HashMap::from([(0, Tensor::zeros(wide, DType::F32, &Device::Cpu).unwrap())]);
+            let mut block = BlockGuesses::for_model(&model, &kv, "r").expect("a drafter");
+            block.take_the_prompt(&model, prompt, &rows, 0).unwrap();
+            assert_eq!(block.next_pos, prompt, "the reply goes on where it is");
+            block.catch_up(&model, prompt).unwrap();
+            block.took_in
+        };
+        assert_eq!(starts_from(20), 20);
+        let prompt = 300;
+        assert_eq!(starts_from(prompt), 64);
+
+        // Ten rounds of 2 words in 200 ms: the next reply starts from that pace,
+        // and its own first round counts for more.
+        let pace = || BlockGuesses::for_model(&model, &kv, "r").unwrap().delivered;
+        assert_eq!(pace().per_ms(), None, "nothing is known of it here");
+        let mut wrote = crate::inference::dsd_controller::Delivered::default();
+        (0..10).for_each(|_| wrote.record(2, 200.0));
+        model.block_drafter().unwrap().keep_the_record(&wrote);
+        let mut next = pace();
+        assert!((next.per_ms().unwrap() - 0.01).abs() < 1e-9);
+        next.record(8, 200.0);
+        assert!(next.per_ms().unwrap() > 0.025, "{:?}", next.per_ms());
+
+        // The price of a draft is a round's, not the prompt's.
+        let mut spec = LocalSpec::new(Default::default(), &[1, 2, 3], &model, false);
+        spec.block = BlockGuesses::for_model(&model, &kv, "r");
+        let mut drafted = |took_in: usize, ms: f64| {
+            spec.block.as_mut().unwrap().took_in = took_in;
+            let mut opened = Opened {
+                began: std::time::Instant::now(),
+                settling: false,
+                plain_now: false,
+                room: 7,
+                found: Vec::new(),
+                worth: 0,
+                probe: false,
+                long_copy: false,
+                declined: false,
+                head_wants: false,
+                block: BlockTurn::default(),
+            };
+            spec.the_block_guessed(&mut opened, 3, Ok(vec![7]), ms, ItsCheck::Alone);
+            spec.block.as_ref().unwrap().draft_ms.median()
+        };
+        assert_eq!(drafted(prompt, 4_000.0), None);
+        assert_eq!(drafted(2, 100.0), Some(100.0));
+        assert_eq!(
+            spec.block.unwrap().first_draft,
+            Some((prompt, 4_000.0)),
+            "the closing line still says what the prompt took"
+        );
     }
 
     /// **A block drafter lends its room as a sibling does** (2026-12-27): beside

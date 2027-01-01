@@ -8,6 +8,7 @@ paths:
   - "src/inference/split/row_tree.rs"
   - "src/inference/split/shared_kv_head.rs"
   - "src/inference/split/end_drafter.rs"
+  - "src/inference/split/block_drafter.rs"
   - "src/inference/pipeline/far_source.rs"
   - "src/inference/pipeline/whose_round.rs"
   - "src/inference/pipeline/rows_behind.rs"
@@ -31,6 +32,14 @@ asked (`SharedKvHead::shape_here`) and reads the cache's rows in place (`Seen::a
 `SWARMLLM_FAR_GUESSES=0`.
 
 → `docs/invariants/inference.md` § "A split's next guesses are made where it ends"
+
+## A block drafter on the processor starts from 64 of a prompt's rows and its last record
+
+**`block_drafter::prompt_rows`** (2,048 on a card, where the rows cost 15-30 ms and pay; 64 on a processor, where they cost seconds and slow every draft) is the one
+answer, cut in `BlockGuesses::take_the_prompt`. A draft that took in a prompt is never recorded as a draft's price. `BlockDrafter::last_record` starts a reply on the processor
+from what the last one's rounds wrote. Work on a prompt's rows runs in `cpu_pools::in_phase_pool`. A/B `SWARMLLM_BLOCK_PROMPT_ROWS`, `SWARMLLM_BLOCK_RECORD=0`.
+
+→ `docs/invariants/inference.md` § "In system memory beside a card with no room for it"
 
 ## A block drafter sits where a split ENDS too, short of the near layers' rows (#772)
 

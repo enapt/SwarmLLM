@@ -6478,16 +6478,21 @@ mod tests {
             None,
             "a refusal's time is no round's"
         );
+        // A busy machine answers later than it was held for: no more than the
+        // longest whole round took.
+        let mut longest = 0f64;
         for _ in 0..3 {
+            let began = std::time::Instant::now();
             run_one_two_peer_round(&state, &segments, held_for, false).await;
+            longest = longest.max(began.elapsed().as_secs_f64() * 1000.0);
         }
         let timed = state
             .observed_tail_round(&last, &model)
             .expect("three rounds were timed");
         assert_eq!(timed.layers, 4);
         assert!(
-            (99.0..120.0).contains(&timed.ms),
-            "120 ms held less the 20 ms the planner charges for the link: {timed:?}"
+            (99.0..=longest - 20.0).contains(&f64::from(timed.ms)),
+            "120 ms held, {longest:.0} at most, less the 20 ms the planner charges for the link: {timed:?}"
         );
         assert_eq!(state.observed_tail_round(&first, &model), None);
         assert_eq!(state.observed_latency_ms_per_layer(&last, &model), None);

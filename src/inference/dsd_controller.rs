@@ -1037,6 +1037,16 @@ impl Delivered {
         self.ms *= Self::KEEP;
     }
 
+    /// The same pace with the weight of one round at most: a start the reply's
+    /// own first round outweighs.
+    pub fn worth_one_round(&self) -> Self {
+        let share = 1.0 - Self::KEEP;
+        Self {
+            tokens: self.tokens * share,
+            ms: self.ms * share,
+        }
+    }
+
     /// Tokens per millisecond, once a round has been recorded.
     pub fn per_ms(&self) -> Option<f64> {
         (self.ms > 0.0).then_some(self.tokens / self.ms)
