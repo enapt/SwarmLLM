@@ -8561,7 +8561,8 @@ the model stayed loaded. Two things were in the way. The pool reloaded only a pl
 with less free than at load was taken for another program's doing (`Shortfall::TakenSinceLoad`), when what was gone was its own working memory and what
 Windows keeps. The first fix alone changed nothing: the same refusals, and no reload in the log. Now a planned split is loaded again once, with its
 conversation's room kept (`SplitCard::keeping_its_conversation`) and bounded by what the DRIVER gives (`as_the_driver_gives`); its next refusal is
-judged like any other placement fitted to a long prompt, so it cannot loop. Tests `a_split_that_refused_a_prompt_keeps_the_room_it_plans`,
+judged like any other placement fitted to a long prompt, so it cannot loop. Seen on the card the same day, 59 of 64 layers: 10,652 tokens needed 587 MB, 460 were there
+and 631 had been at load: refused, loaded again with 57 layers, answered; 17,712 tokens: 53 layers. A second question as long was answered without another load. Tests `a_split_that_refused_a_prompt_keeps_the_room_it_plans`,
 `a_card_short_since_the_load_asks_for_a_placement_with_more_room`.
 
 **Tests.** `a_whole_placement_fitted_to_a_long_prompt_keeps_room_for_it`: the reading that keeps the 14B whole

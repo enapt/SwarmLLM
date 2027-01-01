@@ -203,21 +203,24 @@ Weighed and not taken: off for a model above half the memory; only where 1.2x fa
 `SWARMLLM_APPLE_GRAPHICS=0` turns them off, `any` takes a chip that calls itself older than an M1 (GitHub's), `SWARMLLM_APPLE_ATTENTION=0`
 leaves them the products alone.
 
-**The first real chip (an M4 with 16 GB, its owner's field report, 2026-12-31, v0.3.371: the products alone, switched on by hand).** Qwen3.5 4B Q4_K_M,
-prompts of 3,483 to 3,505 tokens, asked on the Mac itself, off and on in turns:
+**What the first owner's report asked for (v0.3.371, the products alone, switched on by hand).** No fault, but nothing in the log said whether the chip had worked, and the words could
+not be judged: `swarmllm chat` showed a blank where the model was still thinking. The log now says after every prompt what each side did of it, and the chat shows the thinking.
 
-| | off | on |
+**Are the words right? (2027-01-01, products and attention, run 53074376050, GitHub's virtual M1, branch `bench/mac-replies`.)** Six models (Llama 3.2 3B, Qwen2.5 0.5B, Qwen3 4B,
+Qwen3.5 4B, Phi-3.5 mini, Gemma 3 4B), three prompts of 1,148 to 2,475 tokens each (a document, five questions with one answer, code), read with the chip and without, up to 200 words written
+greedily. Four pairs are the same words, all of them the questions; fourteen part somewhere. No fault, and no wrong fact in an answer.
+
+The judge is llama.cpp on a card, whose activations are floats as the chip's are (the processor's are rounded to 8 bits): each reply's own tokens, word by word.
+
+| | read by the chip | by the processor |
 |---|---|---|
-| prompt, tokens a second, model loaded | 113-118 | 160-168 (1.43x) |
-| first word, s | 29.7-31.1 | 20.9-22.1 |
-| writing, tokens a second | 36.2 | 37.4 |
-| seconds of the chip's time a prompt (macOS) | 0 | 9.2-9.5 |
+| first choice, the 14 pairs that part | 91.5-99.5% | 91.0-100% |
+| mean log-probability a word, by pair | better in 6 | better in 8 |
+| behind the first choice where they part | 0-0.90, one 3.75 | 0-0.66 |
 
-So the estimate above (1.2x at 8,000, 1.45x at 512) was low, and a reply is not written slower after it. No fault. One pair asked over the network, another upload
-of the model, gained 1.09x (127 and 138 tokens a second, 6.1 s of the chip's time), the node busy with its own upkeep during the second; why is not known.
-
-**The words were not verified there**: every reply was empty, on and off, because `swarmllm chat` showed the answer and not the thinking, and the model was still thinking
-at 4,000 tokens. It shows both now, and the log says after every prompt what each side did of it.
+**The one of 3.75 is not the chip's.** Gemma 3 4B's first word after the document: the same word comes first on an x86 processor with no chip near it, and on llama.cpp's own processor build, where
+its card build puts it third. The two builds of llama.cpp are as far apart there (1.0 to 2.2 a score over the last five positions) as ours are from either. So a Gemma's near choice is judged
+by both builds, or not at all. The first thing to run was that control, not the kernels.
 
 **To be read after the release that has it:** the first M-series peer's `apple_graphics`, and its prompt speed before and after.
 

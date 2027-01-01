@@ -112,7 +112,7 @@ stream, because a header cannot be revised once sent.
 2. Install NVIDIA drivers if needed
 3. Check you downloaded a GPU build (`-gpu` on Windows, `-cuda` on Linux)
 4. On Linux the card must be an NVIDIA RTX 30-series or newer; older cards use the processor automatically and say so in the log
-5. Macs run on the processor only for now
+5. A Mac with an Apple chip uses its graphics chip to read questions and its processor to write; the dashboard says whether it is in use
 
 **WSL2 users:** The CUDA driver comes from your Windows NVIDIA driver. Check that `/usr/lib/wsl/lib/libcuda.so.1` exists and add to your `~/.bashrc`:
 ```bash

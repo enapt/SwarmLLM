@@ -240,23 +240,23 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.371-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.372-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.370 release check, timed on the downloaded release -->
+<!-- from the v0.3.371 release check, timed on the downloaded release -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 93–97 | 2,320–2,330 |
-| Qwen2.5 14B | card and processor (too big for the card) | 15.3–15.6 | 720–730 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 40–49 | 1,030–1,070 |
-| Llama 3.2 3B | the processor only | 19.4–22.8 | 150–160 |
+| Qwen2.5 Coder 7B | the graphics card | 84–88 | 1,890–2,150 |
+| Qwen2.5 14B | card and processor (too big for the card) | 13.2–13.6 | 630–690 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 45–46 | 910–960 |
+| Llama 3.2 3B | the processor only | 20.4–20.6 | 120–140 |
 <!-- release-check:end -->
 
 **With a helper.** For many popular models SwarmLLM also fetches a small helper
@@ -314,7 +314,6 @@ several words.
 | Qwen2.5 14B, half on each, set to "Start and finish on this computer" | 16.9–24.1 | 6.5–11.6 |
 | Qwen3.5 9B, about half on this laptop and half in Australia, a smaller Qwen 3.5 guessing on this laptop's card | 11.2–25.1 | 9.9–16.3 |
 | Mistral 7B, a third on this laptop and the rest in Australia | 34.3–35.4 | 23.7–24.4 |
-| Mistral 7B, about a quarter on this laptop without its graphics card and the rest in Australia | 12.2–12.7 | 10.0–10.3 |
 | GLM-4 9B, a third on this laptop and the rest in Australia | 38.0–39.3 | 12.6–13.0 |
 | Qwen3.8 27B, a third on this laptop and the rest in Australia (too big for either card) | 13.9–18.1 | 8.3–11.5 |
 | Gemma 4 12B, a fifth on a home server without a graphics card, most on this laptop and the end in Australia | 12.3–15.1 | 8.0–9.1 |
@@ -479,9 +478,9 @@ others](https://enapt.github.io/SwarmLLM/comparison.html).)
 **What do I need?** A Windows, Linux or Apple-chip Mac computer, ideally with
 8 GB of memory or more, and a few gigabytes of free disk space per model. A
 graphics card makes it much faster but isn't required; the
-[download table](#swarmllm) shows which ones it uses. A Mac runs models on the
-processor for now — slower than a PC with a gaming card, but a MacBook Air runs
-the smaller models.
+[download table](#swarmllm) shows which ones it uses. A Mac with an
+Apple chip reads your question on its graphics chip and writes on the processor:
+slower than a PC with a gaming card, but a MacBook Air runs the smaller models.
 
 **Will it slow my computer down?** It can, while it's answering someone.
 SwarmLLM keeps a slice of your graphics card free and fits around whatever
@@ -592,7 +591,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(6207 lib tests + 81 integration tests) before it ships, and regular
+(6259 lib tests + 81 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 

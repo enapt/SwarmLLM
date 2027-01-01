@@ -8,7 +8,7 @@ Download the right file for your system from the [GitHub Releases page](https://
 |---|---|
 | **Windows** (NVIDIA graphics card) | `swarmllm-windows-x86_64-gpu.zip` |
 | **Windows** (AMD or Intel graphics, no graphics card, or not sure) | `swarmllm-windows-x86_64-cpu.zip` |
-| **Mac** (Apple chip — M1 or newer) | `swarmllm-macos-aarch64.tar.gz` (runs on the processor; no graphics acceleration yet) |
+| **Mac** (Apple chip — M1 or newer) | `swarmllm-macos-aarch64.tar.gz` (reads questions on the graphics chip, writes on the processor) |
 | **Mac** (Intel chip, 2013 or newer) | `swarmllm-macos-x86_64.tar.gz` (runs on the processor) |
 | **Linux** (most distros) | `swarmllm-linux-x86_64.AppImage` (or `swarmllm-linux-x86_64.tar.gz` for a terminal) |
 | **Linux** (NVIDIA GPU) | `swarmllm-linux-x86_64-cuda.AppImage` (or `swarmllm-linux-x86_64-cuda.tar.gz`) |
@@ -291,9 +291,10 @@ cargo build --release --features cuda
 ```
 The build command for each release variant is in `CONTRIBUTING.md`.
 
-For Apple Silicon: the default build runs on CPU. A Metal-accelerated
-build is on the roadmap but not yet implemented (no `metal` Cargo
-feature exists yet); until then, use the default `cargo build --release`.
+For Apple Silicon, use the default `cargo build --release`: it reads questions
+on the Mac's graphics chip by itself and writes on the processor. There is no
+Cargo feature to set. `SWARMLLM_APPLE_GRAPHICS=0` in the environment turns the
+graphics chip off.
 
 ## Open the Dashboard
 

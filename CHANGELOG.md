@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.3.372-alpha] — 2027-01-01
+
+**Macs with an Apple chip read your questions on their graphics chip.** (#1)
+- Llama 3.2 3B read a question of 4,320 tokens in 61 seconds instead of 120 on GitHub's virtual M1, the only Mac we can time it on. The chip gains most on models of 3 billion weights and more; the processor still writes the reply.
+- It is on by itself, and guarded: results are checked, the processor takes over at the first wrong one, and a chip that stops answering is left alone from then on. We compared 18 pairs of replies from six models, read by the chip and by the processor, on GitHub's Macs: where the words part, both are close choices for the same model in llama.cpp, and questions with one right answer got it both ways. The log says after each question how much the chip did. `SWARMLLM_APPLE_GRAPHICS=0` switches it off.
+
+**More model files run, and larger models fit smaller computers.**
+- Files stored below three bits a weight (IQ1, IQ2, IQ3 and Q2_0) and in NVIDIA's NVFP4 format now run, on the processor and on a graphics card. They let a large model fit a small computer, at some cost in quality, so SwarmLLM does not pick one for you while another model can answer.
+- With the smallest of them, Qwen3.8 27B runs on a laptop with an 8 GB graphics card at 17 to 21 tokens a second, or 10 to 20 while other programs hold 700 MB of the card, and reads a question of 1,800 tokens in 3.3 to 4.7 seconds. The card holds most of the model and the processor the last few layers.
+- Inkling 2 runs. On the same laptop Inkling-2-Mini writes 17 to 19 tokens a second.
+- A model whose file this version cannot read is refused by name before it is downloaded, not after.
+
+**Qwen 3.5 and 3.8 read long questions faster.**
+- A question of 1,800 tokens to Qwen3.5 4B is read in about 1 second instead of 3.6 where part of the model is on the processor, and in 0.6 seconds instead of 0.7 where all of it is on the card. A model too big for the card also keeps its word table in the computer's memory now, so more of its layers fit.
+
+**The first question after an install or an update starts sooner.**
+- The graphics driver compiled hundreds of small programs before the first word, most of them never used. Now it compiles the ones a model needs. On our test laptop the first word of a 7B model came after 2 to 3 seconds instead of 12 to 13. The wait comes once, after an install or a driver update.
+
+**Small helpers for two more models.** Qwen3 1.7B and Qwen3.5 2B write up to twice as fast on a processor, and about a third faster on a card, with a helper that guesses the next words. It is fetched by itself, as for the larger ones.
+
+**Fixed.**
+- On Windows, a model too large for the graphics card could get fewer of its layers there than it had room for when you switched to it from other models. On an 8 GB card, a 27B asked after two smaller models got 55 of its 64 layers on the card and wrote 10 to 14 tokens a second. Asked first, it got 61 and wrote 19 to 21.
+- On Windows, a model that only just fits the graphics card could load and then refuse every question with "not enough free memory". The program now counts the memory Windows keeps for the desktop.
+- A model split between the graphics card and the processor could refuse every question above a few thousand tokens for as long as it stayed loaded, where the card had less room than the plan had counted on. It is now loaded again with room for the question.
+- `swarmllm chat` showed a blank where a model spent its whole reply thinking. It now shows the thinking, and says how to give the model more room.
+- On a virtual machine whose host took memory back, the log now says when SwarmLLM is about to ask for it and when it has begun, not only how it ended.
+
 ## [0.3.371-alpha] — 2026-12-31
 
 **gpt-oss-20b writes faster on a graphics card it does not fit.** (#366)

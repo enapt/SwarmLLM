@@ -150,6 +150,7 @@ The RoPE column is llama.cpp's per-architecture choice (`llama_model_rope_type`)
 | **GLM-4** | Interleaved | No | Partial RoPE, extreme GQA (16:1) |
 | **gpt-oss** | Contiguous, YaRN scaling | Yes, and on the attention's output | Mixture of experts kept in MXFP4, a 4-bit format; one attention "sink" per head (a share of attention that goes to no word); a 128-word window on every other layer; biases on the choice of experts and on every expert. Its replies come as channels — reasoning, then the answer or a tool call — read as llama.cpp reads them, so the reasoning is kept apart from the answer. Checked against llama.cpp on gpt-oss-20b on the processor (since 0.3.268) and on an NVIDIA card, which reads MXFP4, the sinks and the expert biases itself (since 0.3.269) |
 | **Muse Glimmer** (30B) | Interleaved, on the windowed layers only | No | A dense model with a gate on each layer's attention; three layers in four see only the last 2,048 positions, and the fourth sees everything without turning it. Checked on the real 30B against llama.cpp. |
+| **Inkling 2** (`inkling2`, `inkling2_loop`) | None: a learned bias by how far back a word lies | No | Every few layers a new residual stream begins and each layer reads a mix of them all; short convolutions stand behind the attention and the experts; Inkling-2-Mini runs its middle layers several times over, each pass with a cache of its own. Checked on the real Mini (Q2_K) against llama.cpp. |
 | **Starcoder2** | Contiguous | Yes | Not supported yet — recognised and refused (a LayerNorm model with biases the loader does not read; no real file loads) |
 
 **Mixture-of-experts layers keep every expert quantized**, one matrix per
@@ -160,10 +161,10 @@ On a graphics card too small for all of it, the experts of as many layers as
 needed are kept in the computer's memory and everything else stays on the
 card; the card runs experts stored as Q2_K-Q6_K, Q8_0, Q4_0, Q4_1, Q5_0,
 Q5_1, IQ4_NL or IQ4_XS.
-Of the `IQ*` quantizations, IQ4_NL and IQ4_XS run, on a card and on the
-processor (up to v0.3.363 on the processor only). The others
-(IQ1_S, IQ3_XXS, …) cannot be read by this engine and are refused with a
-message naming the type; choose a K-quant.
+Every `IQ*` quantization runs, on a card and on the processor, and so do Q2_0
+and NVIDIA's NVFP4. Below three bits a weight a model loses quality, so
+SwarmLLM does not pick such a file for you while another model can answer. The ternary types (TQ1_0, TQ2_0) and
+Q1_0 cannot be read and are refused, by name, before anything is downloaded.
 
 A large model often comes as several files (`…-00001-of-00003.gguf`), in a
 folder of its repository. Pick it like any other: the model browser lists it
