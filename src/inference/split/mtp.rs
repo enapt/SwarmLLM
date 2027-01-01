@@ -775,16 +775,96 @@ pub(super) fn coupled_pick(
     sampling: &crate::types::SamplingParams,
     position: u64,
 ) -> Result<GuessPick, SwarmError> {
-    use crate::inference::sampling::{self, SamplingContext};
     let (likeliest, k) = coupled_candidates(scores, past, sampling)?;
+    Ok(pick_among(&likeliest, k, noise, sampling, position))
+}
+
+/// Both picks of a sampled reply's guess ([`GuessPick`]) among a row's `likeliest`, best first.
+fn pick_among(
+    likeliest: &[crate::inference::sampling::RankedToken],
+    k: usize,
+    noise: &crate::inference::coupled_noise::CoupledNoise,
+    sampling: &crate::types::SamplingParams,
+    position: u64,
+) -> GuessPick {
+    use crate::inference::sampling::{self, SamplingContext};
     let mut ctx = SamplingContext::new(0);
-    let first = likeliest.first().map(|t| t.token);
     let drawn =
-        sampling::sample_coupled_from_top_k(&likeliest, sampling, &mut ctx, noise, position, k);
-    Ok(GuessPick {
+        sampling::sample_coupled_from_top_k(likeliest, sampling, &mut ctx, noise, position, k);
+    GuessPick {
         drawn,
-        likeliest: first.unwrap_or(drawn),
-    })
+        likeliest: likeliest.first().map_or(drawn, |t| t.token),
+    }
+}
+
+/// A head's scores in the machine's memory, one row a guess.
+fn read_back(scores: &Tensor) -> Result<Vec<Vec<f32>>, SwarmError> {
+    scores
+        .to_dtype(DType::F32)
+        .and_then(|t| t.to_vec2::<f32>())
+        .map_err(|e| SwarmError::Internal(format!("next-token head's scores: {e}")))
+}
+
+/// The best word of one row of the whole head's scores and its share of the likelihood
+/// (`guess_worth::how_sure`, every score counted), found on the card that holds them: 68
+/// bytes come back where a row of a 248K vocabulary is a megabyte, copied and then read
+/// twice on the processor for every guess. `None` where the card does not rank them
+/// (`tree_rank::CardRanking`), and the row is read back.
+///
+/// Prior art: llama.cpp samples a draft's word on the backend that holds its scores
+/// (`common/speculative.cpp`, `backend_sampling`).
+#[cfg(feature = "candle-cuda")]
+fn best_on_the_card(scores: &Tensor) -> Result<Option<(u32, f32)>, SwarmError> {
+    use crate::inference::tree_rank::{ranked_on_the_card, CardRanking};
+    let ranked = ranked_on_the_card(scores, 0.0, 1)
+        .map_err(|e| SwarmError::Internal(format!("next-token head: ranking: {e}")))?;
+    Ok(match ranked {
+        CardRanking::Ranked(rows) => rows.first().and_then(|row| row.first()).copied(),
+        CardRanking::NotTaken | CardRanking::NotFinite => None,
+    }
+    .map(|(word, logp)| (word, logp.exp())))
+}
+
+#[cfg(not(feature = "candle-cuda"))]
+fn best_on_the_card(_: &Tensor) -> Result<Option<(u32, f32)>, SwarmError> {
+    Ok(None)
+}
+
+/// What a sampled reply's guess is drawn among, best first, and the draw's `k`.
+type Candidates = (Vec<crate::inference::sampling::RankedToken>, usize);
+
+/// [`coupled_candidates`] of one row of the whole head's scores, found on the card that
+/// holds them, best first and each with its log-probability; `None` as [`best_on_the_card`].
+#[cfg(feature = "candle-cuda")]
+fn coupled_candidates_on_the_card(
+    scores: &Tensor,
+    sampling: &crate::types::SamplingParams,
+) -> Result<Option<Candidates>, SwarmError> {
+    use crate::inference::tree_rank::{top_k_on_the_card, CardTopK};
+    let fail = |e| SwarmError::Internal(format!("next-token head: ranking: {e}"));
+    let vocab = scores.dim(D::Minus1).map_err(fail)?;
+    let k = coupled_guess_reads(sampling, vocab);
+    Ok(match top_k_on_the_card(scores, 0.0, k).map_err(fail)? {
+        CardTopK::Rows(rows) => rows.into_iter().next().filter(|row| !row.is_empty()),
+        CardTopK::NotTaken | CardTopK::NotFinite => None,
+    }
+    .map(|likeliest| (likeliest, k)))
+}
+
+#[cfg(not(feature = "candle-cuda"))]
+fn coupled_candidates_on_the_card(
+    _: &Tensor,
+    _: &crate::types::SamplingParams,
+) -> Result<Option<Candidates>, SwarmError> {
+    Ok(None)
+}
+
+/// Among how many of a row's `words` likeliest a sampled reply's guess is drawn: the
+/// request's own top k where its draw reads only those, else [`COUPLED_GUESS_WORDS`].
+fn coupled_guess_reads(sampling: &crate::types::SamplingParams, words: usize) -> usize {
+    crate::inference::sampling::coupled_draw_reads_only_top_k(sampling, words)
+        .unwrap_or(COUPLED_GUESS_WORDS)
+        .min(words)
 }
 
 /// What [`SplitModel::mtp_coupled_guess`] draws among, and its `k`: a row's
@@ -797,11 +877,9 @@ fn coupled_candidates(
     scores: &[f32],
     past: Option<(usize, &[u32])>,
     sampling: &crate::types::SamplingParams,
-) -> Result<(Vec<crate::inference::sampling::RankedToken>, usize), SwarmError> {
-    use crate::inference::sampling::{self, RankedToken};
-    let k = sampling::coupled_draw_reads_only_top_k(sampling, scores.len())
-        .unwrap_or(COUPLED_GUESS_WORDS)
-        .min(scores.len());
+) -> Result<Candidates, SwarmError> {
+    use crate::inference::sampling::RankedToken;
+    let k = coupled_guess_reads(sampling, scores.len());
     // Ranked past `k` where the reply's own words could repeat a hot one.
     let wider = past.map_or(k, |(_, ids)| k + ids.len().min(k));
     let mut seen = std::collections::HashSet::with_capacity(wider);
@@ -1167,10 +1245,34 @@ impl SplitModel {
     /// only in the rows read. No closure here may hold `self`: on a card build
     /// a `SplitModel` is not `Sync` (gotcha #912).
     pub(crate) fn mtp_guess(&self, row: &Tensor, over: GuessOver<'_>) -> Result<u32, SwarmError> {
-        self.mtp_guesses(row, over)?
+        self.mtp_sure_guess(row, over).map(|(word, _)| word)
+    }
+
+    /// [`Self::mtp_guess`] and how sure the head is of it (`guess_worth::how_sure`), among
+    /// the words read.
+    pub(crate) fn mtp_sure_guess(
+        &self,
+        row: &Tensor,
+        over: GuessOver<'_>,
+    ) -> Result<(u32, f32), SwarmError> {
+        let (scores, past) = match over {
+            GuessOver::Everything => {
+                let logits = self.whole_head_scores(row)?;
+                if let Some(best) = best_on_the_card(&logits)? {
+                    return Ok(best);
+                }
+                (read_back(&logits)?, None)
+            }
+            GuessOver::HotAnd(_) => self.mtp_score_table(row, over)?,
+        };
+        let scores = scores
             .first()
-            .copied()
-            .ok_or_else(|| SwarmError::Internal("next-token head: no row to read".into()))
+            .ok_or_else(|| SwarmError::Internal("next-token head: no row to read".into()))?;
+        let best = crate::inference::sampling::argmax(scores) as usize;
+        let sure = scores.get(best).map_or(0.0, |&top| {
+            crate::inference::guess_worth::how_sure(scores, top)
+        });
+        Ok((word_at(best, past)?, sure))
     }
 
     /// [`Self::mtp_guess`] for a sampled reply (`model_worker::LocalSpec::coupling`):
@@ -1187,7 +1289,8 @@ impl SplitModel {
     /// RTX 3070, 2026-12-19) and lost more than the extra kept words won.
     ///
     /// Its likeliest word comes with it, off the same scores, for the reply to
-    /// judge the two by (`model_worker::GuessPicks`, #690).
+    /// judge the two by (`model_worker::GuessPicks`, #690), and how sure the head is of
+    /// that one (`guess_worth::how_sure`, which reads only the scores near the best).
     pub(crate) fn mtp_coupled_guess(
         &self,
         row: &Tensor,
@@ -1195,14 +1298,27 @@ impl SplitModel {
         noise: &crate::inference::coupled_noise::CoupledNoise,
         sampling: &crate::types::SamplingParams,
         position: u64,
-    ) -> Result<GuessPick, SwarmError> {
-        let (scores, past) = self.mtp_score_table(row, over)?;
+    ) -> Result<(GuessPick, f32), SwarmError> {
+        let (scores, past) = match over {
+            GuessOver::Everything => {
+                let logits = self.whole_head_scores(row)?;
+                if let Some((likeliest, k)) = coupled_candidates_on_the_card(&logits, sampling)? {
+                    let sure = likeliest.first().map_or(0.0, |best| best.logp.exp());
+                    let pick = pick_among(&likeliest, k, noise, sampling, position);
+                    return Ok((pick, sure));
+                }
+                (read_back(&logits)?, None)
+            }
+            GuessOver::HotAnd(_) => self.mtp_score_table(row, over)?,
+        };
         let Some(scores) = scores.first() else {
             return Err(SwarmError::Internal(
                 "next-token head: no row to read".into(),
             ));
         };
-        coupled_pick(scores, past, noise, sampling, position)
+        let top = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sure = crate::inference::guess_worth::how_sure(scores, top);
+        coupled_pick(scores, past, noise, sampling, position).map(|pick| (pick, sure))
     }
 
     /// The best word for each of `rows` (normed, `[.., hidden]`, one guess
@@ -1259,6 +1375,18 @@ impl SplitModel {
             .map(Some)
     }
 
+    /// The whole output head's scores of a guess's rows, where that head is.
+    fn whole_head_scores(&self, rows: &Tensor) -> Result<Tensor, SwarmError> {
+        let hidden = rows.dim(D::Minus1).map_err(SwarmError::internal)?;
+        let rows = rows
+            .to_device(&self.guess_scoring_device())
+            .and_then(|r| r.reshape(((), hidden)))
+            .map_err(|e| {
+                SwarmError::Internal(format!("next-token head to the output head: {e}"))
+            })?;
+        self.guess_logits(&rows)
+    }
+
     /// The scores [`Self::mtp_guesses`] and [`Self::mtp_ranked`] read, one
     /// row a guess: the whole head's, or the hot rows' and then a reply's own
     /// words' — the file's suppressed words added to both (#282) — with the
@@ -1279,10 +1407,8 @@ impl SplitModel {
                 .and_then(|r| r.reshape(((), hidden)))
                 .map_err(err("to the output head"))
         };
-        let table = |t: Tensor| t.to_dtype(DType::F32).and_then(|t| t.to_vec2::<f32>());
         let GuessOver::HotAnd(words) = over else {
-            let logits = self.guess_logits(&rows_on(&self.guess_scoring_device())?)?;
-            return Ok((table(logits).map_err(err("logits"))?, None));
+            return Ok((read_back(&self.whole_head_scores(rows)?)?, None));
         };
         // The hot rows of the head's copy on the card where one is held
         // (#481 (3c)): scored there, beside the block that made the row.
@@ -1305,7 +1431,7 @@ impl SplitModel {
                 .and_then(|s| logits.broadcast_add(&s))
                 .map_err(err("suppressed words"))?;
         }
-        let mut scores = table(logits).map_err(err("hot rows"))?;
+        let mut scores = read_back(&logits)?;
         if let Some((own_rows, ids)) = words {
             // A reply's own words are few, and their rows stay beside the
             // whole head ([`Self::mtp_rows_of`]).
@@ -1323,7 +1449,7 @@ impl SplitModel {
                     .and_then(|s| own.broadcast_add(&s))
                     .map_err(err("suppressed words"))?;
             }
-            for (row, own) in scores.iter_mut().zip(table(own).map_err(err("own words"))?) {
+            for (row, own) in scores.iter_mut().zip(read_back(&own)?) {
                 row.extend(own);
             }
         }

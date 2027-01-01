@@ -21,6 +21,9 @@ use super::{LayerVariant, ModelArch, QMatMul, SplitTokenizer};
 pub(crate) struct PlainSteps {
     ms: [crate::inference::dsd_controller::RecentMedian; 2],
     rounds_since: [u32; 2],
+    /// How often this model's guess head is right by how sure it is, as its last reply left
+    /// it: a greedy reply's at `[0]`, a sampled one's at `[1]` ([`SplitModel::head_is_right`]).
+    head_is_right: [crate::inference::guess_worth::HowOften; 2],
 }
 
 impl PlainSteps {
@@ -1588,6 +1591,15 @@ impl SplitModel {
         let i = usize::from(owner);
         self.plain_steps.ms[i].record_trusting_a_faster(ms);
         self.plain_steps.rounds_since[i] = 0;
+    }
+
+    /// What a reply starts from of how often this model's guess head is right, by how sure it
+    /// is: what the last one, `sampled` alike, ended with.
+    pub(crate) fn head_is_right(
+        &mut self,
+        sampled: bool,
+    ) -> &mut crate::inference::guess_worth::HowOften {
+        &mut self.plain_steps.head_is_right[usize::from(sampled)]
     }
 
     /// A round that checked guesses: one more since the last plain step.

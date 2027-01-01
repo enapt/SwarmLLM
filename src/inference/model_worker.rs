@@ -4289,13 +4289,13 @@ async fn handle_forward(
         }
         out
     };
-    // A model whose layers keep a recurrent state (Qwen 3.5) is saved where
+    // A model whose layers keep a state beside their caches (Qwen 3.5) is saved where
     // this pass is stopped for it (FUTURE_WORK #10): the block every segment
     // of the split computes alike, `RECURRENT_SAVE_BEFORE_END` short of the
     // prompt's end — the next turn's prompt does not repeat this one's end —
     // in its final piece, a plain prompt pass of tokens or hidden states.
     let saves_inside_the_pass = fwd.sequence_num == 0
-        && model.arch.is_hybrid_ssm()
+        && model.arch.keeps_state_beside_its_caches()
         && split_recurrent_save_on()
         && tp_meta.is_none()
         && !pre_embedded
@@ -5124,7 +5124,8 @@ async fn handle_forward(
     let mut prompt_store = None;
     // A model with recurrent layers was saved inside the pass, or not at all:
     // its end is never the next turn's (`recurrent_save_at`).
-    let saved_inside_the_pass = model.arch.is_hybrid_ssm() && split_recurrent_save_on();
+    let saved_inside_the_pass =
+        model.arch.keeps_state_beside_its_caches() && split_recurrent_save_on();
     if saved_inside_the_pass && prompt_cache.is_some() && fwd.sequence_num == 0 && final_piece {
         // A pass that saved nothing new — a turn too short to reach the next
         // save point — answers what it still holds of this prompt: an answer of
@@ -6660,6 +6661,8 @@ struct LocalSpec {
     /// reply runs, so a block round's whole time is weighed against a plain
     /// round's whole time ([`BlockGuesses::rest_ms`]).
     plain_rest_ms: crate::inference::dsd_controller::RecentMedian,
+    /// What the reply's rounds have written of late, whatever guessed in them.
+    pace: crate::inference::guess_worth::Pace,
     /// Whether the reply is the owner's: which of the model's remembered
     /// plain steps it starts from and adds to ([`Self::with_remembered_step`]).
     owner: bool,
@@ -7591,6 +7594,19 @@ struct MtpGuesses {
     steps_ahead: u64,
     /// Which of a sampled reply's two picks its guesses take.
     picks: GuessPicks,
+    /// How often it is right by how sure it is of a guess, from the reply's first round on,
+    /// and its last guesses, which the reply's next words judge (`guess_worth`).
+    learned: Option<crate::inference::guess_worth::HowOften>,
+    /// Whether the reply is sampled, whose record is kept apart (`SplitModel::head_is_right`).
+    sampled: bool,
+    made: crate::inference::guess_worth::Made,
+    /// Guesses the last call made, those not worth checking among them.
+    last_made: usize,
+    /// What a round checking its guesses took outside its forward and the guessing: the
+    /// cache put back after a wrong guess, its rows taken in.
+    rest_ms: crate::inference::dsd_controller::RecentMedian,
+    /// Rounds it guessed in and was sure enough of nothing.
+    unsure: u64,
 }
 
 /// Which word a sampled reply's guesses take: the one drawn with the check's
@@ -7900,7 +7916,19 @@ impl MtpGuesses {
             served_ahead: 0,
             steps_ahead: 0,
             picks: Default::default(),
+            learned: None,
+            sampled: false,
+            made: Default::default(),
+            last_made: 0,
+            rest_ms: Default::default(),
+            unsure: 0,
         }
+    }
+
+    /// Do its guesses say how sure it is of them — the file's own head, not a helper of the
+    /// family's nor what the reply teaches?
+    fn says_how_sure(&self) -> bool {
+        self.lesson.is_none() && !self.by_the_helper
     }
 
     fn active(&self) -> bool {
@@ -8035,6 +8063,10 @@ impl MtpGuesses {
             words.note(tokens, DraftWords::one_in(model));
         }
         self.picks.judge(index_pos, tokens, next);
+        if let Some(learned) = self.learned.as_mut() {
+            let words = tokens.iter().copied().chain([next]);
+            self.made.judge(index_pos, words, learned);
+        }
         Ok(())
     }
 
@@ -8043,7 +8075,8 @@ impl MtpGuesses {
     /// head's forwards run outside the executor's own entry points.
     /// With `coupled`, a sampled reply's guess `j` is drawn with its shared
     /// noise at `place + j` (`SplitModel::mtp_coupled_guess`), else the head's
-    /// likeliest word.
+    /// likeliest word. With `worth`, no more are made than may pay and only the run worth
+    /// its check comes back, maybe none; [`Self::last_made`] says how many were made.
     fn guesses(
         &mut self,
         model: &crate::inference::split::SplitModel,
@@ -8051,6 +8084,7 @@ impl MtpGuesses {
         index_pos: usize,
         gamma: usize,
         coupled: Option<crate::inference::split::CoupledGuessing<'_>>,
+        worth: Option<&crate::inference::guess_worth::Worth>,
     ) -> Result<Vec<u32>, SwarmError> {
         // Judged as a card step (#146 (4)) by what it reads — the rows waiting
         // to be read in and the guesses — where the head is on the card too.
@@ -8061,7 +8095,7 @@ impl MtpGuesses {
                     || (model.guess_head_runs_on_a_card()
                         && self.words.as_ref().is_some_and(|w| !w.whole))),
         ));
-        let out = self.guesses_unpaced(model, next_token, index_pos, gamma, coupled);
+        let out = self.guesses_unpaced(model, next_token, index_pos, gamma, coupled, worth);
         step.end(
             || {
                 let _ = model.device().synchronize();
@@ -8222,6 +8256,7 @@ impl MtpGuesses {
         index_pos: usize,
         gamma: usize,
         coupled: Option<crate::inference::split::CoupledGuessing<'_>>,
+        worth: Option<&crate::inference::guess_worth::Worth>,
     ) -> Result<Vec<u32>, SwarmError> {
         if self.next_pos != index_pos {
             return Err(SwarmError::Internal(format!(
@@ -8276,12 +8311,13 @@ impl MtpGuesses {
         let held = self.cache.len();
         self.real_len = held;
         let mut guessed = Vec::with_capacity(gamma);
+        let mut sure = Vec::with_capacity(gamma);
         self.picks.sent_likeliest = self.picks.takes_the_likeliest();
         let mut picks = Vec::new();
         loop {
-            let guess = match coupled {
+            let (guess, its_word) = match coupled {
                 Some(c) => {
-                    let pick = model.mtp_coupled_guess(
+                    let (pick, its_word) = model.mtp_coupled_guess(
                         &last_row,
                         over,
                         c.noise,
@@ -8289,16 +8325,17 @@ impl MtpGuesses {
                         c.place + guessed.len() as u64,
                     )?;
                     picks.push(pick);
-                    self.picks.sent(pick)
+                    (self.picks.sent(pick), its_word)
                 }
-                None => model.mtp_guess(&last_row, over)?,
+                None => model.mtp_sure_guess(&last_row, over)?,
             };
             if guessed.is_empty() {
                 self.first_ms
                     .record(started.elapsed().as_secs_f64() * 1000.0);
             }
             guessed.push(guess);
-            if guessed.len() >= gamma {
+            sure.push(its_word);
+            if guessed.len() >= gamma || worth.is_some_and(|w| !w.another(&sure)) {
                 break;
             }
             let last = rows_out
@@ -8313,6 +8350,14 @@ impl MtpGuesses {
             )?;
         }
         self.picks.last = (!picks.is_empty()).then_some((index_pos, picks));
+        self.last_made = guessed.len();
+        if let Some(learned) = self.learned.as_mut() {
+            let guesses = guessed.iter().copied().zip(sure.iter().copied()).collect();
+            self.made.note(index_pos, guesses, learned);
+        }
+        if let Some(worth) = worth {
+            guessed.truncate(worth.how_many(&sure));
+        }
         if self.ahead && !guessed.is_empty() {
             self.chain = Some(HeadChain::kept(index_pos, &guessed, rows_out, last_row));
         } else {
@@ -8448,13 +8493,16 @@ impl MtpGuesses {
                     .ok_or_else(|| internal("no row to guess from"))?;
                 // Drawn as a fresh draft that deep would draw it.
                 let guess = match drawn_with.as_ref() {
-                    Some(d) => picks.sent(model.mtp_coupled_guess(
-                        l,
-                        over,
-                        &d.noise(),
-                        &d.sampling,
-                        (c.from_pos + c.tokens.len()) as u64,
-                    )?),
+                    Some(d) => {
+                        let (pick, _) = model.mtp_coupled_guess(
+                            l,
+                            over,
+                            &d.noise(),
+                            &d.sampling,
+                            (c.from_pos + c.tokens.len()) as u64,
+                        )?;
+                        picks.sent(pick)
+                    }
                     None => model.mtp_guess(l, over)?,
                 };
                 c.tokens.push(guess);
@@ -9989,7 +10037,7 @@ async fn handle_block_draft(
                     },
                 );
             let guesses =
-                h.g.guesses(model, d.token, d.index_pos as usize, gamma, coupled);
+                h.g.guesses(model, d.token, d.index_pos as usize, gamma, coupled, None);
             g.words = h.g.words.take();
             let guesses = match guesses {
                 Ok(guesses) => guesses,
@@ -10889,6 +10937,7 @@ impl LocalSpec {
             fixed,
             step_ms: Default::default(),
             plain_rest_ms: Default::default(),
+            pace: Default::default(),
             owner: false,
             check: crate::inference::dsd_controller::CheckCost::for_a_plan(
                 crate::inference::dsd_controller::CheckReach::Here,
@@ -11170,6 +11219,28 @@ impl LocalSpec {
         .map_or(MtpGuesses::FIRST_GUESSES.min(room), |g| g as usize)
     }
 
+    /// What the head's guesses are worth in the round at hand (`guess_worth`): `None` until
+    /// a step and a check have been timed, for a guesser that does not say how sure it is,
+    /// and where every guess is checked as before.
+    fn worth_of_the_heads(&self) -> Option<crate::inference::guess_worth::Worth> {
+        let mtp = self.mtp.as_ref().filter(|m| m.says_how_sure())?;
+        let learned = mtp.learned.clone()?;
+        let step = self.step_ms.median()?;
+        self.check.fit()?;
+        let plain = step + self.plain_rest_ms.median().unwrap_or(0.0);
+        let rest = mtp.rest_ms.median().or(self.plain_rest_ms.median());
+        let most = self.room().min(MtpGuesses::MOST_GUESSES) as u32;
+        let checks = (1..=most).map_while(|g| self.check.predict_beside_a_step(1 + g, step));
+        let checks = checks.map(|ms| ms + rest.unwrap_or(0.0));
+        let plain_pace = 1.0 / plain.max(0.1);
+        Some(crate::inference::guess_worth::Worth {
+            check_ms: std::iter::once(plain).chain(checks).collect(),
+            guess_ms: mtp.guess_ms.median().unwrap_or(0.0),
+            pace: self.pace.per_ms().map_or(plain_pace, |p| p.max(plain_pace)),
+            learned,
+        })
+    }
+
     /// How many guesses the sibling drafter makes this round
     /// ([`SiblingGuesses`]): none before a plain step has been timed,
     /// [`SiblingGuesses::FIRST_GUESSES`] before a check has, then the count
@@ -11400,10 +11471,11 @@ impl LocalSpec {
         });
         let mtp = self.mtp.as_ref().map_or(String::new(), |m| {
             format!(
-                " head rounds {} guessed {} kept {} declined {} probes {} guess {} ms alpha {:.2} writes {}/s next {} words {}{}",
+                " head rounds {} guessed {} kept {} unsure {} declined {} probes {} guess {} ms alpha {:.2} writes {}/s next {} words {}{}",
                 m.rounds,
                 m.proposed,
                 m.accepted,
+                m.unsure,
                 m.declined,
                 m.probing.probes,
                 m.guess_ms
@@ -11422,8 +11494,11 @@ impl LocalSpec {
                     w.committed,
                     if w.whole { " then all" } else { "" }
                 )) + &format!(
-                    " picks {} drawn {} likeliest {}",
-                    m.picks.judged, m.picks.drawn, m.picks.likeliest
+                    " picks {} drawn {} likeliest {}{}",
+                    m.picks.judged,
+                    m.picks.drawn,
+                    m.picks.likeliest,
+                    (m.learned.as_ref()).map_or(String::new(), |l| format!(" right by sureness {l}"))
                 ),
                 m.stopped
                     .as_ref()
@@ -12095,12 +12170,26 @@ impl LocalSpec {
         let mut mtp_round = false;
         let mut mtp_declined = false;
         let mut mtp_guessed = 0;
+        let mut mtp_ms = 0.0;
         let mut mtp_probe = false;
         let mtp_due = head_wants && !block_round;
         #[cfg(test)]
         let mtp_due = mtp_due && self.script.is_none();
         if mtp_due {
-            let mut gamma = self.mtp_guess_count(room);
+            if let Some(mtp) = (self.mtp.as_mut())
+                .filter(|m| m.learned.is_none() && crate::inference::guess_worth::by_sureness())
+            {
+                mtp.sampled = sampling.temperature != 0.0;
+                mtp.learned = Some(model.head_is_right(mtp.sampled).clone());
+            }
+            // By how sure the head is of each guess, where it says so; else by how often its
+            // guesses are kept.
+            let by_sureness = self.worth_of_the_heads();
+            let mut gamma = match &by_sureness {
+                Some(w) if w.another(&[]) => MtpGuesses::MOST_GUESSES.min(room),
+                Some(_) => 0,
+                None => self.mtp_guess_count(room),
+            };
             let priced = self.step_ms.median().is_some() && self.check.fit().is_some();
             if let Some(mtp) = self.mtp.as_mut() {
                 if gamma > 0 {
@@ -12144,15 +12233,21 @@ impl LocalSpec {
                             coupled_head,
                         )
                     } else {
-                        mtp.guesses(model, next_token, index_pos, gamma, coupled_head)
+                        let worth = by_sureness.as_ref();
+                        mtp.guesses(model, next_token, index_pos, gamma, coupled_head, worth)
                     }
                 });
+                if !mtp.says_how_sure() {
+                    mtp.last_made = guessed.as_ref().map_or(0, Vec::len);
+                }
+                if guessed.is_ok() && mtp.last_made > 0 {
+                    mtp_ms = started.elapsed().as_secs_f64() * 1000.0
+                        + std::mem::take(&mut mtp.lesson_ms);
+                    mtp_guessed = mtp.last_made;
+                    mtp.guess_ms.record(mtp_ms / mtp_guessed as f64);
+                }
                 match guessed {
                     Ok(guesses) if !guesses.is_empty() => {
-                        let ms = started.elapsed().as_secs_f64() * 1000.0
-                            + std::mem::take(&mut mtp.lesson_ms);
-                        mtp.guess_ms.record(ms / guesses.len() as f64);
-                        mtp_guessed = guesses.len();
                         found = guesses;
                         worth = found.len();
                         probe = false;
@@ -12328,6 +12423,7 @@ impl LocalSpec {
             mtp_round,
             mtp_declined,
             mtp_guessed,
+            mtp_ms,
             mtp_probe,
             block_round,
             block_declined,
@@ -12367,6 +12463,7 @@ impl LocalSpec {
             mtp_round,
             mtp_declined,
             mtp_guessed,
+            mtp_ms,
             mtp_probe,
             block_round,
             block_declined,
@@ -12446,8 +12543,12 @@ impl LocalSpec {
                 if let Some(block) = self.block.as_mut() {
                     block.rest_ms.record(rest);
                 }
+            } else if mtp_round {
+                if let Some(mtp) = self.mtp.as_mut() {
+                    mtp.rest_ms.record((rest - mtp_ms).max(0.0));
+                }
             } else if round.positions == 1 {
-                self.plain_rest_ms.record(rest);
+                self.plain_rest_ms.record((rest - mtp_ms).max(0.0));
             }
         }
         let plain = self.plain_per_ms();
@@ -12463,7 +12564,34 @@ impl LocalSpec {
                 [plain],
             )
         };
+        // The reply's own pace, which a row of the head's next check must beat: what every
+        // round would usually take, so a stall is not in it.
+        let usual = self.mtp.as_ref().map(|mtp| {
+            let rest = if mtp_round {
+                mtp.rest_ms.median()
+            } else {
+                self.plain_rest_ms.median()
+            };
+            mtp.guess_ms.median().unwrap_or(0.0) * mtp_guessed as f64 + rest.unwrap_or(0.0)
+        });
+        // A plain step at its own price, which a line fitted to checks misses.
+        let forward = match round.positions {
+            1 if !one_off => Some(self.step_ms.median().unwrap_or(round.ms)),
+            _ => check_price,
+        };
+        if let (Some(beside), Some(forward), false) = (usual, forward, settling) {
+            self.pace.round(round.produced.len(), forward + beside);
+        }
         if let Some(mtp) = self.mtp.as_mut() {
+            if let Some(learned) = &mtp.learned {
+                *model.head_is_right(mtp.sampled) = learned.for_the_next_reply();
+            }
+            if mtp_guessed > 0 && !mtp_round {
+                mtp.unsure += 1;
+                if mtp_probe {
+                    mtp.probing.judged(false);
+                }
+            }
             if mtp_round {
                 mtp.rounds += 1;
                 mtp.proposed += round.proposed as u64;
@@ -12668,6 +12796,8 @@ struct Proposed {
     mtp_round: bool,
     mtp_declined: bool,
     mtp_guessed: usize,
+    /// What its guesses took, those not worth checking among them.
+    mtp_ms: f64,
     mtp_probe: bool,
     block_round: bool,
     block_declined: bool,
@@ -25736,7 +25866,7 @@ mod up_front_admission_tests {
         let prompt = [1u32, 2, 3, 4];
         g.take_the_prompt(&model, &prompt, &trunk_rows(4), 0)
             .unwrap();
-        let guessed = g.guesses(&model, 5, 4, 3, None).unwrap();
+        let guessed = g.guesses(&model, 5, 4, 3, None, None).unwrap();
         assert_eq!(guessed.len(), 3);
         assert!(g.cache.on_card(), "from the copy");
 
@@ -25745,7 +25875,7 @@ mod up_front_admission_tests {
         let caught: HashMap<usize, Tensor> = [(layer, trunk_rows(2))].into();
         g.take_the_round(&model, 4, &[5, guessed[0]], 6, &[guessed[0]], Some(&caught))
             .unwrap();
-        let guessed = g.guesses(&model, 6, 6, 3, None).unwrap();
+        let guessed = g.guesses(&model, 6, 6, 3, None, None).unwrap();
         assert_eq!(guessed.len(), 3, "the reply goes on guessing");
         assert!(!g.cache.on_card(), "from the head itself");
     }
@@ -25790,7 +25920,7 @@ mod up_front_admission_tests {
                         history: &[],
                     },
                 );
-            let mut words = g.guesses(&model, 5, 4, now, coupled).unwrap();
+            let mut words = g.guesses(&model, 5, 4, now, coupled, None).unwrap();
             assert_eq!(words.len(), now);
             if deep > now {
                 g.chain.as_mut().unwrap().armed = true;
@@ -25834,7 +25964,7 @@ mod up_front_admission_tests {
             place: 5,
             history: &[],
         };
-        g.guesses(&model, 5, 4, 3, Some(coupled)).unwrap();
+        g.guesses(&model, 5, 4, 3, Some(coupled), None).unwrap();
         let first = g.picks.last.as_ref().expect("both picks kept").1[0];
         let instead = (0..).find(|w| ![first.drawn, first.likeliest].contains(w));
         let caught: HashMap<usize, Tensor> = [(layer, trunk_rows(1))].into();

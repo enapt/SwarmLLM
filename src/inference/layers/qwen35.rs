@@ -96,15 +96,16 @@ impl Qwen35AttnWeights {
         let hd = self.head_dim;
 
         // `attn_q` answers [q | gate] per head, interleaved head by head
-        // (llama.cpp views the even and odd head_dim halves).
-        let (q_gate, k, v) =
-            crate::inference::prof::timed!(crate::inference::prof::Stage::QkvProj, {
-                (
-                    self.wq_gate.forward(x)?,
-                    self.wk.forward(x)?,
-                    self.wv.forward(x)?,
-                )
-            });
+        // (llama.cpp views the even and odd head_dim halves). The three read one
+        // input, made eight-bit (and turned, `candle_core::quantized::turn`) once.
+        let weights = [&self.wq_gate, &self.wk, &self.wv];
+        let products = crate::inference::prof::timed!(
+            crate::inference::prof::Stage::QkvProj,
+            QMatMul::forward_shared(x, &weights)?
+        );
+        let [q_gate, k, v]: [Tensor; 3] = products.try_into().map_err(|got: Vec<_>| {
+            candle_core::Error::Msg(format!("{} products of q, k and v", got.len()))
+        })?;
         let q_gate = q_gate.reshape((b_sz, seq_len, self.n_head, 2 * hd))?;
         let q = q_gate.narrow(3, 0, hd)?.contiguous()?;
         let gate =
@@ -1279,28 +1280,7 @@ impl DeltaNetWeights {
     }
 
     pub(crate) fn causal_conv(&self, x: &Tensor, prev: &Tensor) -> CandleResult<(Tensor, Tensor)> {
-        let (_b_sz, seq_len, channels) = x.dims3()?;
-        let k = self.conv_kernel;
-        let pad = k - 1;
-        let x_t = x.transpose(1, 2)?.contiguous()?; // [b, C, seq]
-        let padded = Tensor::cat(&[prev, &x_t], 2)?; // [b, C, seq + K − 1]
-        let w = self.conv1d.reshape((1, channels, k))?;
-        let mut acc: Option<Tensor> = None;
-        for j in 0..k {
-            let tap = padded
-                .narrow(2, j, seq_len)?
-                .broadcast_mul(&w.narrow(2, j, 1)?)?;
-            acc = Some(match acc {
-                None => tap,
-                Some(a) => (a + tap)?,
-            });
-        }
-        let out = acc
-            .expect("kernel has at least one tap")
-            .transpose(1, 2)?
-            .contiguous()?;
-        let new_state = padded.narrow(2, seq_len, pad)?.contiguous()?;
-        Ok((out, new_state))
+        causal_conv(x, prev, &self.conv1d)
     }
 
     /// [`Self::causal_conv`] over a TREE's rows (#437): row i's taps read up
@@ -1747,11 +1727,16 @@ pub(super) fn replay_rows(
     rows: usize,
     into: Option<&SsmSlot>,
 ) -> CandleResult<SsmSlot> {
-    // Inkling 2's layers keep their convolutions' last inputs here and no
-    // recurrent state (`inkling2::Past`).
+    // Inkling 2's and LFM2's layers keep their convolutions' last inputs here
+    // and no recurrent state (`inkling2::Past`, `short_conv`).
     if read.recurrent_state.rank() == 1 {
+        let window = window_after(read, kept, rows)?;
+        if let Some(into) = into.filter(|s| s.conv_state.dims() == window.dims()) {
+            into.conv_state.slice_set(&window, 0, 0)?;
+            return Ok(into.clone());
+        }
         return Ok(SsmSlot {
-            conv_state: window_after(read, kept, rows)?,
+            conv_state: window,
             recurrent_state: read.recurrent_state.clone(),
         });
     }
@@ -1774,6 +1759,38 @@ fn window_after(read: &SsmSlot, kept: &SsmRows, rows: usize) -> CandleResult<Ten
     Tensor::cat(&[&read.conv_state, &inputs], 2)?
         .narrow(2, rows, read.conv_state.dim(2)?)?
         .contiguous()
+}
+
+/// `x` `[b, rows, C]` through a causal convolution of its own a channel, `taps`
+/// `[C, K]`, the last of which reads the row itself; `prev` `[b, C, K − 1]` is what it read
+/// before the first row, oldest first. And what it will have read before the next.
+pub(super) fn causal_conv(
+    x: &Tensor,
+    prev: &Tensor,
+    taps: &Tensor,
+) -> CandleResult<(Tensor, Tensor)> {
+    let (_b_sz, seq_len, channels) = x.dims3()?;
+    let k = taps.dim(1)?;
+    let pad = k - 1;
+    let x_t = x.transpose(1, 2)?.contiguous()?; // [b, C, seq]
+    let padded = Tensor::cat(&[prev, &x_t], 2)?; // [b, C, seq + K − 1]
+    let w = taps.reshape((1, channels, k))?;
+    let mut acc: Option<Tensor> = None;
+    for j in 0..k {
+        let tap = padded
+            .narrow(2, j, seq_len)?
+            .broadcast_mul(&w.narrow(2, j, 1)?)?;
+        acc = Some(match acc {
+            None => tap,
+            Some(a) => (a + tap)?,
+        });
+    }
+    let out = acc
+        .expect("kernel has at least one tap")
+        .transpose(1, 2)?
+        .contiguous()?;
+    let new_state = padded.narrow(2, seq_len, pad)?.contiguous()?;
+    Ok((out, new_state))
 }
 
 /// [`replay_rows`] as candle ops: the processor's, and on a card the A/B arm

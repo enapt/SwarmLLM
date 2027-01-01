@@ -3,6 +3,7 @@ paths:
   - "src/inference/reply_learner.rs"
   - "src/inference/word_followers.rs"
   - "src/inference/far_guesses.rs"
+  - "src/inference/guess_worth.rs"
   - "src/inference/guessing_turns.rs"
   - "src/inference/split/learned.rs"
   - "src/inference/split/row_tree.rs"
@@ -21,6 +22,14 @@ paths:
 
 Heading = rule; read its linked section first. The other guessers' rules: `arch-inference.md` § "A whole model guesses where the n-gram has
 nothing", `arch-scheduling.md` § drafters.
+
+## A head's guess is checked while it is worth its row, by how sure the head was of it (2027-01-02)
+
+**`guess_worth::Worth`**: how often a guess of that sureness was kept so far (`HowOften`, carried to the next reply), less what its row and its making cost at the reply's own pace:
+`another` before a guess is made, `how_many` before the check. Every round teaches it, a round that checks nothing too. A new guesser that can say how sure it is goes through it; none gets a fixed
+threshold. On a card the best word and its share are found there (`mtp::best_on_the_card`), never off a row read back. A/B `SWARMLLM_HEAD_SURENESS=0`.
+
+→ `docs/invariants/inference.md` § "A head's guess is checked by how sure the head was"
 
 ## A split's next guesses are made where it ENDS, and cross with the answer (#745, #751)
 
