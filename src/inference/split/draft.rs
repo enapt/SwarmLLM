@@ -1218,8 +1218,10 @@ impl SplitModel {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let before = std::mem::replace(&mut self.spelled.words, words);
+        let guessed = std::mem::replace(&mut self.spelled.guesses, true);
         let out = f(self);
         self.spelled.words = before;
+        self.spelled.guesses = guessed;
         out
     }
 

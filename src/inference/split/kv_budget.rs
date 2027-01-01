@@ -559,7 +559,7 @@ impl KvPrice {
     ) -> KvGrowth {
         use crate::inference::prefill_pacer::{widest_prompt_forward, PromptReader};
         let growth = match reader {
-            PromptReader::Processor => self.processor,
+            PromptReader::Processor | PromptReader::MacGraphics => self.processor,
             PromptReader::Card | PromptReader::CardCopyingWeights { .. } => self.card,
         };
         growth.widened_to(widest_prompt_forward(self.prompt_chunk, reader, context))

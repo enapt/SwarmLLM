@@ -200,7 +200,7 @@ later, products and attention, once the following stands. Each has a planted fau
    times of the largest calls, the largest error taken as a share of the line, the longest command.
 
 Weighed and not taken: off for a model above half the memory; only where 1.2x faster; a cap of 100 ms a command.
-`SWARMLLM_APPLE_GRAPHICS=0` turns them off, `any` takes a chip that calls itself older than an M1 (GitHub's), `SWARMLLM_APPLE_ATTENTION=0`
+`SWARMLLM_APPLE_GRAPHICS=0` turns them off, `any` takes a chip that calls itself older than an M1 (GitHub's), `SWARMLLM_APPLE_PIECES=0` keeps the processor's pieces of a prompt, `SWARMLLM_APPLE_ATTENTION=0`
 leaves them the products alone.
 
 **What the first owner's report asked for (v0.3.371, the products alone, switched on by hand).** No fault, but nothing in the log said whether the chip had worked, and the words could
@@ -226,7 +226,30 @@ by both builds, or not at all. The first thing to run was that control, not the 
 did 1,883 calls and the processor 77; the largest error of a product was 1% of the line, of an attention 19%. Six replies of up to 200 words (Llama 3.2 3B and Qwen3.5 4B; the three prompts
 above), word by word in llama.cpp: 471 of 475 and 595 of 598 its first choice, the widest gap 0.245.
 
-**Open:** after a Qwen3.5 4B prompt of 1,642 tokens `last_prompt` told of 32 calls, where hundreds were made: what ends a reading too early there (`Reading::a_forward_is_over`) is not known.
+**Whose calls `last_prompt` told of.** After a Qwen3.5 4B prompt of 1,642 tokens it told of 32 calls, 3 on the graphics and 29 on the processor, where hundreds were made. They were its guess head's,
+which reads the same prompt once the reply has begun, in a step of its own: four pieces of 512, seven products each of a type the chip does not read and one attention, of which the turns give the
+graphics three. Since then only the reply's own model is counted (`pace::Step::reads`), and the tokens are told beside the calls, so a record of another reader would show.
 
 **Prior art:** Firefox's `DriverCrashGuard` (a mark flushed before a risky step, read by the next start) and Chromium's GPU process (crashes
 counted, then software). The trap both name, a user's own kill that looks like a crash, is what 7 is for.
+
+## 7. How much of a prompt goes at a time (2027-01-01)
+
+A prompt went in the processor's pieces, 128 tokens a forward. Measured on GitHub's virtual M1 with one binary, sizes mirrored in time, 25 words written after each (branch
+`bench/mac-pieces`, run 53099681486). Best of two rounds, since a neighbour on the same machine can double one; seconds to read, and the longest single forward at 128 and 512:
+
+| | 128 | 256 | 512 | 1,024 | 2,048 | one forward, 128 / 512 |
+|---|---|---|---|---|---|---|
+| Llama 3.2 3B, 841 tokens | 21.2 | 13.7 | **10.4** | 6.6 | | 4.0 / 6.3 |
+| 2,246 | 29.7 | 22.3 | **19.6** | 19.4 | | 2.6 / 4.8 |
+| 3,927 | 68.4 | | **40.5** | | 29.8 | 2.9 / 5.9 |
+| Qwen3.5 4B, 1,576 | 34.9 | 29.1 | **31.5** | | | 4.0 / 12.3 |
+| Llama, 841, the processor alone | 21.0 | | 22.8 | | | 4.2 / 12.9 |
+
+The gain is the chip's own time (14.0 s of products at 128, 6.0 at 512, for 841 tokens) and four times fewer waits, checks and copies of the cache. The words were the same at every size for three of
+the four prompts; on the longest one the two rounds at 128 already part from each other, so no size is to blame.
+
+**512 it is** (`prefill_pacer::MAC_CHUNK_TOKENS`), llama.cpp's size on every backend (`n_ubatch`); mlx-lm takes 2,048. 1,024 gave nothing more at 2,246 tokens, and a forward twice as long.
+Three conditions: nobody shares the worker's turn (the pacer chooses then, by time); the chip was handed products of this very model (`Graphics::reads_prompts`), because of weights it does not read a
+larger piece gains nothing, as the last row shows; and nothing went wrong. The first piece of a worker's first prompt is therefore still 128. What a sliding window's cache must hold is planned for 512 on
+every Mac, before its graphics are open (`PromptReader::off_the_card`). `SWARMLLM_APPLE_PIECES=0` is the other arm.

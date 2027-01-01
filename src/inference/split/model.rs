@@ -892,7 +892,7 @@ impl SplitModel {
                 room_tokens: self.prompt_room_tokens(index_pos, None),
             }
         } else {
-            PromptReader::Processor
+            PromptReader::off_the_card_now()
         }
     }
 
@@ -1694,7 +1694,7 @@ impl SplitModel {
                 room_tokens: COPIED_CHUNK_MAX_TOKENS,
             }
         } else {
-            PromptReader::Processor
+            PromptReader::off_the_card()
         };
         widest_prompt_forward(
             super::PROMPT_CHUNK_TOKENS.load(std::sync::atomic::Ordering::Relaxed),

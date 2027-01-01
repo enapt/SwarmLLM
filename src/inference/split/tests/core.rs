@@ -1900,11 +1900,12 @@ fn a_prompt_pass_in_chunks_matches_the_whole_pass() {
 #[test]
 fn a_lone_requests_prompt_pass_is_cut_where_the_budget_says_a_forward_ends() {
     let hidden_dim = 128;
-    let mut model = make_test_split_model_with_window(2, hidden_dim, 1024);
+    // Room for two forwards of a Mac's graphics and a tail.
+    let mut model = make_test_split_model_with_window(2, hidden_dim, 2048);
     let kv_store = KvCacheStore::new(std::time::Duration::from_secs(600));
     let widest = model.widest_prompt_forward();
     let seq = 2 * widest + 37;
-    assert!(seq <= 1024, "the prompt must fit the model's context");
+    assert!(seq <= 2048, "the prompt must fit the model's context");
     let input = Tensor::randn(0f32, 1.0, (1, seq, hidden_dim), &Device::Cpu).unwrap();
 
     let whole = model.forward(&input, 0, &kv_store, "whole").unwrap();

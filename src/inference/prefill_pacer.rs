@@ -68,6 +68,20 @@ pub const COPIED_CHUNK_MAX_TOKENS: usize = 4096;
 /// KTransformers copies whole layers for a prompt from about this length on.
 pub const WIDE_PROMPT_TOKENS: usize = 2048;
 
+/// The fewest prompt tokens one forward reads where a Mac's graphics read them
+/// (`inference::apple_graphics`, #1).
+///
+/// A forward's every product and attention is a command of its own there, with a
+/// copy in, a wait and a check, and an attention takes the whole cache along: at
+/// 128 rows that is paid four times as often. Measured on GitHub's virtual M1,
+/// best of two or three (run 53099681486): Llama 3.2 3B read 841 tokens in 21.2 s
+/// at 128, 13.7 at 256, 10.4 at 512; 2,246 in 29.7, 22.3, 19.6, and 19.4 at
+/// 1,024, with the same words. llama.cpp reads 512 a forward on every backend
+/// (`n_ubatch`), mlx-lm 2,048 (`DEFAULT_PREFILL_STEP_SIZE`). What ends a long
+/// prompt on a Mac is ONE command that keeps the screen waiting (mlx #3658), not
+/// the forward, and a command here never holds more than one product.
+pub const MAC_CHUNK_TOKENS: usize = 512;
+
 /// What reads a prompt's heavy work on a model — `SplitModel::prompt_reader`'s
 /// answer, and what [`prompt_chunk_ceiling`] sizes a forward by.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +89,9 @@ pub enum PromptReader {
     /// The processor, or a split part of which reads on it: the configured
     /// ceiling — 512 tokens there can be tens of seconds (gotcha #191).
     Processor,
+    /// The processor of a Mac whose graphics read this model's prompts
+    /// (`apple_graphics::Graphics::reads_prompts`).
+    MacGraphics,
     /// A card holding every layer.
     Card,
     /// A card/processor split whose processor-held layers copy their weights
@@ -85,10 +102,32 @@ pub enum PromptReader {
     CardCopyingWeights { room_tokens: usize },
 }
 
+impl PromptReader {
+    /// What reads, now, the prompts of layers this worker keeps off a card.
+    pub(crate) fn off_the_card_now() -> Self {
+        #[cfg(target_os = "macos")]
+        if crate::inference::apple_graphics::read_prompts_now() {
+            return Self::MacGraphics;
+        }
+        Self::Processor
+    }
+
+    /// The same before that is known: a Mac's graphics open beside the load and
+    /// may be given up in the middle of a reply, so what a cache must hold is
+    /// planned for the wider of the two.
+    pub(crate) fn off_the_card() -> Self {
+        #[cfg(target_os = "macos")]
+        if crate::inference::apple_graphics::may_read_prompts() {
+            return Self::MacGraphics;
+        }
+        Self::Processor
+    }
+}
+
 /// The most prompt tokens one forward may read: `configured`, raised to
-/// [`CARD_CHUNK_TOKENS`] on a card, and on a split copying its weights to the
-/// card to the tokens the card has room for, up to
-/// [`COPIED_CHUNK_MAX_TOKENS`] (never below [`CARD_CHUNK_TOKENS`], the size
+/// [`CARD_CHUNK_TOKENS`] on a card, to [`MAC_CHUNK_TOKENS`] on a Mac's
+/// graphics, and on a split copying its weights to the card to the tokens the
+/// card has room for, up to [`COPIED_CHUNK_MAX_TOKENS`] (never below [`CARD_CHUNK_TOKENS`], the size
 /// such a split read at before it was measured). A larger configured ceiling
 /// is the operator's and stands.
 ///
@@ -98,6 +137,7 @@ pub enum PromptReader {
 pub fn prompt_chunk_ceiling(configured: usize, reader: PromptReader) -> usize {
     match reader {
         PromptReader::Processor => configured,
+        PromptReader::MacGraphics => configured.max(MAC_CHUNK_TOKENS),
         PromptReader::Card => configured.max(CARD_CHUNK_TOKENS),
         PromptReader::CardCopyingWeights { room_tokens } => {
             configured.max(room_tokens.clamp(CARD_CHUNK_TOKENS, COPIED_CHUNK_MAX_TOKENS))
@@ -580,6 +620,22 @@ mod tests {
             CARD_CHUNK_TOKENS
         );
         assert_eq!(p.chunk_size_for(false, || PromptReader::Processor), 128);
+    }
+
+    /// #1: a Mac's graphics read a lone prompt in pieces of their own size, and
+    /// what its caches must hold is planned for them before they are open.
+    #[test]
+    fn a_macs_graphics_read_a_lone_prompt_in_pieces_of_their_own() {
+        let p = PrefillPacer::new(128, 200);
+        let mac = || PromptReader::MacGraphics;
+        assert_eq!(p.chunk_size_for(false, mac), MAC_CHUNK_TOKENS);
+        assert_eq!(p.chunk_size_for(true, mac), 128, "another chat is waiting");
+        assert_eq!(prompt_chunk_ceiling(2048, PromptReader::MacGraphics), 2048);
+        for configured in [1, 128, 4096] {
+            let now = prompt_chunk_ceiling(configured, PromptReader::off_the_card_now());
+            let planned = widest_prompt_forward(configured, PromptReader::off_the_card(), 65_536);
+            assert!(now <= planned, "{now} read, {planned} planned for");
+        }
     }
 
     /// #138 (1e): a split copying its weights to the card reads what the card

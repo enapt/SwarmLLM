@@ -55,6 +55,19 @@ fn rows_in(input: &Tensor) -> usize {
     dims.first().copied().unwrap_or(1) * dims.get(1).copied().unwrap_or(1)
 }
 
+impl SplitModel {
+    /// A forward's paced step over `rows` (`inference::pace`, #440 step 4).
+    fn a_step_of(&self, rows: usize) -> crate::inference::pace::Step {
+        use crate::inference::pace::{CardStep, Step};
+        let step = Step::begin(CardStep::of(rows, self.runs_entirely_on_card()));
+        if self.spelled.guesses {
+            step
+        } else {
+            step.reads(rows)
+        }
+    }
+}
+
 /// What only a decode step being recorded as a CUDA graph hands its forward
 /// (`decode_step_with_graph`); every other forward passes `None`.
 struct RecordedStep<'a> {
@@ -1196,10 +1209,8 @@ impl SplitModel {
         if let Ok(read) = input.dim(1) {
             WIDEST_FORWARD.with(|w| w.set(w.get().max(read)));
         }
-        let step = crate::inference::pace::Step::begin(crate::inference::pace::CardStep::of(
-            rows_in(input),
-            self.runs_entirely_on_card(),
-        ));
+        let rows = rows_in(input);
+        let step = self.a_step_of(rows);
         let out = self.forward_inner_unpaced(
             input,
             index_pos,
@@ -3555,10 +3566,8 @@ impl SplitModel {
         // One paced step for the whole batch (`inference::pace`, #440 step 4);
         // a batch of one goes through `forward`, which does not pause again.
         // Judged as a card step by every row it carries (#146 (4)).
-        let step = crate::inference::pace::Step::begin(crate::inference::pace::CardStep::of(
-            items.iter().map(|i| rows_in(i.input)).sum(),
-            self.runs_entirely_on_card(),
-        ));
+        let rows = items.iter().map(|i| rows_in(i.input)).sum();
+        let step = self.a_step_of(rows);
         let out = self.forward_batch_unpaced(items, kv_cache_store, capture, every_row);
         step.end(
             || {
