@@ -274,11 +274,20 @@ many there were, and for the matrix products and the attention the largest call 
 | Line | What it says |
 |---|---|
 | `Prompts may be read on this Mac's graphics` | the kernels are ready; each kind of call is timed three times on both sides, then the faster keeps it |
+| `A prompt was read: what this Mac's graphics did of it, and its processor` | once a prompt, as its reply's first word is made: how many matrix products and attentions each side did, and how long they took; `last_prompt` in `apple_graphics` is the same for a far Mac |
 | `Prompts stay on the processor` | why not: asked off, too old a chip, an earlier `wrong` answer or a Mac that `went_down` in the middle of a command |
 | `This Mac's graphics did not answer right` | a check refused an answer; the processor worked it out again, and reads prompts from there on |
 
 What went wrong outlives the restart (`inference/apple_graphics/mark.rs`, a file in the data folder). `SWARMLLM_APPLE_GRAPHICS=0` turns them off,
 `SWARMLLM_APPLE_ATTENTION=0` leaves them the products alone. How they are checked: `docs/plans/apple_gpu.md` § 6.
+
+## "Has this virtual machine asked its host for memory?" (2027-01-01)
+
+Three lines, all beginning `This computer is a virtual machine whose host holds part of its memory`: `it will be asked for it once no model has
+been in use here for a few minutes` (due, and waiting: an ask takes the free memory a reply would grow into), `asking for it back` (it has begun,
+with `at_most_s`), `asked for it back` (over: `returned_mb`, `took_ms`, `ended`). A far machine's: `host_asked` in `GET /api/admin/peers`, whose
+`ended` reads `asking` while one runs. None of them: the host holds less than 512 MB, no model held here is short of memory, or the last ask was too
+recent (10 minutes, doubling to six hours while nothing comes back).
 
 ## "Why did my machine run this itself instead of using the swarm?"
 

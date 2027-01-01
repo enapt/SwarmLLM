@@ -899,11 +899,13 @@ impl HealthMonitor {
     /// tick, while no model runs or loads here, and gives way to one that does.
     fn maybe_ask_the_host_for_memory(&self) {
         let idle = |s: &SharedState| s.model_process_pool.host_may_be_asked();
-        if !crate::daemon::balloon::time_to_learn() || !idle(&self.shared_state) {
+        if !crate::daemon::balloon::time_to_learn() {
             return;
         }
         let want_mb = crate::model::auto_manage::vram::host_should_return_mb(&self.shared_state);
-        if want_mb > 0 {
+        if want_mb > 0 && !idle(&self.shared_state) {
+            crate::daemon::balloon::waits_for_the_models(want_mb);
+        } else if want_mb > 0 {
             let state = Arc::downgrade(&self.shared_state);
             crate::daemon::balloon::learn(want_mb, move || {
                 state.upgrade().is_none_or(|s| !idle(&s))

@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #835**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #836**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -5065,7 +5065,9 @@ runs a machine short on purpose. Taken: leave memory free, always.
 available of which most was files. TinyLlama (916 MB) refused with 213 to give. **Changed the same day:** an ask that takes what programs use steps back and holds until its host has
 looked, instead of ending; what comes ask by ask adds up; a host that gave is asked again after ten minutes, one asked in vain after 10, 20, 40 minutes, up to six hours.
 In a guest like it 240 MB came back in 36 s where 60 had, and no swap was lost where 366 MB had been, in half a second.
-**Next:** (1) the same machine on v0.3.371, the first that has it: `host_asked` in `/api/admin/peers` should read tens of seconds, and its offer grow over an hour. (2) Even whole, it has ~4.5 GB for a model of 5.4: it should offer the layers that fit.
+**Read there on v0.3.371, 2026-12-31 (field report):** no line of an ask in its owner's window, 6.0 GB in the balloon, 383-490 MB available. The one line was written as an
+ask ENDED, up to three minutes later, and nothing said that one waits for the models in use. Now three lines do, and `host_asked` reads `asking` meanwhile (`docs/DIAGNOSTICS.md`).
+**Next:** (1) the same machine left alone for six minutes: `host_asked` in `/api/admin/peers` should read tens of seconds, and its offer grow over an hour. (2) Even whole, it has ~4.5 GB for a model of 5.4: it should offer the layers that fit.
 If its host returns less than 100 MB a second, a 5 GB model needs more than the 60 s a load waits: then fetch while loading, part by part.
 
 #### #794 — A Mac offered memory its owner's programs were using

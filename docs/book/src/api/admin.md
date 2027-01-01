@@ -32,12 +32,14 @@ never a version. Also, for each peer:
   an older build).
 - `host_asked` — on a virtual machine whose host took back idle memory: how its
   last ask for that memory went (`held_mb` by the host then, `wanted_mb`,
-  `returned_mb`, `took_s`, `ended`); `null` elsewhere.
+  `returned_mb`, `took_s`, `ended`, which is `asking` while one runs); `null`
+  elsewhere.
 - `apple_graphics` — on a Mac with an Apple chip: whether its graphics read prompts
   (`state`: `on`, `off`, or `compiling` while macOS prepares them), the macOS
   version's first number, the last thing that went wrong (`trouble`, `troubles`),
-  and for `products` and `attention` what the largest call took on the graphics and
-  on the processor; `null` elsewhere.
+  for `products` and `attention` what the largest call took on the graphics and
+  on the processor, and for the `last_prompt` read how many calls each of the two did
+  and how long they took; `null` elsewhere.
 - `last_run` — for a day after its SwarmLLM ended without being asked to: how the
   last run `ended` (`killed` by the system or by hand, `machine_restarted`,
   `failed:` and the part of the program that failed, `panicked`; `stopped` or

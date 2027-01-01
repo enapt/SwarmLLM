@@ -487,6 +487,21 @@ pub(crate) fn time_to_learn() -> bool {
     learned().is_none_or(|l| l.asked_long_ago(Instant::now())) && held_mb() >= WORTH_ASKING_MB
 }
 
+/// An ask is due and waits for the models in use here: said once, until it begins.
+static WAITS: AtomicBool = AtomicBool::new(false);
+
+/// The host is to be asked for `want_mb`, and cannot be yet: a model is in use here.
+pub(crate) fn waits_for_the_models(want_mb: u64) {
+    if !WAITS.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            held_mb = held_mb(),
+            want_mb,
+            "This computer is a virtual machine whose host holds part of its memory — it will be \
+             asked for it once no model has been in use here for a few minutes"
+        );
+    }
+}
+
 /// Ask for `want_mb` to learn what comes, on a thread of its own, and give it
 /// up again: at once when `busy` says so or [`learning_gives_way`] is called.
 /// One already running is left to finish.
@@ -573,21 +588,42 @@ fn ask_this_machine(
     if want_mb == 0 {
         return 0;
     }
+    // Said as it begins too: an ask may last minutes, and a log read meanwhile
+    // looked like that of a machine that never asks (field report 2026-12-31).
+    WAITS.store(false, Ordering::Relaxed);
+    tracing::info!(
+        held_mb = held_before_mb,
+        want_mb,
+        at_most_s = limit.as_secs(),
+        "This computer is a virtual machine whose host holds part of its memory — asking for it \
+         back {why}"
+    );
+    let before = last_ask();
+    let say = |now: Option<HostAsked>| {
+        *LAST_ASK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = now;
+    };
+    say(Some(HostAsked {
+        held_mb: held_before_mb,
+        wanted_mb: want_mb,
+        ended: "asking".into(),
+        ..HostAsked::default()
+    }));
     let mut machine = ThisMachine::new(stop);
     let got = ask(&mut machine, want_mb, limit);
     drop(machine);
     let Some(got) = got else {
+        say(before);
         return 0;
     };
-    *LAST_ASK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(HostAsked {
+    say(Some(HostAsked {
         held_mb: held_before_mb,
         wanted_mb: want_mb,
         returned_mb: got.mb,
         took_s: got.took.as_secs(),
         ended: got.ended.name().into(),
-    });
+    }));
     let now = Learned::after(learned(), got, Instant::now());
     *LEARNED
         .lock()
