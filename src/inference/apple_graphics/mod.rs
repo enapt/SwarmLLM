@@ -35,7 +35,7 @@ use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use swarmllm_types::{AppleGraphics, SidesTimed};
+use swarmllm_types::{AppleGraphics, SidesShared, SidesTimed};
 
 pub(crate) mod attention;
 mod mark;
@@ -257,6 +257,66 @@ impl Seen {
     }
 }
 
+/// What either side did of the prompt being read, for the one line and the word to
+/// the swarm when it is over. "The graphics may be used" said nothing of whether
+/// they were (an M4's owner, 2026-12-31, had to ask macOS).
+#[derive(Default)]
+struct Reading {
+    /// Read at every step of a reply: no lock there.
+    under_way: AtomicBool,
+    /// This forward did some of it. Not asked of a product: of a mixture of experts'
+    /// prompt an expert gets a few rows, as a reply's word does.
+    in_this_forward: AtomicBool,
+    did: Mutex<[Did; 2]>,
+    last: Mutex<Option<SidesShared>>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Did {
+    products: u32,
+    attentions: u32,
+    took: Duration,
+}
+
+impl Reading {
+    fn did(&self, side: usize, products: u32, attentions: u32, took: Duration) {
+        let did = &mut lock(&self.did)[side];
+        did.products += products;
+        did.attentions += attentions;
+        did.took += took;
+        self.under_way.store(true, Ordering::Relaxed);
+        self.in_this_forward.store(true, Ordering::Relaxed);
+    }
+
+    /// A forward ended. `true` where it was a reply's word, the first after a prompt: that one is read.
+    fn a_forward_is_over(&self) -> bool {
+        if !self.under_way.load(Ordering::Relaxed)
+            || self.in_this_forward.swap(false, Ordering::Relaxed)
+            || !self.under_way.swap(false, Ordering::Relaxed)
+        {
+            return false;
+        }
+        let [graphics, processor] = std::mem::take(&mut *lock(&self.did));
+        let ms = |d: Did| u32::try_from(d.took.as_millis()).unwrap_or(u32::MAX);
+        tracing::info!(
+            graphics_products = graphics.products,
+            graphics_attentions = graphics.attentions,
+            graphics_ms = ms(graphics),
+            processor_products = processor.products,
+            processor_attentions = processor.attentions,
+            processor_ms = ms(processor),
+            "A prompt was read: what this Mac's graphics did of it, and its processor"
+        );
+        *lock(&self.last) = Some(SidesShared {
+            graphics_calls: graphics.products + graphics.attentions,
+            processor_calls: processor.products + processor.attentions,
+            graphics_ms: ms(graphics),
+            processor_ms: ms(processor),
+        });
+        true
+    }
+}
+
 /// A weight's place beside its memory: how the chip reads it, how it is checked.
 struct Known<W> {
     there: W,
@@ -357,6 +417,7 @@ pub(crate) struct Graphics<M: Multiplier> {
     times: Mutex<HashMap<AKind, Times>>,
     seen: Seen,
     attention: attention::Attention,
+    reading: Reading,
     /// What the swarm is told of them, but for what [`Self::tell`] adds.
     are: AppleGraphics,
 }
@@ -370,6 +431,7 @@ impl<M: Multiplier> Graphics<M> {
             times: Mutex::default(),
             seen: Seen::default(),
             attention: attention::Attention::default(),
+            reading: Reading::default(),
             are: AppleGraphics::default(),
         }
     }
@@ -424,6 +486,7 @@ impl<M: Multiplier> Graphics<M> {
                 state: if off { "off" } else { "on" }.into(),
                 products: self.seen.told(),
                 attention: self.attention.seen.told(),
+                last_prompt: *lock(&self.reading.last),
                 ..self.are.clone()
             });
         }
@@ -441,7 +504,15 @@ impl<M: Multiplier> Graphics<M> {
             return here();
         }
         let Some((weights, kind, rows)) = self.asked(xs, ws) else {
-            return here();
+            let inputs = xs.dims().last().copied().unwrap_or(1).max(1);
+            if xs.elem_count() / inputs < FEWEST_ROWS {
+                return here();
+            }
+            // A prompt's, and of a kind the chip does not read.
+            let began = Instant::now();
+            let out = here()?;
+            self.reading.did(PROCESSOR, 1, 0, began.elapsed());
+            return Ok(out);
         };
         let turn = {
             let mut times = lock(&self.times);
@@ -450,6 +521,7 @@ impl<M: Multiplier> Graphics<M> {
             t.graphics_next()
         };
         let note = |side, took| {
+            self.reading.did(side, 1, 0, took);
             let known = lock(&self.times)
                 .get_mut(&kind)
                 .and_then(|t| t.note(side, took, rows).then(|| t.of(rows)));
@@ -490,6 +562,13 @@ impl<M: Multiplier> Graphics<M> {
                 self.no_more(&fault);
                 here()
             }
+        }
+    }
+
+    /// The model went through its layers once, for a piece of a prompt or a word of a reply.
+    pub(crate) fn a_forward_is_over(&self) {
+        if self.reading.a_forward_is_over() {
+            self.tell();
         }
     }
 
@@ -604,9 +683,11 @@ impl<M: Multiplier + attention::Attends> Graphics<M> {
         if self.off.load(Ordering::Relaxed) {
             return None;
         }
+        let began = Instant::now();
         match self.attention.there(&self.chip, self.mark.as_ref(), asked) {
             Ok(there) => {
                 let (out, known) = there?;
+                self.reading.did(GRAPHICS, 0, 1, began.elapsed());
                 if known {
                     self.tell();
                 }
@@ -622,6 +703,9 @@ impl<M: Multiplier + attention::Attends> Graphics<M> {
     /// The processor answered `asked` in `took`.
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub(crate) fn attention_by_the_processor(&self, asked: &attention::Asked<'_>, took: Duration) {
+        if asked.rows >= FEWEST_ROWS {
+            self.reading.did(PROCESSOR, 0, 1, took);
+        }
         if self.attention.note(asked, PROCESSOR, took) {
             self.tell();
         }
@@ -841,6 +925,14 @@ pub(crate) fn products(
     match OURS.get() {
         Some(Some(graphics)) => graphics.products(xs, ws, here),
         _ => here(),
+    }
+}
+
+/// A worker's forward ended (`pace::Step`, which every one of them opens).
+#[cfg(target_os = "macos")]
+pub(crate) fn a_forward_is_over() {
+    if let Some(Some(graphics)) = OURS.get() {
+        graphics.a_forward_is_over();
     }
 }
 

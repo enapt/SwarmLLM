@@ -824,6 +824,26 @@ fn what_they_did_is_told() {
     });
     let timed = told().attention.expect("and here");
     assert_eq!((timed.rows, timed.processor_us), (70, 40_000));
+
+    // The reply's first word: its prompt is read, and whose work that was is told, once.
+    // Nor is it after an expert's single row, or as the forward that read the last of it ends.
+    ask(&g, &rows(1, 512, 6), &[&w]);
+    g.a_forward_is_over();
+    assert_eq!(told().last_prompt, None, "the prompt is still being read");
+    ask(&g, &rows(1, 512, 6), &[&w]);
+    g.a_forward_is_over();
+    let read = told().last_prompt.expect("a prompt was read");
+    let each = Times::TRIES;
+    assert_eq!(read.graphics_calls + read.processor_calls, 4 * each);
+    assert!(read.graphics_calls >= 2 * each, "{read:?}");
+    assert!(read.processor_ms >= 40 * each, "{read:?}");
+    ask(&g, &rows(1, 512, 7), &[&w]);
+    g.a_forward_is_over();
+    assert_eq!(
+        told().last_prompt,
+        Some(read),
+        "a reply's words are no prompt"
+    );
     assert_eq!((told().troubles, told().trouble.as_str()), (0, ""));
 
     lock(&g.chip).plant = Plant::NeverRan;

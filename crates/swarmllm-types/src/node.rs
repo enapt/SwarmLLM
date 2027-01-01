@@ -939,7 +939,7 @@ pub struct HostAsked {
     pub returned_mb: u64,
     pub took_s: u64,
     /// Why the ask ended: `enough`, `stood_still`, `stood_still_in_use`, `swapping`, `needed_elsewhere`,
-    /// `out_of_time`, `interrupted` or `failed`. Text, so that
+    /// `out_of_time`, `interrupted` or `failed`; `asking` while it runs. Text, so that
     /// a later build's new reason does not cost an older one the whole capability.
     pub ended: String,
 }
@@ -971,6 +971,20 @@ pub struct AppleGraphics {
     pub products: Option<SidesTimed>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attention: Option<SidesTimed>,
+    /// Who did the work of the last prompt read there: what says whether they are
+    /// used, where the two above say how fast they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_prompt: Option<SidesShared>,
+}
+
+/// A prompt's matrix products and attention, by who did them and how long they took.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidesShared {
+    pub graphics_calls: u32,
+    pub processor_calls: u32,
+    pub graphics_ms: u32,
+    pub processor_ms: u32,
 }
 
 /// One kind of call as a Mac's graphics and its processor did it.

@@ -57,10 +57,10 @@ pub use node::{
     features, AppleGraphics, ContributionLevel, CpuInfo, ExpertBanks, GivesWay, GpuInfo, HostAsked,
     LastRun, LatencyObservation, ModelServed, NodeCapability, NodeStats, OnProcessorBecause,
     PartMove, PartMoveKind, PartsNotListed, PeerExchangeResponse, PeerInfo, PlannedRun,
-    ResidentLayerRange, ResidentModelLayers, RttMinimum, SidesTimed, StorageKept, StorageLimitKind,
-    StorageRoom, UpdateTrouble, WorkerEnd, WorkerEndKind, MOST_PART_MOVES, MOST_PLANNED_RUNS,
-    MOST_RTT_MINIMA_KEPT, MOST_RTT_MINIMA_SENT, MOST_RTT_MINIMUM_MS, MOST_WORKER_ENDS,
-    MOST_WORKER_END_MODEL_ID_BYTES, PROTOCOL_VERSION, RTT_MINIMUM_STEP_MS,
+    ResidentLayerRange, ResidentModelLayers, RttMinimum, SidesShared, SidesTimed, StorageKept,
+    StorageLimitKind, StorageRoom, UpdateTrouble, WorkerEnd, WorkerEndKind, MOST_PART_MOVES,
+    MOST_PLANNED_RUNS, MOST_RTT_MINIMA_KEPT, MOST_RTT_MINIMA_SENT, MOST_RTT_MINIMUM_MS,
+    MOST_WORKER_ENDS, MOST_WORKER_END_MODEL_ID_BYTES, PROTOCOL_VERSION, RTT_MINIMUM_STEP_MS,
 };
 pub use pool::{
     BlindedPoolInvitation, ContributionMode, PoolAcceptance, PoolCreditForward, PoolDeviceStats,

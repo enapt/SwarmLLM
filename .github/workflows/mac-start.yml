@@ -68,3 +68,17 @@ jobs:
           set -euo pipefail
           ./unpacked/swarmllm test-split -m m.gguf -d "$PWD/data" --max-tokens 24 --prompt "What is the capital of France?" 2>&1 | tee reply.txt
           grep -q Paris reply.txt
+      # What a Mac of the M1 or later does by default, and no other job reads the words of.
+      # `any`: GitHub's virtual chip calls itself older than an M1.
+      - name: It reads a long prompt on the graphics and answers right
+        run: |
+          set -euo pipefail
+          filler=$(python3 -c "print('The fishing boats came home slowly while the gulls turned above the quay and the nets dried on the long stone wall. ' * 30)")
+          fact="The lighthouse of Ellenby was built by Agnes Holm in 1843."
+          SWARMLLM_APPLE_GRAPHICS=any ./unpacked/swarmllm --gpu-layers 0 -m m.gguf -d "$PWD/data" test-split --prompt-chunk 512 --max-tokens 40 \
+            --prompt "$filler $fact $filler Who built the lighthouse of Ellenby? Answer with the name." 2>&1 | sed $'s/\x1b\\[[0-9;]*m//g' | tee long.txt
+          grep '^Generated: ' -A3 long.txt | grep -q Holm
+          read=$(grep -o 'A prompt was read.*' long.txt)
+          echo "$read" | grep -qE 'graphics_products=[1-9]'
+          echo "$read" | grep -qE 'graphics_attentions=[1-9]'
+          if grep -q 'did not answer right' long.txt; then exit 1; fi

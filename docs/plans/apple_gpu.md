@@ -203,6 +203,22 @@ Weighed and not taken: off for a model above half the memory; only where 1.2x fa
 `SWARMLLM_APPLE_GRAPHICS=0` turns them off, `any` takes a chip that calls itself older than an M1 (GitHub's), `SWARMLLM_APPLE_ATTENTION=0`
 leaves them the products alone.
 
+**The first real chip (an M4 with 16 GB, its owner's field report, 2026-12-31, v0.3.371: the products alone, switched on by hand).** Qwen3.5 4B Q4_K_M,
+prompts of 3,483 to 3,505 tokens, asked on the Mac itself, off and on in turns:
+
+| | off | on |
+|---|---|---|
+| prompt, tokens a second, model loaded | 113-118 | 160-168 (1.43x) |
+| first word, s | 29.7-31.1 | 20.9-22.1 |
+| writing, tokens a second | 36.2 | 37.4 |
+| seconds of the chip's time a prompt (macOS) | 0 | 9.2-9.5 |
+
+So the estimate above (1.2x at 8,000, 1.45x at 512) was low, and a reply is not written slower after it. No fault. One pair asked over the network, another upload
+of the model, gained 1.09x (127 and 138 tokens a second, 6.1 s of the chip's time), the node busy with its own upkeep during the second; why is not known.
+
+**The words were not verified there**: every reply was empty, on and off, because `swarmllm chat` showed the answer and not the thinking, and the model was still thinking
+at 4,000 tokens. It shows both now, and the log says after every prompt what each side did of it.
+
 **To be read after the release that has it:** the first M-series peer's `apple_graphics`, and its prompt speed before and after.
 
 **Prior art:** Firefox's `DriverCrashGuard` (a mark flushed before a risky step, read by the next start) and Chromium's GPU process (crashes

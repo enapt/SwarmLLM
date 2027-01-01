@@ -394,6 +394,10 @@ impl Step {
     fn close(&mut self) {
         if std::mem::replace(&mut self.open, false) {
             DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            #[cfg(target_os = "macos")]
+            if self.outermost {
+                crate::inference::apple_graphics::a_forward_is_over();
+            }
         }
     }
 }
