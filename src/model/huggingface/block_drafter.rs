@@ -211,6 +211,20 @@ const ORNITH_15_35B_A3B: PinnedDrafter = PinnedDrafter {
     ..ORNITH_15_35B
 };
 
+/// Inkling 2 Mini, 21.7 million downloads a month, a DFlash 2 (5 layers, block 8): `incoai`'s, in
+/// the most downloaded 4 bits of it (header read and the file hashed, 2027-01-02). It names 4 of
+/// the 48 passes a word goes through, not of the file's 24 layers, and caps its scores behind the
+/// selector (`split::block_drafter::ReadsItsTarget`).
+const INKLING_2_MINI: PinnedDrafter = PinnedDrafter {
+    target_name: "Inkling 2 Mini",
+    target_architecture: "inkling2_loop",
+    target_width: 2304,
+    repo: "maternion/Inkling-2-Mini-DFlash2-GGUF",
+    file: "Inkling-2-Mini-DFlash2-Draft-Q4_K_M.gguf",
+    size_bytes: 299_939_232,
+    sha256: "204ea9aaaabee11331eaa7069aa4a422155f0d3284c2baa7cca5630ac2ebe100",
+};
+
 /// RadixArk's, a DFlash 2 (5 layers, block 8, target layers 19 to 35 of 40; the
 /// header read and the file hashed, 2026-12-27), as the publisher of the model's
 /// most downloaded files converted it. Chains only: Qwen4 reads no tree.
@@ -281,6 +295,7 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
     ORNITH_15_9B,
     ORNITH_15_35B,
     ORNITH_15_35B_A3B,
+    INKLING_2_MINI,
     TERNARY_BONSAI_2_9B,
     TERNARY_BONSAI_25_27B,
     QWEN4_35B,
@@ -1209,6 +1224,10 @@ mod tests {
         ] {
             let found = pinned_for(PINNED, Some(name), "qwen35moe", 2048);
             assert_eq!(found.map(|p| p.file), Some(ORNITH_15_35B.file), "{name}");
+        }
+        for name in ["Inkling 2 Mini", "Huihui Inkling 2 Mini Abliterated"] {
+            let found = pinned_for(PINNED, Some(name), "inkling2_loop", 2304);
+            assert_eq!(found, Some(&INKLING_2_MINI), "{name}");
         }
         // Ornith 1.5 9B, as its makers and those who took its refusals out name it.
         for name in [

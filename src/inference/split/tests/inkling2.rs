@@ -16,7 +16,7 @@ use std::time::Duration;
 use candle_core::{Device, IndexOp, Tensor};
 
 use super::super::kv_cache::KvCacheStore;
-use super::super::{BatchItem, GgufTensorMeta, SplitModel};
+use super::super::{BatchItem, Capture, GgufTensorMeta, SplitModel};
 use crate::inference::model_arch::unchecked_families_load_here;
 
 const FILE: &str = concat!(
@@ -106,6 +106,37 @@ fn read_in_pieces(model: &mut SplitModel) {
 #[test]
 fn inkling_scores_as_llama_cpp_does_however_it_is_read() {
     read_in_pieces(&mut loaded(true));
+}
+
+/// A drafter names a pass of the loop, not a layer of the file, and of the last pass it reads
+/// what the head does: every stream mixed and normed (llama.cpp's `t_layer_inp[n_layer]`).
+#[test]
+fn a_drafter_reads_the_passes_and_of_the_last_what_the_head_reads() {
+    let mut model = loaded(true);
+    assert_eq!((model.total_layers, model.layers_as_run()), (8, 0..16));
+    assert!(model.keeps_the_rows_of(15) && !model.keeps_the_rows_of(16));
+    let (store, passes) = (store(), std::collections::HashSet::from([3, 9, 15]));
+    let capture = Capture {
+        layers: &passes,
+        last: TOKENS.len(),
+    };
+    let (scores, kept) = model
+        .forward_verify_keeping(&ids(&TOKENS), 0, &store, "r", false, capture)
+        .unwrap();
+    assert_eq!(kept.len(), passes.len());
+    let of = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
+    let from_the_kept = model.logits_from(&kept[&15]).unwrap();
+    assert!((of(&scores).iter().zip(of(&from_the_kept))).all(|(a, b)| (a - b).abs() < 1e-4));
+    assert!(of(&kept[&9]).iter().all(|v| v.is_finite()));
+}
+
+/// The rows a table and head are padded with are nothing a drafter may guess, so its
+/// selector need not name them.
+#[test]
+fn a_drafter_guesses_words_the_model_can_write() {
+    let model = loaded(true);
+    assert_eq!(model.words_a_drafter_looks_up(), Some(WORDS + 3));
+    assert_eq!(model.words_a_drafter_may_guess().unwrap(), WORDS);
 }
 
 /// The same on a card.

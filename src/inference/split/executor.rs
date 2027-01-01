@@ -1113,6 +1113,16 @@ impl SplitModel {
     /// #282) cannot be skipped by a path. The batched loop used to carry its
     /// own copy of the soft cap.
     pub(super) fn logits_from(&self, x: &Tensor) -> Result<Tensor, SwarmError> {
+        self.scores_from(x, self.final_logit_softcap)
+    }
+
+    /// [`Self::logits_from`] before the model's soft cap: what a guesser reads that
+    /// corrects the scores first and levels them off afterwards (`ReadsItsTarget`).
+    pub(super) fn scores_before_the_cap(&self, x: &Tensor) -> Result<Tensor, SwarmError> {
+        self.scores_from(x, None)
+    }
+
+    fn scores_from(&self, x: &Tensor, cap: Option<f32>) -> Result<Tensor, SwarmError> {
         let output = self
             .output
             .as_ref()
@@ -1131,7 +1141,7 @@ impl SplitModel {
                 (logits * scale).map_err(|e| SwarmError::Internal(format!("logit_scale: {e}")))?;
         }
         // Gemma's final logit soft cap: tanh(logits / cap) * cap.
-        if let Some(cap) = self.final_logit_softcap {
+        if let Some(cap) = cap {
             logits = crate::inference::fast_math::softcap(&logits, cap)
                 .map_err(|e| SwarmError::Internal(format!("final_logit_softcap: {e}")))?;
         }
@@ -1886,12 +1896,18 @@ impl SplitModel {
     /// guesser: those it runs; of a model that mixes streams, those whose NEXT
     /// layer it runs, and the model's last.
     pub(crate) fn keeps_the_rows_of(&self, layer: usize) -> bool {
-        let runs = self.layer_start..self.layer_end;
+        let runs = self.layers_as_run();
         if self.mixes_streams() && layer + 1 < self.total_layers {
             runs.contains(&(layer + 1))
         } else {
             runs.contains(&layer)
         }
+    }
+
+    /// This range's layers, one the model runs several times counted each time: Inkling 2
+    /// Mini's file holds 24 and a word goes through 48, which is how a drafter names them.
+    pub(crate) fn layers_as_run(&self) -> std::ops::Range<usize> {
+        self.layer_start..self.layer_end.max(self.layer_start + self.layers.len())
     }
 
     /// Does this model carry several residual streams between its layers (Qwen4)?
@@ -3134,7 +3150,16 @@ impl SplitModel {
                         // A captured layer needs the value itself, so its closing
                         // add is taken here rather than fused forward.
                         let taken = hidden.into_tensor().map_err(SwarmError::internal)?;
-                        captured.insert(abs_layer, capture.kept_on(&taken, &self.device)?);
+                        let mut kept = capture.kept_on(&taken, &self.device)?;
+                        // Of Inkling 2's last pass a guesser reads what the head does: the
+                        // mix of every stream through the output norm (llama.cpp
+                        // `inkling2.cpp`, `t_layer_inp[n_layer]`).
+                        let ends = matches!(layer, LayerVariant::Inkling2(_))
+                            && layer_idx + 1 == num_layers;
+                        if let Some(norm) = self.norm.as_ref().filter(|_| ends) {
+                            kept = norm.forward(&kept).map_err(SwarmError::internal)?;
+                        }
+                        captured.insert(abs_layer, kept);
                         hidden = Residual::Ready(taken);
                     }
                 }

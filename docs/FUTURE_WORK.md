@@ -4046,7 +4046,7 @@ llama.cpp. Granite 4.2 runs; Qwen3-VL and Qwen2.5-VL run text only. `qwen3next` 
 `glm4moe` (GLM-4.5-Air) have loaders but are refused until a real file's reply is checked against llama.cpp.
 `qwen4exp` (Qwen4, Qwen3.8-Flash-Next) is #788; `glm5-next` is held (no reference to port). `spark2_5` is a family, not a
 mapping. **Muse Glimmer 30B** (`muse-glimmer`) runs since 2026-12-27, its replies llama.cpp's on the real file (`docs/invariants/inference.md` § "Muse Glimmer"). **Inkling 2 Mini** (`inkling2`) runs since 2027-01-01, whole on one computer: llama.cpp's words on the real
-file and 19 tok/s on an 8 GB card where llama.cpp writes 15-17 (same document § "Inkling 2"). A split of it waits for its residual streams to cross. **LFM2 / LFM2.5** (`lfm2`, `lfm2moe`) run since 2027-01-02, checked on the real
+file, 19 tok/s on an 8 GB card where llama.cpp writes 15-17, and up to 31 with its makers' helper since 2027-01-02 (same document § "Inkling 2"). A split of it waits for its residual streams to cross. **LFM2 / LFM2.5** (`lfm2`, `lfm2moe`) run since 2027-01-02, checked on the real
 1.2B and 24B-A2B (same document § "LFM2"). Other families much downloaded in December 2026 and
 unknown here: DeepSeek-V4.1-Flash, NemoChonk.
 

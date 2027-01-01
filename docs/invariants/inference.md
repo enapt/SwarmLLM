@@ -10371,6 +10371,18 @@ Qwen 3.5/3.6/3.8 files carry a next-token-prediction block (`nextn_predict_layer
 
 - **On the processor a guess reads fewer words** (#425 (b), FR-Spec): the head's first `mtp::DRAFT_HOT_ROWS` (32,768) rows plus the conversation's own words (`model_worker::DraftWords`), picked in ONE place, `SplitModel::mtp_guess`; from a reply's start also the vocabulary's ALPHABET (`mtp::alphabet_past`), built only by `DraftWords::for_prompt(model, …)` (#428 stage 4); every word is read where the prompt is a third past the hot rows, own words pass `DRAFT_MOST_OWN_WORDS`, or new words pass one in six; a card reads the whole head. A/B `SWARMLLM_MTP_VOCAB=full|<rows>`, `SWARMLLM_MTP=0`. Test: `the_models_own_guess_head_writes_the_reply_read_one_token_at_a_time`.
 
+## A round of guesses ends where the served window does (2027-01-02)
+
+A check reads the last word and its guesses in one forward, and a forward that would go past `SplitModel::context_window` is refused as a
+conversation too long. A single word there is a reply finished for length (`ContextWindowReached`); a check was an error, so a reply whose
+guesses were still being kept ended with "too long" in its last words instead of finishing. Copies of the conversation had done it
+since they exist (up to 33 rows); a tree of 16 rows beside a block of 8 made it likelier, and a review of that change found it.
+
+**The rule.** `LocalSpec::widest_now` is the one width of a round: its checks' and no further than the window (`left`, written when a round is
+opened). The copies' longer run (`copied_lead`), the drafters' counts and the tree all ask it. A split's checks were held to the words the reply may
+still write, which is never past the window, but by DEPTH: a tree holds rows side by side, so `TreeRounds::check` counts its rows too. Guard
+`a_round_of_guesses_ends_where_the_window_does`.
+
 ## A head's guess is checked by how sure the head was (2027-01-02)
 
 **What was wrong.** A file's own guess head was judged by one figure, how often its guesses were kept of late, and a round checked the same
@@ -12630,6 +12642,26 @@ convolution, the clipped heads and a written word's whole attention in ONE launc
   distances, the window, the sink and the shares between them in one launch, in place. Its table of scores is cut by rows past 64 MB
   (`MOST_SCORES`): 512 rows of 24 heads over 8,192 keys would be 400 MB of a card that has none to spare.
 - A clip of nothing is refused at the load: the kernel reads 0 as "leave the row as it is".
+
+**Its helper** (a DFlash 2 of 300 MB at 4 bits, pinned 2027-01-02; llama.cpp `dflash.cpp`, `dflash2.cpp` and `inkling2-loop.cpp`, where the
+target's inputs are numbered by VISIT). Four things no other drafter here does:
+
+- It names its target layers by pass, 5, 23, 41 and 48 of the 48 a word goes through, where the file has 24 layers
+  (`SplitModel::layers_as_run`). None of them is the first of a looped pass, where what a layer is given is not what the one before it wrote.
+- Its last row is the mix of the streams AND the norm behind it: what the output head reads, not what the last layer wrote.
+- It brings a copy of the target's own norm for the words it looks up (`BlockDrafter::block_norm`).
+- The model's soft cap comes AFTER the selector's pair score (`ReadsItsTarget::before_the_cap`; two converters, two names for the key). Its tables
+  hold the 200,058 words that exist, the model's head 201,024 rows (`words_a_drafter_may_guess`).
+
+Measured on the 8 GB card with the experts in system memory (Q2_K, 150 words, greedy, tokens a second, `~/swarmllm-gate/n0102/trees.sh tern8 ink`):
+
+| | story | code | explanation | a long text summed up | its facts | who it is for |
+|---|---|---|---|---|---|---|
+| without | 18.3 | 17.4 | 17.7 | 12.9 | 13.2 | 15.6 |
+| with | 27.7 | 24.4 | 25.2 | 18.6 | 30.7 | 22.4 |
+
+A draft takes 5 ms, a written word 68-90, a check of four or five words 76-131: most of a step is the experts on the processor, and a check's
+rows share them. One line of guesses: its checks are not captured, so no tree is grown.
 
 ## Muse Glimmer: a gate on attention's output, three windowed layers in four, global layers that turn nothing (2026-12-27, FUTURE_WORK #390)
 

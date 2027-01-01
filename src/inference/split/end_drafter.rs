@@ -221,6 +221,18 @@ impl SplitModel {
             .or_else(|| self.end_words.as_ref().map(|t| t.rows()))
     }
 
+    /// The words this model can write, where a drafter can look them up: the table's rows short
+    /// of those past the vocabulary, which are never a choice (Inkling 2's table holds 966).
+    pub(super) fn words_a_drafter_may_guess(&self) -> Result<usize, SwarmError> {
+        let rows = self.words_a_drafter_looks_up().unwrap_or(0);
+        let Some(never) = &self.suppressed_logits else {
+            return Ok(rows);
+        };
+        let never: Vec<f32> = never.to_vec1().map_err(SwarmError::internal)?;
+        let written = never.iter().rposition(|&v| v == 0.0).map_or(0, |at| at + 1);
+        Ok(rows.min(written))
+    }
+
     /// `ids` as the family embeds a word ([`Self::one_row_a_word`]), or the table's `bare` rows, wherever the table is.
     pub(super) fn embedded_for_a_drafter(
         &self,

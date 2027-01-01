@@ -761,6 +761,9 @@ fn with_picks_first(
 pub(crate) struct BlockDrafter {
     fc: QMatMul,
     hidden_norm: RmsNorm,
+    /// The norm a block's rows pass before the first layer, where the file brings one: a copy of
+    /// its target's own (Inkling 2's `token_embd_norm`; llama.cpp `dflash.cpp`, `tok_norm`).
+    block_norm: Option<RmsNorm>,
     layers: Vec<DrafterLayer>,
     norm: RmsNorm,
     /// The target layers (absolute) whose outputs make a context row, in the
@@ -1046,6 +1049,11 @@ struct ReadsItsTarget {
     /// The guesses are the output head's own scores, before the model's scale
     /// and cap ([`SplitModel::logits_from`]).
     bare_scores: bool,
+    /// The scores go to the selector before the model's soft cap, which the drafter was
+    /// trained to put behind the pair score (Inkling 2's: `selector_softcap_after_correction`,
+    /// llama.cpp `dflash2.cpp`). The cap keeps the order of what it levels, so the selector's
+    /// choices need none at all.
+    before_the_cap: bool,
 }
 
 impl ReadsItsTarget {
@@ -1057,6 +1065,7 @@ impl ReadsItsTarget {
         Self {
             bare_rows: figures.embedding_norm.is_some() && !named("norm"),
             bare_scores: figures.logit_scale.is_some() && !named("scale"),
+            before_the_cap: false,
         }
     }
 }
@@ -1072,6 +1081,24 @@ fn target_layers_in(ct: &gguf_file::Content) -> Option<Vec<usize>> {
         .iter()
         .map(|v| meta_u32(v).and_then(|id| (id as usize).checked_sub(1)))
         .collect()
+}
+
+/// Does this DFlash 2 file cap its scores after the selector's correction? Two converters, two
+/// names for it (llama.cpp's own and sglang's export); a mode nobody has named is refused.
+fn caps_after_the_correction(ct: &gguf_file::Content) -> Result<bool, String> {
+    let value = |key: &str| ct.metadata.get(&format!("dflash.selector_softcap_{key}"));
+    let after = value("after_correction").is_some_and(|v| v.to_bool().unwrap_or(false));
+    match value("mode")
+        .and_then(|v| v.to_string().ok())
+        .map(String::as_str)
+    {
+        None => Ok(after),
+        Some("after_correction") => Ok(true),
+        Some("before_correction") => Ok(false),
+        Some(mode) => Err(format!(
+            "dflash.selector_softcap_mode = {mode:?} is not built"
+        )),
+    }
 }
 
 /// Why the rows a drafter was trained on are not the ones it would be given
@@ -1256,7 +1283,8 @@ impl BlockDrafter {
         {
             return Err(fail(why));
         }
-        let reads = ReadsItsTarget::beside(&target.figures);
+        let mut reads = ReadsItsTarget::beside(&target.figures);
+        reads.before_the_cap = caps_after_the_correction(&ct).map_err(fail)?;
         if reads.bare_scores && figures.final_softcap.is_some_and(|v| v != 0.0) {
             return Err(fail("a soft cap over bare scores is not built".into()));
         }
@@ -1332,7 +1360,7 @@ impl BlockDrafter {
         if target_layers.is_empty()
             || target_layers
                 .iter()
-                .any(|&l| l + past >= target.total_layers)
+                .any(|&l| l + past >= target.total_layers.max(target.layers_as_run().end))
         {
             return Err(fail(format!(
                 "target layers {target_layers:?} of a {}-layer model",
@@ -1371,7 +1399,7 @@ impl BlockDrafter {
                         .map_err(fail)?;
                 let successor = Codebook::read(&ct, &mut file, "selector_successor.weight", rank)
                     .map_err(fail)?;
-                let words = target.words_a_drafter_looks_up().unwrap_or(0);
+                let words = target.words_a_drafter_may_guess()?;
                 if predecessor.words < words || successor.words < words {
                     return Err(fail(format!(
                         "selector codebooks of {} and {} words, the model's head has {words}",
@@ -1423,6 +1451,9 @@ impl BlockDrafter {
         let fc = mm(fc_weight)?;
         let hidden_norm = norm(tensor("enc.output_norm.weight".into())?)?;
         let out_norm = norm(tensor("output_norm.weight".into())?)?;
+        let block_norm = has("token_embd_norm.weight")
+            .then(|| norm(tensor("token_embd_norm.weight".into())?))
+            .transpose()?;
         let mut layers = Vec::with_capacity(n_layers);
         for (l, &window) in windows.iter().enumerate() {
             let p = |what: &str| format!("blk.{l}.{what}.weight");
@@ -1525,6 +1556,7 @@ impl BlockDrafter {
         Ok(Self {
             fc,
             hidden_norm,
+            block_norm,
             layers,
             norm: out_norm,
             target_layers,
@@ -1576,6 +1608,7 @@ impl BlockDrafter {
         Self {
             fc: quantized(hidden, target_layers.len() * hidden),
             hidden_norm: norm(),
+            block_norm: None,
             layers: Vec::new(),
             norm: norm(),
             target_layers,
@@ -2360,6 +2393,7 @@ impl BlockDrafter {
             (Some(head), _) if self.reads.bare_scores => {
                 head.forward(&out).map_err(err("output head"))
             }
+            _ if self.reads.before_the_cap => target.scores_before_the_cap(&out),
             _ => target.logits_from(&out),
         }
     }
@@ -2410,6 +2444,10 @@ impl BlockDrafter {
             .embedded_for_a_drafter(&ids, self.reads.bare_rows)?
             .to_device(&self.device)
             .and_then(|t| t.to_dtype(DType::F32))
+            .and_then(|t| match &self.block_norm {
+                Some(norm) => norm.forward(&t),
+                None => Ok(t),
+            })
             .map_err(|e| SwarmError::Internal(format!("block drafter block embedding: {e}")))?;
         self.blocks_forward(embedded, replies)
     }
@@ -3303,6 +3341,28 @@ mod tests {
             ReadsItsTarget::beside(&FamilyFigures::default()),
             ReadsItsTarget::default()
         );
+    }
+
+    /// Both converters' words for a cap behind the selector's correction (Inkling 2's drafter);
+    /// neither stated is a cap before it, a third word is not guessed at.
+    #[test]
+    fn a_cap_after_the_correction_is_read_by_either_name() {
+        use gguf_file::Value;
+        let read = |md: &[(&str, Value)]| {
+            let refs: Vec<(&str, &Value)> = md.iter().map(|(k, v)| (*k, v)).collect();
+            let mut buf = std::io::Cursor::new(Vec::new());
+            gguf_file::write(&mut buf, &refs, &[]).unwrap();
+            buf.set_position(0);
+            caps_after_the_correction(&gguf_file::Content::read(&mut buf).unwrap())
+        };
+        let mode = |word: &str| [("dflash.selector_softcap_mode", Value::String(word.into()))];
+        let after = |yes| [("dflash.selector_softcap_after_correction", Value::Bool(yes))];
+        assert_eq!(read(&[]), Ok(false));
+        assert_eq!(read(&after(true)), Ok(true));
+        assert_eq!(read(&after(false)), Ok(false));
+        assert_eq!(read(&mode("after_correction")), Ok(true));
+        assert_eq!(read(&mode("before_correction")), Ok(false));
+        assert!(read(&mode("beside_it")).is_err());
     }
 
     /// A drafter its card has no room for goes to system memory only where
