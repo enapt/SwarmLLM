@@ -214,11 +214,13 @@
           var pick = found ? preferred : (firstDefault && firstDefault.id);
           if (pick) {
             App.models.selectDropdown(pick, { silent: true, byDefault: !sessionModel && !savedModel });
-            if (!sessionModel && !savedModel && !S._startWithSettled) App.models.startWithTheBest(pick);
           } else {
             S.currentModel = '';
             updateModelDropdownLabel(I18n.t('models.select_model'));
           }
+          // Asked with nothing picked too: where every model listed is one never
+          // opened on, the daemon still names the one it would answer with.
+          if (!sessionModel && !savedModel && !S._startWithSettled) App.models.startWithTheBest(pick || '');
         } else {
           S.currentModel = '';
           updateModelDropdownLabel(I18n.t('models.select_model'));

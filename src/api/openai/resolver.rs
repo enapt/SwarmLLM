@@ -202,7 +202,7 @@ pub async fn resolve_model_for_inference(state: &AppState, model: &str, keep: Ke
 /// whole here (steps 3-5). Steps 3-5 skip a model that cannot write replies (`refused_model`) and one
 /// with its safety training removed that the owner did not choose
 /// (`unchosen_uncensored_model`): nobody named either. One of one to three bits
-/// a weight is taken only where nothing else can be asked
+/// a weight is taken only where no other could answer
 /// (`unchosen_last_resort`).
 ///
 /// Ties go by model id, so the answer never depends on a map's iteration order.
@@ -394,13 +394,14 @@ async fn auto_model_for(ss: &Arc<SharedState>, keep: KeepAsked) -> Option<String
         .filter(|id| may_answer(id))
         .collect();
     ids.sort_by(|a, b| a.0.cmp(&b.0));
-    if ids
-        .iter()
-        .any(|id| can_be_asked(id) && !ss.unchosen_last_resort(id))
-    {
-        ids.retain(|id| !ss.unchosen_last_resort(id));
-    }
-    let in_reach: Vec<ModelId> = ids.iter().filter(|id| can_be_asked(id)).cloned().collect();
+    // Apart, not dropped: every part of a 70B can be in reach with no computers
+    // that have room for it, and the two-bit model held here then answers.
+    let (ids, last_resorts): (Vec<ModelId>, Vec<ModelId>) =
+        ids.into_iter().partition(|id| !ss.unchosen_last_resort(id));
+    let askable = |ids: &[ModelId]| -> Vec<ModelId> {
+        ids.iter().filter(|id| can_be_asked(id)).cloned().collect()
+    };
+    let (in_reach, last_resorts_in_reach) = (askable(&ids), askable(&last_resorts));
     // Off the runtime: a plan can read a model's header from disk.
     let shared = ss.clone();
     // New here: the swarm's own models cannot be planned yet, but will be by the
@@ -420,21 +421,26 @@ async fn auto_model_for(ss: &Arc<SharedState>, keep: KeepAsked) -> Option<String
             .as_ref()
             .and_then(|id| shared.model_registry.get_manifest(id))
             .is_some_and(|m| m.total_size_bytes >= ANSWERS_WELL_FROM_BYTES);
-        if new_here && !answers_well {
+        let best = if new_here && !answers_well {
             held_by_most(&shared, &in_reach).or(best)
         } else {
             best
-        }
+        };
+        best.or_else(|| best_to_start_with(&shared, &last_resorts_in_reach, keep))
     })
     .await
     .ok()
     .flatten();
     best.or_else(|| {
-        ids.iter()
-            .find(|id| whole_here(id))
-            .or_else(|| ids.iter().find(|id| swarm_serves(id)))
-            .or_else(|| ids.first())
-            .cloned()
+        let in_reach = |ids: &[ModelId]| {
+            ids.iter()
+                .find(|id| whole_here(id))
+                .or_else(|| ids.iter().find(|id| swarm_serves(id)))
+                .cloned()
+        };
+        in_reach(&ids)
+            .or_else(|| in_reach(&last_resorts))
+            .or_else(|| ids.first().or(last_resorts.first()).cloned())
     })
     .map(|id| id.0)
 }
@@ -1022,14 +1028,13 @@ mod tests {
 
     /// A model of one to three bits a weight is somebody's choice, never the one
     /// picked for a person who named none: `auto` ranks by size, and a 27B of
-    /// two bits is larger than a 9B of four. Alone it still answers, and the
-    /// owner choosing it makes it a model like any other.
+    /// two bits is larger than a 9B of four. It answers where no other could —
+    /// alone, or beside one whose every part is in reach and that no computer
+    /// could run (review, 2027-01-01) — and the owner choosing it makes it a
+    /// model like any other.
     #[tokio::test]
-    async fn auto_names_a_model_under_three_bits_only_where_nothing_else_can_be_asked() {
+    async fn auto_names_a_model_under_three_bits_only_where_no_other_could_answer() {
         let state = node_with(|_| {});
-        state
-            .connected_node_ids
-            .insert(crate::types::NodeId([9u8; 32]));
         let asked = || async {
             *state.models.auto_model.lock() = None;
             auto_model_for(&state, KeepAsked::Unasked).await
@@ -1040,9 +1045,50 @@ mod tests {
         assert!(state.unchosen_last_resort(&low) && state.never_preselected(&low));
         assert_eq!(asked().await.as_deref(), Some("aaa-27b-ud-iq2-xxs"));
 
-        let usual = add_model(&state, "bbb-9b-q4-k-m", Held::OnPeer);
-        assert!(!state.never_preselected(&usual));
-        assert_eq!(asked().await.as_deref(), Some("bbb-9b-q4-k-m"));
+        let plans = |id: &ModelId| {
+            crate::api::admin_models::preview_route(&state, id, KeepAsked::Unasked).is_ok()
+        };
+        // A family that runs only whole, its parts on two computers: every part
+        // is in reach, and no computer can run it (#835).
+        state
+            .connected_node_ids
+            .insert(crate::types::NodeId([9u8; 32]));
+        let no_route = add_model(&state, "bbb-inkling-q4-k-m", Held::PartHere);
+        state.gguf_meta.insert(
+            no_route.clone(),
+            crate::inference::split::GgufTensorMeta {
+                tensors: Default::default(),
+                tensor_data_offset: 0,
+                model_name: None,
+                head_count: 32,
+                head_count_kv: 4,
+                block_count: 4,
+                embedding_length: 2048,
+                head_dim: 64,
+                rope_dim: 64,
+                rope_freq_base: 10_000.0,
+                rms_norm_eps: 1e-5,
+                expert_count: 0,
+                expert_used_count: 0,
+                architecture: "inkling2".into(),
+                context_length: 2048,
+                pooling_type: 0,
+                kv_layout: None,
+                unbuilt_part: None,
+                shared_kv_layers: 0,
+            },
+        );
+        assert!(state.model_registry.model_is_servable(&no_route));
+        assert!(plans(&low) && !plans(&no_route), "the premise");
+        assert_eq!(
+            asked().await.as_deref(),
+            Some("aaa-27b-ud-iq2-xxs"),
+            "every part of the other is in reach, and nobody could run it"
+        );
+
+        let usual = add_model(&state, "ccc-9b-q4-k-m", Held::WholeHere);
+        assert!(!state.never_preselected(&usual) && plans(&usual));
+        assert_eq!(asked().await.as_deref(), Some("ccc-9b-q4-k-m"));
 
         state
             .models
