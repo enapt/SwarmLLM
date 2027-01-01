@@ -162,6 +162,23 @@ pub fn request_scope(
     model_id: &ModelId,
     asked: KeepAsked,
 ) -> Option<HashSet<NodeId>> {
+    that_read_its_weights(shared, model_id, restriction(shared, model_id, asked))
+}
+
+/// Whether the owner, the caller or the swarm's own rule holds a request for `model_id` to some
+/// computers: what keeps it off a split its head leads, which chooses among computers nobody
+/// here checked. That only some computers can read a model's weights does not: the plan handed
+/// over names those, and its head, one of them, asks the same of any other.
+pub fn is_restricted(shared: &SharedState, model_id: &ModelId, asked: KeepAsked) -> bool {
+    restriction(shared, model_id, asked).is_some()
+}
+
+/// [`request_scope`] before the weights are asked about.
+fn restriction(
+    shared: &SharedState,
+    model_id: &ModelId,
+    asked: KeepAsked,
+) -> Option<HashSet<NodeId>> {
     if kept_here(shared, model_id, asked).is_some() {
         return Some(HashSet::from([shared.identity.node_id().clone()]));
     }
@@ -171,27 +188,26 @@ pub fn request_scope(
     // would refuse it (`dispatch::admits_a_new_request`). Foreign pools are
     // other people's computers too. Asked here, the one answer every path a
     // request leaves by asks, so no path can be added that forgets it.
-    let scope = if shared.swarm_use_here().is_allowed() {
+    if shared.swarm_use_here().is_allowed() {
         scope_once_the_swarm_is_allowed(shared, model_id)
     } else {
         Some(this_computer_and_its_pool(shared))
-    };
-    that_read_its_weights(shared, model_id, scope)
+    }
 }
 
 /// `scope`, without the computers that would read `model_id`'s weights wrongly: a
 /// release that does not know a header's word for turned weights (FUTURE_WORK #837)
 /// answers nonsense with no error to fall back on. Asked here, as the swarm's own
-/// rule above is, because every path a request leaves by asks. A header not held here
-/// says nothing, so both roads out fetch it first: the plan
-/// (`distributed_exec::ensure_model_geometry`), and the forward to a pool's device, which
-/// without one asks [`surely_reads_its_weights`].
+/// rule above is, because every path a request leaves by asks. Both roads out fetch a header
+/// this computer lacks first: the plan (`distributed_exec::ensure_model_geometry`), and the
+/// forward to a pool's device, which without one asks [`surely_reads_its_weights`]; where it
+/// did not come, the format says enough ([`may_be_turned`]).
 fn that_read_its_weights(
     shared: &SharedState,
     model_id: &ModelId,
     scope: Option<HashSet<NodeId>>,
 ) -> Option<HashSet<NodeId>> {
-    if !shared.gguf_meta_for(model_id).is_some_and(|m| m.turned) {
+    if !may_be_turned(shared, model_id) {
         return scope;
     }
     let reads = shared.peer_registry.iter().filter_map(|p| {
@@ -201,6 +217,19 @@ fn that_read_its_weights(
     let mut reads: HashSet<NodeId> = reads.collect();
     reads.insert(shared.identity.node_id().clone());
     Some(reads)
+}
+
+/// Whether `model_id`'s weights are stored turned, by its header, or, where none is held
+/// here (its fetch has a limit and may fail), whether they may be: the model is in one of
+/// the three formats such files come in. A plain model in Q2_0 then keeps to newer
+/// computers until its header is here, which costs a choice of computer and no reply.
+fn may_be_turned(shared: &SharedState, model_id: &ModelId) -> bool {
+    use crate::types::Quantization::{PQ2_0, PTQ1_0, Q2_0};
+    match shared.gguf_meta_for(model_id) {
+        Some(header) => header.turned,
+        None => (shared.model_registry.get_manifest(model_id))
+            .is_some_and(|m| matches!(m.quantization, Q2_0 | PQ2_0 | PTQ1_0)),
+    }
 }
 
 /// Whether `peer` reads `model_id`'s weights whatever its header says: for a request handed
@@ -223,7 +252,7 @@ fn reads_turned_weights(peer: &crate::types::PeerInfo) -> bool {
 /// Why `peer`, a holder of `model_id`, is not in its [`request_scope`], for the log
 /// line that says whom a plan left out.
 pub fn why_outside(shared: &SharedState, model_id: &ModelId, peer: &NodeId) -> &'static str {
-    let turned = shared.gguf_meta_for(model_id).is_some_and(|m| m.turned);
+    let turned = may_be_turned(shared, model_id);
     let peer = shared.peer_registry.get(peer);
     if turned && !peer.is_some_and(|p| reads_turned_weights(&p)) {
         "its version cannot read this model's weights"
@@ -799,6 +828,40 @@ mod tests {
             Some(HashSet::from([me.clone(), new.clone()]))
         );
         assert!(why_outside(&state, &turned, &old).contains("version"));
+        // Which is no restriction of the owner's: a split of it is still led by its head.
+        assert!(!is_restricted(&state, &turned, KeepAsked::Unasked));
+        assert!(is_restricted(&state, &turned, KeepAsked::OnThisComputer));
+        // No header here, its fetch having failed: the format such models come in says it
+        // may be one, any other says it is not.
+        for (id, quantization, kept_to) in [
+            ("ternary-ptq1-0", crate::types::Quantization::PTQ1_0, true),
+            ("plain-q4-k-m", crate::types::Quantization::Q4KM, false),
+        ] {
+            let id = crate::types::ModelId(id.into());
+            state
+                .model_registry
+                .register_manifest(crate::types::ModelManifest {
+                    id: id.clone(),
+                    name: id.0.clone(),
+                    architecture: crate::types::ModelArchitecture::Llama,
+                    num_layers: 1,
+                    num_params_billions: 1.0,
+                    quantization,
+                    total_size_bytes: 1,
+                    shard_count: 0,
+                    shards: vec![],
+                    tokenizer_hash: [0; 32],
+                    manifest_hash: [1; 32],
+                    publisher: me.clone(),
+                    publish_date: chrono::Utc::now(),
+                    license: String::new(),
+                    mmproj: None,
+                    context_length: None,
+                    header: None,
+                });
+            let scope = request_scope(&state, &id, KeepAsked::Unasked);
+            assert_eq!(scope.is_some_and(|s| !s.contains(&old)), kept_to, "{id:?}");
+        }
         // Inside private mode's set, not beside it.
         state.credits.private_mode.store(true, Relaxed);
         assert_eq!(

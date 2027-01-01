@@ -685,7 +685,7 @@ fn nothing_keeps_it_from_its_head(
     // Any restriction on where this request may go (private mode, a model kept
     // on this computer, a request kept here) keeps it off the hand-off, which
     // plans nothing more.
-    crate::pool::scope::request_scope(state, &request.model_id, request.keep).is_none()
+    !crate::pool::scope::is_restricted(state, &request.model_id, request.keep)
 }
 
 /// Would a plain question planned as `segments` be led by the computer with the
@@ -714,7 +714,7 @@ pub(super) fn a_question_would_be_led_there(
         && state
             .privacy_refuses_a_whole_hand_off(model_id, state.encrypted_pipeline_for(model_id))
             .is_none()
-        && crate::pool::scope::request_scope(state, model_id, keep).is_none()
+        && !crate::pool::scope::is_restricted(state, model_id, keep)
         && state.peer_may_lead(
             &head.node_id,
             model_id,

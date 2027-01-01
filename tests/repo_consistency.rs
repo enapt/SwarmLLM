@@ -9694,8 +9694,6 @@ fn every_path_a_request_leaves_by_asks_its_scope() {
     let request_paths = [
         // Candidates for every plan: splits, hand-offs, standbys.
         "src/inference/scheduler/mod.rs",
-        // Whole-model hand-off to one peer.
-        "src/inference/pipeline/remote_generate.rs",
         // An image sent to the holder of the image encoder.
         "src/inference/pipeline/vision.rs",
         // A prompt prefix asked of the peers holding its cached blocks.
@@ -9715,10 +9713,20 @@ fn every_path_a_request_leaves_by_asks_its_scope() {
             missing.push(rel);
         }
     }
+    // A hand-off goes to a computer of a plan, and asks whether anything restricts
+    // the request at all.
+    let hand_off = std::fs::read_to_string("src/inference/pipeline/remote_generate.rs");
+    let asks = statements(&hand_off.unwrap_or_default())
+        .iter()
+        .filter(|(_, t)| t.contains("scope::is_restricted("))
+        .count();
+    if asks < 2 {
+        missing.push("src/inference/pipeline/remote_generate.rs");
+    }
     assert!(
         missing.is_empty(),
-        "these request paths no longer ask `pool::scope::request_scope` which \
-         nodes the request may reach: {missing:?}"
+        "these request paths no longer ask `pool::scope` which nodes the request \
+         may reach: {missing:?}"
     );
 
     let shard_management = [
