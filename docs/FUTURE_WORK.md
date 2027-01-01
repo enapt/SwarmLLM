@@ -5145,7 +5145,10 @@ when it loaded, stays so for as long as it is loaded: each request asks one of t
 all the old worker held (`promotion_keeps_what_it_holds`), and `one_run_of` joins only runs that touch. A worker
 wholly on the processor does move (#571). Which split has two runs here: "Start and finish on this computer", and a
 plan that gives the last layer back to the first computer.
-**Next:** count it first (`charged_segments` of a worker short of the card, two runs, over a week of `node.log`).
+**Counted 2027-01-01, no case found:** the only trace is a debug line ("not moving this model's worker to the card"), written before the card's room is weighed, so
+it is no count of moves missed: 229 of them on 12-16 and 12-18, one 27B split, its worker with 16 of 21 layers on a card that was full of that model. The live node logs at `info`
+since, so nothing later can be read.
+**Next:** an `info` line, once a worker, where the move is refused for its second run alone AND the card has the room; build only if it shows.
 Then: where the request's own plan names every run held (`planned_here`), the replacement may load the asked run and
 the next forward grows the other beside it (`room_for_the_plans_other_ranges` already leaves its room).
 **Keep:** a run no plan of this request names is never dropped (#3 (j12)).
@@ -6607,6 +6610,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 - #138 (1k) — A Qwen 3.5 or 3.8 model kept partly on the processor read a long question with its recurrence and norms on the processor, a layer's products crossing to the card one by one — BUILT 2027-01-01 (each such layer is read whole on the card; 1.6x) → `docs/invariants/inference.md` § "A split's processor-held layers read a prompt whole on the card"
 - #228 (6) — The delta rule read a prompt a row at a time where the card's tensor cores can take sixteen — BUILT 2027-01-01 (llama.cpp's chunked kernel) → same document § "Qwen 3.5's delta rule is ONE op per layer"
 - #507 (whole models) — A model split between the card and the processor kept its token table on the card, room for two or three of its layers — BUILT 2027-01-01 → same document § "A split's first segment keeps its token table"
+- The 27B's helper was 2 GB where the same authors' 1.1 GB copy guesses as well — FIXED 2027-01-01 → `docs/invariants/inference.md` § "DFlash 2: four convolutions a layer and a selector"
 - A long question to a model whose helper runs on the processor lost 2-5 seconds while the helper read the whole question for a guess nobody needed — FIXED 2027-01-01: it starts from the newest 64 words there, and a helper that did not pay in the last reply is not tried a dozen times in the next → same document § "In system memory beside a card with no room for it"
 - A 9B on an 8 GB graphics card wrote alone at 76-79 words a second because its helper lacked 100 MB, beside 500 MB of word table hardly ever read — FIXED 2027-01-01: that table stays in the computer's memory for every model but a small one or a mixture → `docs/invariants/inference.md` § "Every model with an output head of its own, but one small enough to guess"
 - #834 — A release waited up to two hours for an Apple Silicon Mac at GitHub, for one file — CLOSED 2026-12-31: the file is built on an Intel Mac (`macos-15-intel`, `cross`) and `mac-start.yml` starts that very file on Apple Silicon, named by its hash, beside the check; v0.3.371 was the first cut that way (built in 24 min, started 6 min after it was up, nothing waited for it). When GitHub drops the Intel image (fall 2027) the cell goes back to `macos-15` without `cross` → `docs/plans/release_pipeline.md`

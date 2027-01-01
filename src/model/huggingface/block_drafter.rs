@@ -206,9 +206,10 @@ const QWEN4_35B: PinnedDrafter = PinnedDrafter {
 /// 2026-11-08: each header checked — width, target layers inside the model,
 /// the mask token, no tensor this loader lacks). Qwen3.8-27B's drafter is
 /// DFlash 2 (dynamic convolutions, a selector; built 2026-11-22), pinned to
-/// z-lab's own Q8_0 conversion (the header read: 5 layers, block 8, kernel 2,
+/// z-lab's own Q4_K_M conversion (the header read: 5 layers, block 8, kernel 2,
 /// groups of 16, selector rank 256 and top 16, target layers inside the 64,
-/// mask token 248070; 1.92 GiB, under the bound).
+/// mask token 248070). Their Q8_0, pinned until 2027-01-01, is 1.92 GiB for 2%
+/// more words a check (2.99 against 2.93) and a dearer draft.
 /// Gemma 4's (#428 stage 4, read 2026-11-16, the same checks): the 12B's
 /// states Gemma's embedding scale and cap, which the loader takes only as the
 /// target's own; the 26B-A4B's and 31B's state neither (converted before
@@ -290,9 +291,9 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
         target_architecture: "qwen35",
         target_width: 5120,
         repo: "z-lab/Qwen3.8-27B-DFlash2-GGUF",
-        file: "Qwen3.8-27B-DFlash2-Q8_0.gguf",
-        size_bytes: 2_056_414_816,
-        sha256: "c18e800daedc59ca68fd13b6a856d795746af6d399a9279ac6a277d1d422f87e",
+        file: "Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+        size_bytes: 1_143_006_816,
+        sha256: "1a25c56858e1ebe93f2718ac1d49d1151f9323325c1bbfd6209370f4db131ebd",
     },
 ];
 
@@ -1150,6 +1151,10 @@ mod tests {
         let q38 =
             pinned_for(PINNED, Some("Qwen3.8 27B"), "qwen35", 5120).expect("the 27B's DFlash 2");
         assert_eq!(q38.repo, "z-lab/Qwen3.8-27B-DFlash2-GGUF");
+        assert!(
+            q38.size_bytes < 1_200_000_000,
+            "its Q4_K_M: the Q8_0 takes 913 MB more beside the model for 2% more words a check"
+        );
         assert_eq!(
             pinned_for(PINNED, Some("Qwen3.8-27B"), "qwen35", 5120),
             Some(q38)

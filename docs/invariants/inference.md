@@ -14385,6 +14385,11 @@ own models directory.
 
 ### DFlash 2: four convolutions a layer and a selector (stage 2, 2026-11-22)
 
+**Pinned in Q4_K_M since 2027-01-01** (z-lab's own too, 1,143,006,816 bytes; the Q8_0 below is 913 MB more to fetch and to keep beside the model). Every guess checked
+(`SWARMLLM_LOCAL_GUESS_GAMMA=fixed`, so the files are compared and not the speeds), six questions of 120 words of the UD-IQ2_XXS beside an 8 GB card, drafter in system memory: 2.93 words a check
+against the Q8_0's 2.99 (415 guesses kept in 215 rounds, 413 in 208), a draft 79 ms against 101, the reply level or up to 9% faster on five questions of six and 3% slower on one (`~/swarmllm-gate/n0101/sizes.sh`). A computer
+that holds the Q8_0 keeps it (`step_for` leaves a file on disk alone).
+
 Qwen3.8-27B's drafter is DFlash 2 (`z-lab/Qwen3.8-27B-DFlash2-GGUF`, z-lab's own Q8_0, 2,056,414,816 bytes; header read
 in full 2026-11-22: arch `dflash`, 5 layers at width 5120, block 8, both-way attention, a 2048 window on every layer,
 target layers 6/20/34/48/62 of 64, `conv_kernel_size` 2, `conv_group_size` 16, `selector_rank` 256, `selector_top_k`
