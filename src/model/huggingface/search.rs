@@ -115,6 +115,7 @@ pub fn is_the_model_file(filename: &str) -> bool {
     let stem = name.strip_suffix(".gguf").unwrap_or(name);
     !name.contains("mmproj")
         && !super::several_files::is_shared_by_builds(name)
+        && !is_a_word_table_or_lacks_it(stem)
         && !is_a_calibration(stem)
         && !stem.ends_with("-lora")
         && !COMPANION_PREFIXES.iter().any(|p| name.starts_with(p))
@@ -126,6 +127,53 @@ pub fn is_the_model_file(filename: &str) -> bool {
 fn is_a_block_drafter(word: &str) -> bool {
     word.strip_prefix("dflash")
         .is_some_and(|version| version.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Is `stem`, a file's lower-case name without its ending, Qwen4's table of word groups
+/// uploaded by itself (`ple-Qwen4-35B-A3B-Q8_0`, `Qwen4-35B-A3B-PLE-Q4`, `…-engram-Q5_1`),
+/// or a build made to be used beside one (`…-Q4_K_M-no-ple`, `…-noPLE`)? Neither answers
+/// alone. Where the word comes behind a build's own format it says how that build keeps its
+/// table (`…-IQ2_XS-PLE`, `…-IQ1-PLE4-Mixed`), and the file is whole. Read off the 260
+/// uploads most downloaded of the families that have one, 2027-01-02.
+fn is_a_word_table_or_lacks_it(stem: &str) -> bool {
+    let words: Vec<&str> = stem.split('-').collect();
+    let a_format = |word: &&str| {
+        let named = word
+            .find(|c: char| c.is_ascii_digit())
+            .map(|at| &word[..at]);
+        named.is_some_and(|n| ["q", "iq", "tq", "f", "bf", "fp", "mxfp", "nvfp"].contains(&n))
+    };
+    words.iter().enumerate().any(|(at, word)| match *word {
+        "engram" | "nople" => true,
+        "ple" => at == 0 || words[at - 1] == "no" || words.get(at + 1).is_some_and(a_format),
+        _ => false,
+    })
+}
+
+/// The family HuggingFace read off a repository's header, where it read the MODEL's. It reads
+/// one file of a repository, and that may be the image reader (`clip`), a guess helper
+/// (`dflash`), a steering vector or a table of word groups beside it: 810,000 downloads a
+/// month of Qwen3.8 27B were called a family this build cannot run (2027-01-02). `None` is
+/// what a repository without the field has: judged by its header when it is fetched.
+fn a_models_family(named: &str) -> Option<&str> {
+    let beside_a_model = ["clip", "controlvector", "eagle3", "strata-ple"].contains(&named)
+        || is_a_block_drafter(named);
+    (!beside_a_model).then_some(named)
+}
+
+/// What a repository's own page offers: its model files ([`model_files`]) and their family
+/// ([`a_models_family`]). Where HuggingFace read a file beside the model, only a file that
+/// names its format is taken for one: a page may hold a hundred steering vectors and no model.
+pub(super) fn offered(
+    siblings: Vec<HfFileInfo>,
+    named: Option<&str>,
+) -> (Vec<HfFileInfo>, Option<String>) {
+    let mut files = model_files(siblings);
+    let family = named.and_then(a_models_family);
+    if named.is_some() && family.is_none() {
+        files.retain(|f| extract_quant_tag(&f.rfilename).is_some());
+    }
+    (files, family.map(String::from))
 }
 
 /// Is `stem`, a file's lower-case name without its ending, a quantizer's
@@ -481,10 +529,10 @@ const LISTED_AT_ONCE: usize = 5;
 pub(super) async fn files_of_repo(repo_id: &str) -> Result<Vec<HfModelResult>, String> {
     let detail = fetch_detail(&HF_META_CLIENT, repo_id).await?;
     let embedding = super::is_embedding_repo(detail.pipeline_tag.as_deref(), &detail.tags);
-    let architecture = detail.gguf.and_then(|g| g.architecture);
+    let named = detail.gguf.and_then(|g| g.architecture);
     let (downloads, likes) = (detail.downloads.unwrap_or(0), detail.likes.unwrap_or(0));
-    Ok(model_files(detail.siblings.unwrap_or_default())
-        .into_iter()
+    let (files, architecture) = offered(detail.siblings.unwrap_or_default(), named.as_deref());
+    Ok((files.into_iter())
         .map(|file| HfModelResult {
             repo_id: repo_id.to_string(),
             size_bytes: file.size.unwrap_or(0),
@@ -505,8 +553,8 @@ async fn fetch_gguf_files(
 ) -> Result<(Vec<HfFileInfo>, Option<String>), String> {
     let detail = fetch_detail(client, repo_id).await?;
 
-    let gguf_files = model_files(detail.siblings.unwrap_or_default());
-    let architecture = detail.gguf.and_then(|g| g.architecture);
+    let named = detail.gguf.and_then(|g| g.architecture);
+    let (gguf_files, architecture) = offered(detail.siblings.unwrap_or_default(), named.as_deref());
 
     tracing::debug!(
         repo_id,

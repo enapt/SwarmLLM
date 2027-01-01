@@ -527,8 +527,40 @@ fn the_search_lists_only_the_model_files_of_a_repo() {
         file("ngram/m-ngram-Q8_0.gguf", 22),
     ]);
     assert!(of_three.is_empty());
-    // Beside the models of the Hub's 100 most downloaded uploads, 2026-12-27.
+    // HuggingFace reads ONE file of a page, here the image reader, a helper or a steering
+    // vector: the model beside it is offered, of a family nobody has named yet (2027-01-02).
+    let page = |names: &[&str]| names.iter().map(|n| file(n, 17)).collect::<Vec<_>>();
+    let of_27b = [
+        "Qwen3.8-27B-iMatrix-NVFP4-MTP.gguf",
+        "mmproj-Qwen3.8-27B-F16.gguf",
+    ];
+    let with_a_vector = ["m-IQ3_S.gguf", "m-cvec-nht.gguf"];
+    for (names, named) in [
+        (of_27b, "clip"),
+        (["m-NVFP4.gguf", "m-DFlash2-BF16.gguf"], "dflash"),
+        (with_a_vector, "controlvector"),
+    ] {
+        let (files, family) = super::search::offered(page(&names), Some(named));
+        let files: Vec<&str> = files.iter().map(|f| f.rfilename.as_str()).collect();
+        assert_eq!((files.as_slice(), family), (&names[..1], None), "{named}");
+    }
+    let (files, family) = super::search::offered(page(&of_27b), Some("qwen35"));
+    assert_eq!((files.len(), family.as_deref()), (1, Some("qwen35")));
+    let vectors = page(&[
+        "vectors/autonomy/greedy.raw.gguf",
+        "vectors/greedy.unit.gguf",
+    ]);
+    let (files, _) = super::search::offered(vectors, Some("controlvector"));
+    assert!(files.is_empty());
+    // Beside the models of the Hub's 100 most downloaded uploads, 2026-12-27, and of the
+    // Qwen4 uploads most downloaded, 2027-01-02.
     for beside in [
+        "ple/ple-Qwen4-35B-A3B-uncensored-Q8_0.gguf",
+        "Qwen4-35B-A3B-PLE-Q4.gguf",
+        "Qwen4-35B-A3B-Chiseled-PLE-FP8.gguf",
+        "engram/Qwen4-35B-A3B-engram-Q5_1.gguf",
+        "no-ple/Qwen4-35B-A3B-uncensored-Q4_K_M-no-ple.gguf",
+        "Qwen3.8-Flash-Next-Gyro-M-TQ2_0-noPLE.gguf",
         "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
         "dspark-Inkling-2-Mini-Q8_0.gguf",
         "eagle3-m-Q8_0.gguf",
@@ -554,6 +586,10 @@ fn the_search_lists_only_the_model_files_of_a_repo() {
     assert!(is_the_model_file("m-Q4_K_M.gguf"));
     // Models made with a calibration, named so by their makers.
     for model in [
+        // Whole, and saying how they keep their table of word groups.
+        "Qwen4-35B-A3B-AD-IQ2_XS-PLE-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-AD-IQ1-PLE4-Mixed-v1-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-Swift-Max-v3-Q4_K_M-Q8PLE.gguf",
         "Qwen3.8-27B-iMatrix-NVFP4-MTP.gguf",
         "Qwen3.8-27B-Uncensored-Cyber-IQ4_XS-imatrix-fromq8.gguf",
         "m-Q4_K_M-imatrix.gguf",
