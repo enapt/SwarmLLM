@@ -10060,7 +10060,8 @@ impl ModelProcessPool {
     /// split rungs, before each sizes its card share. `placing` says whether
     /// the split holds the whole model ([`Self::split_for`]); `on_card_with`
     /// is that rung's own split, asked with more room; it is dropped before
-    /// the first unload. Returns the megabytes reclaimed.
+    /// the first unload. Returns the megabytes reclaimed, with the card budget
+    /// read again where there were any: a caller takes it AFTER this.
     async fn free_vram_for_split(
         &self,
         exclude: &ModelId,
@@ -10084,6 +10085,14 @@ impl ModelProcessPool {
             );
             self.unload_model(&victim).await;
             reclaimed = reclaimed.saturating_add(charge);
+        }
+        if reclaimed > 0 {
+            // The card as it stands without them: a worker holds more than it
+            // is charged (its context, its scratch), and that much read as
+            // another program's while it stood. Two small models going for a
+            // 27B left the budget 930 MB short, 55 of its 64 layers on the
+            // card where the same model asked first got 61 (2027-01-01).
+            self.vram_budget_now();
         }
         reclaimed
     }
@@ -16004,10 +16013,6 @@ impl ModelProcessPool {
             // guess is paced by its slowest layer, which would be on the
             // processor anyway.
             if !admitted && !guest {
-                // Weighed against the reading admission just took.
-                let budget = self
-                    .vram_budget_mb
-                    .load(std::sync::atomic::Ordering::Relaxed);
                 // The idle models' card memory goes to the split first, as far
                 // as it puts more of this model on the card (#355): the
                 // reclaim above freed none, because the model would not fit
@@ -16024,6 +16029,11 @@ impl ModelProcessPool {
                         },
                     )
                     .await;
+                // Weighed against the reading admission just took, or the one
+                // the reclaim did.
+                let budget = self
+                    .vram_budget_mb
+                    .load(std::sync::atomic::Ordering::Relaxed);
                 if freed > 0
                     && self.fits_whole_leaving(estimated, leaving_mb)
                     && self.admit_to_gpu(model_id, estimated)
@@ -22129,6 +22139,38 @@ mod tests {
                 "and the split puts more layers on the card: {now} vs {beside_it}"
             );
         }
+    }
+
+    /// **A split is weighed by the card read after the idle models left it**
+    /// (2027-01-01). What a worker holds past its charge reads as another
+    /// program's while it stands, so the reading that found them in the way is
+    /// too low once they have gone: switching to a 27B placed 55 of its layers
+    /// on the card, asking for it first 61.
+    #[tokio::test]
+    async fn a_split_is_weighed_by_the_card_read_after_the_idle_models_left_it() {
+        let (p, m, idle, h) = seventy_b_beside_an_idle_model("/tmp/swarmllm-read-after").await;
+        drop(h);
+        let segment = (0, 80);
+        let before = p.vram_budget_mb().expect("fixture: a card budget");
+        p.set_vram_budget_source(Box::new(move || Some(before + 900)));
+        let estimated = p.estimate_gpu_footprint_mb(&m, Some(segment), KvCharge::Typical);
+        let freeing = || {
+            p.free_vram_for_split(
+                &m,
+                p.split_for(&m, &[segment]),
+                Requester::Owner,
+                |extra_mb| {
+                    p.spawn_split_on_card(&m, segment, estimated, extra_mb, Requester::Owner)
+                },
+            )
+        };
+        assert_eq!(freeing().await, 3_138);
+        assert!(p.workers.get(&idle).is_none());
+        assert_eq!(
+            p.vram_budget_mb(),
+            Some(before + 900),
+            "the card as it stands without the idle model"
+        );
     }
 
     /// **The planner counts the drafter a whole run's spawn takes** (#442):

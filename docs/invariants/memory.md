@@ -7394,6 +7394,15 @@ reading only as a fallback. It was the startup figure, so a program that took pa
 later let the node overcommit it: a drafter admitted that way left both workers with a 0 MB
 conversation budget and every prompt refused. Never cache a live condition at startup.
 
+**A split is sized by the card read AFTER the idle models left it (2027-01-01).** `get_or_spawn` took the budget, let
+`free_vram_for_split` unload what stood idle, and sized the split by the figure from before. A worker holds more of the card than it
+is charged (its context, its scratch), and that much reads as another program's while it stands: asked for after a 3B and a 4B on an
+8 GB card under Windows, a 27B was planned on 6,236 MB with 1,136 MB of "other programs" though the admission had just read 7,164, and
+55 of its 64 layers went to the card where the same model asked first got 61. Every switch to a model larger than the card paid this,
+in every release so far. `free_vram_for_split` now reads the budget again where it freed any, for the spawn and the growth alike, and the
+spawn takes the figure after it. Test `a_split_is_weighed_by_the_card_read_after_the_idle_models_left_it`. Prior art: Ollama reads the
+card again after unloading a runner, before it sizes the next (`server/sched.go`).
+
 **The promotion back to the card read the same budget the other way round (2026-10-13,
 #260).** `worker_should_return_to_gpu` weighed the figure in `vram_budget_mb` — which only an
 admission writes — so the reading that REFUSED a model the card was the one its promotion was
