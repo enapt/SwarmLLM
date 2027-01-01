@@ -308,6 +308,10 @@ impl ModelArch {
     /// replies to two prompts the real Mini at Q2_K chose its next word at
     /// every one of 96 places on the card, 95 on the processor (a tie), and it
     /// writes there faster than llama.cpp.
+    ///
+    /// **LFM2 passed its own** (2027-01-02): a real 1.2B's weights as plain half precision
+    /// score on the card as llama.cpp's do, to six digits at 120 places of 120, and at
+    /// Q4_K_M it stands as near that as llama.cpp's own Q4_K_M does.
     pub fn is_supported(&self) -> bool {
         !matches!(
             self,
@@ -318,10 +322,7 @@ impl ModelArch {
     /// A family whose loader matched llama.cpp on test files only — see
     /// [`Self::is_supported`].
     fn awaits_a_real_check(&self) -> bool {
-        matches!(
-            self,
-            ModelArch::Qwen3Next | ModelArch::Glm4Moe | ModelArch::Lfm2
-        )
+        matches!(self, ModelArch::Qwen3Next | ModelArch::Glm4Moe)
     }
 
     /// Every architecture this build knows by name, `Unknown` aside — what
@@ -407,6 +408,8 @@ impl ModelArch {
             "qwen4exp",
             "inkling2",
             "inkling2_loop",
+            "lfm2",
+            "lfm2moe",
         ]
     }
 

@@ -2644,14 +2644,15 @@ fn python_calls_in(list: &str) -> Option<Vec<(String, serde_json::Map<String, Va
     while !rest.starts_with(']') {
         let (name, after) = rest.split_once('(')?;
         let name = name.trim_end();
-        let of_a_name = |c: char| c.is_alphanumeric() || "_-.".contains(c);
-        if name.is_empty() || !name.chars().all(of_a_name) {
+        if !is_a_name(name) {
             return None;
         }
         let mut arguments = serde_json::Map::new();
         rest = after.trim_start();
         while !rest.starts_with(')') {
-            let (key, after) = rest.split_once('=')?;
+            // An argument without a name is no argument of a tool's: its value would be read
+            // as part of the next one's name, past the end of its own call.
+            let (key, after) = rest.split_once('=').filter(|(k, _)| is_a_name(k.trim()))?;
             let (value, after) = after.split_at(python_value_ends(after)?);
             arguments.insert(key.trim().to_string(), python_value(value.trim())?);
             rest = &after[after.len() - past_comma(after)..];
@@ -2662,6 +2663,12 @@ fn python_calls_in(list: &str) -> Option<Vec<(String, serde_json::Map<String, Va
     }
     let closed = rest[1..].trim_start().starts_with(CLOSE);
     closed.then_some(calls)
+}
+
+/// Does `text` name a tool or an argument in a list of [`try_python_calls`]?
+fn is_a_name(text: &str) -> bool {
+    let of_a_name = |c: char| c.is_alphanumeric() || "_-.".contains(c);
+    !text.is_empty() && text.chars().all(of_a_name)
 }
 
 /// Where the value at the start of `text` ends: the comma or the bracket behind it, past
@@ -3543,6 +3550,10 @@ mod tests {
             "<|tool_call_start|>[write(text='a')]",
             "<|tool_call_start|>write it down<|tool_call_end|>",
             "<|tool_call_start|>[write('a')]<|tool_call_end|>",
+            // Arguments without a name, before one with.
+            "<|tool_call_start|>[get_weather('Paris', unit='c')]<|tool_call_end|>",
+            "<|tool_call_start|>[get_time('UTC'), get_weather(city='Paris')]<|tool_call_end|>",
+            "<|tool_call_start|>[write(='a')]<|tool_call_end|>",
         ] {
             assert!(super::parse_untyped(none).is_none(), "{none}");
         }
