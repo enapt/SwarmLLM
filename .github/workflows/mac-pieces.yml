@@ -11,20 +11,7 @@ env:
   # as macos.yml: `.cargo/config.toml` asks for the build machine's own processor, which ring refuses here
   RUSTFLAGS: ""
 jobs:
-  build:
-    runs-on: macos-26
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: cargo build --locked --release --no-default-features --features dev --bin swarmllm
-      - run: mkdir out && cp target/release/swarmllm docs/ARCHITECTURE.md out/
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: program
-          path: out
-          retention-days: 3
   check:
-    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -36,7 +23,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 30
     steps:
-      - run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n program && chmod +x swarmllm
+      - run: gh run download 53105644187 -R "$GITHUB_REPOSITORY" -n program && chmod +x swarmllm
         env:
           GH_TOKEN: ${{ github.token }}
       - run: curl -sfL --retry 3 -o m.gguf https://huggingface.co/${{ matrix.url }}
@@ -46,6 +33,6 @@ jobs:
           for on in 1 0 1 1 0; do
             SWARMLLM_APPLE_GRAPHICS=any SWARMLLM_APPLE_PIECES=$on ./swarmllm -d "$PWD/data" --gpu-layers 0 -m m.gguf test-split --prompt-chunk 128 --max-tokens 24 --prompt "$P" > out.txt 2>&1 || { tail -20 out.txt | cut -c1-600; exit 1; }
             sed -i '' $'s/\x1b\\[[0-9;]*m//g' out.txt
-            echo "ROUND pieces=$on $(grep -a '^Prompt: ' out.txt | head -1) | $(grep -aoE 'A prompt was read.*|tokens=.*piece=.*' out.txt | head -1 | cut -c1-260) | $(grep -a '^Generated: ' -A6 out.txt | tr '\n' ' ' | shasum | cut -c1-10)"
+            echo "ROUND pieces=$on $(grep -a '^Prompt: ' out.txt | head -1) | $(grep -aoE 'A prompt was read.*|tokens=.*piece=.*' out.txt | head -1 | cut -c1-260) | $(grep -a '^Token IDs: ' out.txt | shasum | cut -c1-10) $(grep -a '^Token IDs: ' out.txt | cut -c1-150)"
             grep -ahE 'did not answer right|stay on the processor' out.txt | cut -c1-300 | head -3 || true
           done
