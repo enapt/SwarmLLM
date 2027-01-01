@@ -96,7 +96,7 @@ model picker), #422 (a picture reader reaches a second computer only by hand), #
 **5. Reliability:** #367 (card pool fragmentation: the field read on a native-Linux RTX 3060 first), #617's residual,
 #440 (C) (macOS thermal state), #434.
 
-**6. Reach:** **#788** (Qwen4 35B-A3B is on for everyone; left: its speed), #1 Apple Silicon (needs a Mac to test on), #326 (cards newer than the release), #390 (families people
+**6. Reach:** **#788** (Qwen4 35B-A3B is on for everyone; left: its speed), #1 Apple Silicon (prompts go 128 tokens at a time on the graphics), #326 (cards newer than the release), #390 (families people
 run), #228 / #425 / #431 (Qwen 3.5 guessing).
 
 **Watch — nothing to build until it recurs:** #217, #220, #90, #49. Everything else is ranked by its own `P` line.
@@ -4134,18 +4134,16 @@ in a flow or, since 2026-12-26, in rounds from one state kept a call (`docs/plan
   `ModelArch::is_supported` without a real-file comparison (`examples/logits_reference_probe.rs` +
   `compare_logits_reference.py`).
 
-#### #1 — Every Mac runs inference on the processor: no GPU backend is compiled for Apple Silicon
-`P1` · platform · **OPEN** — 2026-09-07 · history: archive row #1 and § "GPU on Apple Silicon: no backend is compiled, on either path"
+#### #1 — Macs read prompts on their graphics, but only 128 tokens at a time
+`P1` · platform · **PARTIAL — on for everyone since 2027-01-01 and right on a real chip; left: the piece's size, `last_prompt`** — 2026-09-07 · history: archive row #1 and § "GPU on Apple Silicon: no backend is compiled, on either path"
 
-**Now:** a Mac's prompts are read on the processor; writing is as fast there as on its graphics (both wait for the same memory). Measured on
-GitHub's virtual M1 2026-12-28: a Metal product is right and 10x the processor's at 512 rows, 3x slower at one.
-**Built 2026-12-31, on by default for an M1 or newer:** a prompt's matrix products AND its attention on the graphics, the weights where they
-lie, every answer checked, one miss and they are off, for good where it was a wrong answer or the Mac went down (`inference::apple_graphics`;
-`docs/plans/apple_gpu.md` § 5-6). On GitHub's virtual M1 a 4,320-token prompt of a 3B takes 60.7 s, 119.6 on its processor; 1,293 tokens 11.1-14.0 for 21.7-25.5.
-The words after a prompt are no slower for it (60 ms against 56 at 3 threads, 76 against 75 at 2; two runs of one side lie as far apart).
-**Next:** what the first M-series peers say of theirs (`apple_graphics` in `/api/admin/peers`): faster than their processor, no troubles.
-**Keep:** a Metal failure is silent, so every product is checked and one miss turns it off for good (the plan, § 3); llama.cpp's own Metal
-beside our executor would only change what the dashboard says.
+**Now:** a prompt's matrix products and its attention are read on the graphics of an M1 or newer, the weights where they lie, every answer checked, one miss and they
+are off, for good where it was a wrong answer or the Mac went down (`inference::apple_graphics`; `docs/plans/apple_gpu.md` § 5-6). The processor writes the reply: both
+wait for the same memory. Seen on a real chip in the swarm 2027-01-01: no trouble, the words llama.cpp's own.
+**Next:** (1) `prefill_pacer::prompt_chunk_ceiling` knows a card and a processor, no Mac: its prompts go in the processor's pieces of 128 tokens (`prefill_chunk_tokens`), where a
+product gained most at 512 rows on GitHub's M1. Measure 128 / 256 / 512 there first (`bench/mac-prompt`), and what a longer piece does to a second chat's words.
+(2) `last_prompt` told of 32 calls after a Qwen3.5 4B prompt of 1,642 tokens: what ends a reading there (`Reading::a_forward_is_over`).
+**Keep:** a Metal failure is silent, so every product is checked and one miss turns it off for good (the plan, § 3).
 
 #### #115 — Gemma 4's drafters are unsupported
 `P2` · model-support · **PARTIAL** — 2026-09-25 · history: archive row #115

@@ -2679,7 +2679,10 @@ ops per token per layer — not bit-identical, so judge both against llama.cpp
 (FUTURE_WORK #228 (3)). On a card a prompt of 64 rows or more is read sixteen rows at a time on the tensor cores;
 `SWARMLLM_DELTA_RULE_CHUNKS=0` gives it the per-row kernel. `SWARMLLM_CARD_KERNELS=whole` loads a card kernel's whole
 module at its first launch, as before 2027-01-01 (a kernel alone since: the first launch on a new install compiles only
-what the model uses).
+what the model uses). Three more arms of that release: `SWARMLLM_INKLING_KERNELS=0` composes Inkling 2's card kernels out of
+single operations, `SWARMLLM_TOKEN_TABLE=card` keeps every model's word table on the card (`=whole` only a whole model's), and
+`SWARMLLM_TABLE_BEFORE_LAYERS=0` sizes a split without first asking whether every layer fits with only that table in the computer's memory. `SWARMLLM_KV_F16_PROCESSOR=0`
+keeps the processor's cache in full floats where it would hold halves.
 Its convolution, SiLU and L2 norm show as `delta-net conv + silu + l2 norm`, its input
 projections and output as `delta-net in` / `delta-net gated norm + out projection`
 (2026-12-10); `SWARMLLM_SSM_CONV=composed` gives a processor step candle's

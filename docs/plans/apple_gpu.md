@@ -1,7 +1,7 @@
 # The graphics of an Apple Silicon Mac — the plan (2026-12-28)
 
-**The question** (FUTURE_WORK #1): every Mac runs its models on the processor; no graphics backend is compiled for
-macOS. A Mac owner asked for one. This plan says what it would give, in which order to build it, and which
+**Built: on by default since 2027-01-01** (§ 5, § 6). **The question it began with** (FUTURE_WORK #1): every Mac ran its models on the processor; no graphics backend was
+compiled for macOS. A Mac owner asked for one. This plan says what it would give, in which order to build it, and which
 measurement stops each step. Figures marked *estimate* were worked out, not measured.
 
 ## 1. What it can give
