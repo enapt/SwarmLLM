@@ -6741,6 +6741,10 @@ struct LocalSpec {
     /// for a model with recurrent state no more than the rows a rewind can
     /// replay (`SsmState::MOST_ROWS_KEPT`).
     widest: usize,
+    /// The positions the served window still holds for the round at hand: a check that
+    /// read past them was refused, and the reply ended in an error a few words before it
+    /// would have finished for length.
+    left: usize,
     /// Every guess checked, as before 2026-10-25 (`SWARMLLM_LOCAL_GUESS_GAMMA=fixed`).
     fixed: bool,
     step_ms: crate::inference::dsd_controller::RecentMedian,
@@ -11109,6 +11113,7 @@ impl LocalSpec {
             pending: std::collections::VecDeque::new(),
             backoff: SpecBackoff::default(),
             widest,
+            left: usize::MAX,
             fixed,
             step_ms: Default::default(),
             plain_rest_ms: Default::default(),
@@ -11327,10 +11332,16 @@ impl LocalSpec {
             .unwrap_or(round.ms)
     }
 
+    /// The most positions the round at hand may read: [`Self::widest`], and no further than
+    /// the window ([`Self::left`]).
+    fn widest_now(&self) -> usize {
+        self.widest.min(self.left)
+    }
+
     /// How many guesses the next round's lookup may return: a round reads the
     /// token, then the guesses.
     fn room(&self) -> usize {
-        self.cfg.num_pred_tokens.min(self.widest.saturating_sub(1))
+        (self.cfg.num_pred_tokens).min(self.widest_now().saturating_sub(1))
     }
 
     /// How many of the `most` guesses found the round checks: all of them
@@ -11531,9 +11542,9 @@ impl LocalSpec {
     /// The most guesses a block round may check: the drafter's block less
     /// one, within the widest round.
     fn block_room(&self, model: &crate::inference::split::SplitModel) -> usize {
-        self.block
-            .as_ref()
-            .map_or(0, |b| b.most(model).min(self.widest.saturating_sub(1)))
+        self.block.as_ref().map_or(0, |b| {
+            b.most(model).min(self.widest_now().saturating_sub(1))
+        })
     }
 
     /// What the guessing did, in the words a hand-off's last frame carries
@@ -12017,8 +12028,8 @@ impl LocalSpec {
         force_attn: bool,
         held: Option<&mut crate::inference::reply_grammar::HeldReply>,
     ) -> Result<Proposed, SwarmError> {
-        let mut opened = self.open_round(model, kv_store, req_id_str, next_token, ItsCheck::Alone);
         let at = (index_pos, next_token);
+        let mut opened = self.open_round(model, kv_store, req_id_str, at, ItsCheck::Alone);
         self.draft_alone(model, &mut opened, at, force_attn);
         self.close_round(
             model, kv_store, req_id_str, index_pos, next_token, generated, sampling, force_attn,
@@ -12033,9 +12044,10 @@ impl LocalSpec {
         model: &mut crate::inference::split::SplitModel,
         kv_store: &crate::inference::split::KvCacheStore,
         req_id_str: &str,
-        next_token: u32,
+        (index_pos, next_token): (usize, u32),
         check: ItsCheck,
     ) -> Opened {
+        self.left = model.context_window().saturating_sub(index_pos);
         self.ctx.push(next_token);
         if let Some(card) = self.card.as_mut() {
             card.take_the_prompt(model);
@@ -12086,7 +12098,8 @@ impl LocalSpec {
                 let lead = crate::inference::ngram_lookup::copied_lead(
                     run.matched,
                     self.cfg.num_pred_tokens,
-                );
+                )
+                .min(self.left.saturating_sub(1));
                 let mut found = run.tokens;
                 long_copy = self.copy_lead && lead > room && found.len() > room;
                 found.truncate(if long_copy { lead } else { room });
@@ -12308,7 +12321,7 @@ impl LocalSpec {
         if self.fixed || !local_trees_wanted() {
             return 0;
         }
-        model.rows_of_a_local_tree_check().min(self.widest)
+        model.rows_of_a_local_tree_check().min(self.widest_now())
     }
 
     /// What the rows of a tree of up to `rows` cost, of [`BlockGuesses::TREE_ROWS`] or of any
@@ -20043,7 +20056,7 @@ fn checked_together(
                     model,
                     kv_store,
                     &slot.req_id_str,
-                    last_token,
+                    (index_pos, last_token),
                     ItsCheck::WithOthers,
                 ))
             }
@@ -24595,6 +24608,27 @@ mod local_speculation_tests {
             };
         }
         (reply, started.elapsed().as_secs_f64(), spec)
+    }
+
+    /// **A round checks no further than the window goes** (2027-01-02): a check past its end is
+    /// refused, which ended a reply in an error a few words before it would have finished for
+    /// length. Here every round finds more to copy than that.
+    #[test]
+    fn a_round_of_guesses_ends_where_the_window_does() {
+        use crate::inference::split::tests::gemma2::whole_windowed_model_with_budget;
+        let growth = crate::inference::split::kv_budget::KvGrowth::flat(1000);
+        let mut model = whole_windowed_model_with_budget(64, &[None, None], growth, 1 << 30);
+        assert_eq!(model.context_window(), 64);
+        let kv = crate::inference::split::KvCacheStore::new(std::time::Duration::from_secs(600));
+        let prompt = [1, 2, 3, 4].repeat(8);
+        let mut spec = LocalSpec::new(Default::default(), &prompt, &model, true);
+        let mut guesses = |at: usize, word: u32| {
+            let round = spec.open_round(&mut model, &kv, "r", (at, word), ItsCheck::Alone);
+            round.found.len()
+        };
+        assert!(guesses(32, 1) > 3, "fixture: a long run to copy");
+        assert_eq!(guesses(60, 2), 3, "positions 60 to 63");
+        assert_eq!(guesses(63, 3), 0, "the last word alone");
     }
 
     /// The logits after `prompt` then `reply`: read one token at a time

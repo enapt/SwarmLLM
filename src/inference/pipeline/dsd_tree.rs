@@ -657,7 +657,9 @@ impl TreeRounds {
             .zip(&depth)
             .map(|(&r, &d)| if d + 1 >= room { f32::NEG_INFINITY } else { r })
             .collect();
-        let fits = n.min(self.most_rows.saturating_sub(lead));
+        // Nor more rows than words the reply may still write: past the served window the far end
+        // refuses the whole check, and a tree holds rows side by side.
+        let fits = (n.min(self.most_rows.saturating_sub(lead))).min(room);
         let kept = match price {
             Some((fixed_ms, per_row_ms)) => {
                 let most = if per_row_ms <= 0.0 && self.rounds % 2 == 1 {
@@ -1031,6 +1033,13 @@ mod tests {
         let c = t.check(7, &grown(), None, 2).unwrap();
         assert_eq!(c.guesses, vec![10, 11]);
         assert_eq!(c.parents, vec![0, 1, 1]);
+        // Nor more guesses than that, side by side: the window may end there.
+        let abreast = GrownTree {
+            tokens: vec![10, 11, 12],
+            parents: vec![None; 3],
+            path_logp: vec![-0.1, -1.0, -2.0],
+        };
+        assert_eq!(t.check(7, &abreast, None, 2).unwrap().guesses, [10, 11]);
     }
 
     #[test]
