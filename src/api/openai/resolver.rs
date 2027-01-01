@@ -1034,11 +1034,13 @@ mod tests {
             *state.models.auto_model.lock() = None;
             auto_model_for(&state, KeepAsked::Unasked).await
         };
-        let low = add_model_of(&state, "aaa-27b-ud-iq2-xxs", Held::WholeHere, 7_200_000_000);
+        // Models of no size: with real ones the answer hangs on how fast the
+        // machine running this test is.
+        let low = add_model(&state, "aaa-27b-ud-iq2-xxs", Held::WholeHere);
         assert!(state.unchosen_last_resort(&low) && state.never_preselected(&low));
         assert_eq!(asked().await.as_deref(), Some("aaa-27b-ud-iq2-xxs"));
 
-        let usual = add_model_of(&state, "bbb-9b-q4-k-m", Held::OnPeer, 5_600_000_000);
+        let usual = add_model(&state, "bbb-9b-q4-k-m", Held::OnPeer);
         assert!(!state.never_preselected(&usual));
         assert_eq!(asked().await.as_deref(), Some("bbb-9b-q4-k-m"));
 
