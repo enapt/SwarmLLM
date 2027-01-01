@@ -60,6 +60,8 @@ pub use super::tensor_util::{
 pub use super::tokenizer::{BpeTokenizer, SplitTokenizer, SpmTokenizer};
 
 // Re-export from submodules so that `crate::inference::split::SplitModel` etc. continue to work.
+#[cfg(all(test, feature = "candle-cuda"))]
+pub(crate) use self::block_drafter::card::PTX as BLOCK_CONV_PTX;
 pub(crate) use self::block_drafter::{
     block_drafter_on, block_drafter_on_the_processor_anyway,
     charged_beside_a_first_segment as block_drafter_charged_beside_a_first_segment,
@@ -538,10 +540,20 @@ pub(super) fn lent_output_head(
 ) -> Option<QMatMul> {
     let lent = lent_output_head_slot().clone()?;
     let weight = lent.quantized_weight()?;
-    (weight.dtype() == info.ggml_dtype
+    (is_held_as(info.ggml_dtype, weight.dtype())
         && weight.shape().dims() == info.shape.dims()
         && weight.device().same_device(device))
     .then_some(lent)
+}
+
+/// Is `held` the type a tensor of the file's type `in_file` is kept in? Its own, or the
+/// tightest ternary packing, which the other two are read into where nothing is lost.
+fn is_held_as(
+    in_file: candle_core::quantized::GgmlDType,
+    held: candle_core::quantized::GgmlDType,
+) -> bool {
+    use candle_core::quantized::GgmlDType::{Pq2_0, Ptq1_0, Q2_0};
+    held == in_file || (held == Ptq1_0 && matches!(in_file, Pq2_0 | Q2_0))
 }
 
 /// Read the CPU worker's KV-cache budget (None when 0 — unset).
@@ -564,7 +576,20 @@ pub fn max_seq_len_override() -> Option<usize> {
 
 #[cfg(test)]
 mod lent_head_tests {
-    use super::card_held_first;
+    use super::{card_held_first, is_held_as};
+
+    /// A ternary head read into the tightest packing is still the file's: lent, not read a
+    /// second time.
+    #[test]
+    fn a_ternary_head_read_into_the_tightest_packing_is_lent() {
+        use candle_core::quantized::GgmlDType as D;
+        for in_file in [D::Q2_0, D::Pq2_0, D::Ptq1_0] {
+            assert!(is_held_as(in_file, D::Ptq1_0), "{in_file:?}");
+            assert!(is_held_as(in_file, in_file), "{in_file:?}, as it stands");
+        }
+        assert!(!is_held_as(D::Q4_0, D::Ptq1_0));
+        assert!(!is_held_as(D::Ptq1_0, D::Pq2_0));
+    }
 
     /// A card-held head is lent before one in the machine's memory, whatever
     /// order the ranges come in; with none on a card, the first is.

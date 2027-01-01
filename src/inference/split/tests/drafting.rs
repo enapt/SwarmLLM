@@ -1456,9 +1456,11 @@ fn captured_flowing_levels_read_as_the_ordinary_ones(width: usize) {
 /// same kernels. Each chain is a rejected check, cut back to its first
 /// position as a reply cuts one; each tree a level of siblings and children
 /// read at the conversation's end, then cut back off. Red under
-/// `SWARMLLM_CHECK_GRAPH_WIDE=0` (nothing past 8 rows launched).
+/// `SWARMLLM_CHECK_GRAPH_WIDE=0` (nothing past 8 rows launched). A recurrent
+/// file (Qwen 3.5's layers) reads the same, each check cut back into its layers'
+/// states; its trees red under `SWARMLLM_CHECK_TREE_GRAPH=0`.
 ///
-/// Needs a dense file and a card:
+/// Needs a file whose feed-forwards are dense and a card:
 /// `SWARMLLM_CHECK_TEST_GGUF=…/qwen2.5-0.5b-instruct-q8_0.gguf cargo test --release --features cuda --lib
 /// captured_wide_check -- --ignored --nocapture --test-threads=1`.
 #[cfg(feature = "candle-cuda")]
@@ -1478,14 +1480,10 @@ fn a_captured_wide_check_of_a_dense_file_reads_as_the_ordinary_one() {
         eprintln!("SKIPPED captured wide check: the model is not on a card");
         return;
     }
-    assert!(
-        !model.carries_recurrent_state(),
-        "the file is not a dense one"
-    );
     assert_eq!(
         model.widest_captured_check(),
         MAX_TREE_POSITIONS,
-        "the dense file's wide checks are not captured (SWARMLLM_CHECK_GRAPH_WIDE=0?)"
+        "the file's wide checks are not captured (SWARMLLM_CHECK_GRAPH_WIDE=0?)"
     );
     let context = model.encode_ids("fn parse_date(text: &str) -> Option<Date> { let parts");
     let token = |i: usize| (i * 37 % 900 + 11) as u32;
@@ -1535,8 +1533,11 @@ fn a_captured_wide_check_of_a_dense_file_reads_as_the_ordinary_one() {
                     .unwrap()
                     .unwrap(),
             );
-            kv.truncate_request_to(model.kv_model_key(), rid, at)
+            // Two words down a branch kept, and the next tree read after them: what it reads
+            // is what the path left.
+            kv.keep_the_path(model.kv_model_key(), rid, at, &[1, 5])
                 .unwrap();
+            at += 2;
         }
         rows
     };

@@ -2105,6 +2105,7 @@ pub(crate) fn block_drafter_room_mb(state: &SharedState, model_id: &ModelId) -> 
     crate::inference::split::block_drafter_charged_beside_a_first_segment(
         &state.model_dir(&model_id.0),
         head_bytes,
+        state.model_process_pool.card_in_play(),
     )
     .map(|bytes| bytes.div_ceil(1 << 20))
 }

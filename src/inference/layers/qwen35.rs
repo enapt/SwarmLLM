@@ -550,6 +550,15 @@ impl DeltaNetWeights {
         delta_rule_in_one_pass() && card_delta_rule_covers(self.k_head_dim, self.v_head_dim)
     }
 
+    /// Whether a tree check of this layer that does not flow may be captured: the same kernels as
+    /// a flowing level's, and the rows' parents made before it ([`stage_a_check`]).
+    /// `SWARMLLM_CHECK_TREE_GRAPH=0` runs such a check op by op, as before 2027-01-02.
+    pub(crate) fn tree_check_may_be_captured(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("SWARMLLM_CHECK_TREE_GRAPH").as_deref() != Ok("0"))
+            && self.flowing_level_may_be_captured()
+    }
+
     /// Whether a flowing level of this layer may be captured
     /// (`SplitModel::tree_steps_may_be_captured`): its convolution and delta
     /// rule are the card's kernels, reading tables staged before the capture
@@ -1709,6 +1718,22 @@ fn delta_rule_into(
                 (out, new, false)
             }
         })
+    })
+}
+
+/// Of a step's kept rows, those of `path`, one after another ([`SsmState::keep_the_path`]).
+pub(super) fn rows_picked(kept: &SsmRows, path: &[usize]) -> CandleResult<SsmRows> {
+    let at = rows_on(
+        path.iter().map(|&row| row as u32).collect(),
+        kept.qk.device(),
+    )?;
+    let pick = |t: &Tensor| t.index_select(&at, 1);
+    Ok(SsmRows {
+        mixed: pick(&kept.mixed)?,
+        qk: pick(&kept.qk)?,
+        v: pick(&kept.v)?,
+        g: pick(&kept.g)?,
+        beta: pick(&kept.beta)?,
     })
 }
 
@@ -3209,6 +3234,16 @@ fn tree_parents_now(seq_len: usize) -> CandleResult<Option<Vec<Option<usize>>>> 
     Ok(Some(parents))
 }
 
+/// What a tree check of `rows` rows that does not flow reads off the host in every recurrent
+/// layer, made on `device` before the check is captured: the rows' parents ([`TreeLines::new`]
+/// finds them there, [`rows_on`]). A tree that is one line has none.
+pub(super) fn stage_a_check(rows: usize, device: &Device) -> CandleResult<()> {
+    if let Some(parents) = tree_parents_now(rows)? {
+        TreeLines::new(parents, device)?;
+    }
+    Ok(())
+}
+
 /// A table of row numbers a tree forward hands its recurrent layers — the
 /// tree's parents, a flow's walks, the kept rows a layer gathers — as a `u32`
 /// tensor on `device`. Every recurrent layer of a forward reads the SAME
@@ -3587,9 +3622,8 @@ struct RowStore {
 /// A tree check's rows as a recurrent layer reads them (#437): each row's
 /// parent among the step's rows ([`tree_parents_now`]), and on a card the same
 /// as `u32`s (`u32::MAX`: no parent), copied there once a step for both of its
-/// kernels (`ssm_conv_silu_tree_f32_k4`, `delta_rule_tree_f32_d*`) — never
-/// inside a capture: a recurrent model's tree is never captured
-/// (`SplitModel::tree_steps_may_be_captured`).
+/// kernels (`ssm_conv_silu_tree_f32_k4`, `delta_rule_tree_f32_d*`) — before
+/// the capture where the check is captured ([`stage_a_check`]).
 struct TreeLines {
     parents: Vec<Option<usize>>,
     #[cfg(feature = "candle-cuda")]
@@ -6495,6 +6529,50 @@ mod tests {
                     "into_spare={into_spare}: row {row}, its line {line:?}"
                 );
             }
+
+            // A path the reply took anywhere in the tree: its rows replayed from the state
+            // before the check, as if read alone.
+            for path in [
+                vec![0],
+                vec![0, 1, 5],
+                vec![0, 3, 4],
+                vec![6],
+                vec![0, 1, 2],
+            ] {
+                // A check of its own: a clone would share the buffers a step writes into.
+                let mut kept = prompt();
+                {
+                    let _tree =
+                        super::super::RowPositions::for_tree(positions.clone(), seen.clone());
+                    run(&mut kept, &tree_x, 3).unwrap();
+                }
+                let state = kept.as_mut().unwrap();
+                assert!(!state.can_keep(4, &path) && !state.can_keep(3, &[0, 7]));
+                state.keep_the_path(3, &path).unwrap();
+                let rows: Vec<Tensor> = (path.iter())
+                    .map(|&r| tree_x.narrow(1, r, 1).unwrap())
+                    .collect();
+                let mut alone = prompt();
+                run(&mut alone, &Tensor::cat(&rows, 1).unwrap(), 3).unwrap();
+                let next = tree_x.narrow(1, 2, 1).unwrap();
+                let at = 3 + path.len();
+                assert!(!kept.as_ref().unwrap().is_branched());
+                assert_eq!(kept.as_ref().unwrap().positions(), at);
+                let (got, want) = (
+                    run(&mut kept, &next, at).unwrap(),
+                    run(&mut alone, &next, at).unwrap(),
+                );
+                assert_eq!(
+                    max_abs_diff(&got, &want),
+                    0.0,
+                    "into_spare={into_spare}: read on from the path {path:?}"
+                );
+            }
+            // And cut back further only as far as its rows were the check's first.
+            let mut kept = held.clone();
+            let state = kept.as_mut().unwrap();
+            state.keep_the_path(3, &[0, 3, 4]).unwrap();
+            assert!(state.can_rewind_to(4) && !state.can_rewind_to(5));
 
             let h = held.as_mut().unwrap();
             assert!(h.is_branched());

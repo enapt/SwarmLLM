@@ -303,7 +303,8 @@ impl SplitModel {
             );
             return Ok(BlockDrafterState::NotHeld);
         };
-        let takes = super::block_drafter::charged_in(path).ok_or("its header does not read")?;
+        let takes = super::block_drafter::charged_in(path, self.device.is_cuda())
+            .ok_or("its header does not read")?;
         let one_conversation = self.one_conversation_in(self.kv_home());
         if !super::block_drafter::fits_beside_one_conversation(
             self.kv_budget_bytes,

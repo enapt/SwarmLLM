@@ -325,6 +325,7 @@ was level and the kept rate did not move, 29.8% against 29.5% (`out/cpm7_*`).
 Unchecked guess at why: a block's rows are made in one pass from the anchor, none
 from the word drawn before it. That the draw fired was not proven either (no
 counter).
+Measured again for a TREE of guesses (2027-01-02, the draw proven on): no gain either (§ "On one computer a block drafter's guesses are a tree").
 
 **A split's head draws on it too (2026-12-22, FUTURE_WORK #686).** Until then the coordinator of a split drew each check on
 its own noise and the head beside its first segment guessed its likeliest words, so any temperature above zero cost a
@@ -8933,6 +8934,10 @@ card memory in proportion: a graph's pages may be reused by another that never r
 rows would need its cache cut back and its rows narrowed on every path, and each width recorded costs 20-40 ms idle.
 A/B `SWARMLLM_CHECK_GRAPH_WIDE=0` (all four parts keep 8 rows).
 
+**Qwen 3.5's dense models take the same widths (2027-01-02).** Their recurrent layers were held to eight rows a chain because nothing asked for
+more. A block drafter's tree of 16 does (§ "On one computer a block drafter's guesses are a tree"): each row reads its parent's state, and
+which row that is was put on the card before the graph starts (`layers::stage_a_tree_check`).
+
 **Measured** (RTX 3070 Laptop, live node stopped, the safety kit on, uptime 17 h, `~/swarmllm-gate/deep/t1b1130/wide523.sh`):
 - *Correctness*: `a_captured_wide_check_of_a_dense_file_reads_as_the_ordinary_one` (chains of 12 and 16, trees of 16,
   each three times) on Qwen3-1.7B Q8_0 and Qwen2.5-Coder-7B Q4_K_M: 6 launched, 0 refused, 3 graphs made and 3 updated
@@ -10366,6 +10371,143 @@ Qwen 3.5/3.6/3.8 files carry a next-token-prediction block (`nextn_predict_layer
 
 - **On the processor a guess reads fewer words** (#425 (b), FR-Spec): the head's first `mtp::DRAFT_HOT_ROWS` (32,768) rows plus the conversation's own words (`model_worker::DraftWords`), picked in ONE place, `SplitModel::mtp_guess`; from a reply's start also the vocabulary's ALPHABET (`mtp::alphabet_past`), built only by `DraftWords::for_prompt(model, …)` (#428 stage 4); every word is read where the prompt is a third past the hot rows, own words pass `DRAFT_MOST_OWN_WORDS`, or new words pass one in six; a card reads the whole head. A/B `SWARMLLM_MTP_VOCAB=full|<rows>`, `SWARMLLM_MTP=0`. Test: `the_models_own_guess_head_writes_the_reply_read_one_token_at_a_time`.
 
+## A head's guess is checked by how sure the head was (2027-01-02)
+
+**What was wrong.** A file's own guess head was judged by one figure, how often its guesses were kept of late, and a round checked the same
+count of guesses whether the head knew the next word or not. Where a check of more rows costs nearly nothing that is right enough. A 27B
+whose weights are read in 28 ms pays 5-7 ms for every further row, and there it lost: Ternary Bonsai 2.5 27B wrote a story at 30.7 tokens
+a second with its head and 34.3 without it (RTX 3070 Laptop, 2027-01-01). The head says with every guess how sure it is. That was read and
+thrown away.
+
+**What decides now** (`guess_worth.rs`). A guess is worth the chance that it is kept, less what its row adds to the check at the pace the
+reply is written at. `Worth::another` asks that before the head makes one more guess, over how sure it has been of late, and
+`Worth::how_many` asks it of the guesses made, before the check: the run that gains most over a plain step, which may be none.
+
+- **The chance is learned** (`HowOften`): eight classes of sureness, the first guess of a round apart from the later ones, because the later
+  ones read the head's own output. The head's word for itself counts as three judged guesses. Every round teaches the first guess, a
+  round that checks nothing too, because the word at its place is written anyway. Half of what one reply learned starts the next.
+- **The pace is the reply's own, over its last few dozen rounds** (`Pace`). The count that gives the most words a millisecond over a whole
+  reply is the one that gains most in EACH round at that pace (Dinkelbach 1967, the ratio of two sums).
+- **A run that ended at its first guess lets the later ones' record fade** (`no_later_guess`). Without it a stretch of misses kept second
+  guesses from being tried for the rest of the reply, and nothing could show that they pay again.
+- **Words that wait to be read by the head are not charged to one guess**: a round that did not guess leaves them, and the first guess after
+  it read them all (`catch_up_ms`).
+- **A round makes up to seven guesses** (`most_sure_guesses`; `SWARMLLM_HEAD_MOST_GUESSES`), where a count without sureness kept four.
+
+**Prior art.** llama.cpp's `--spec-draft-p-min` and Hugging Face's `assistant_confidence_threshold` stop a draft at a fixed sureness;
+SpecDec++ (arXiv 2405.19715) where a trained head says a miss is likely; AdaEDL (arXiv 2410.18351) at a bound from the entropy. None of them
+reads what a row costs, which here runs from nothing on a large card to a whole step on a processor.
+
+**On a card the best word and its share are found there** (`mtp::best_on_the_card`): 68 bytes cross for a guess where a whole row of scores,
+1 MB for a vocabulary of 248,320, used to. A/B `SWARMLLM_TREE_TOPK=composed`.
+
+**What a change must keep.** Every round teaches the record, or a reply that stops guessing never learns that it should start again. The
+costs are measured in the reply, never a table: they differ by a factor of ten between machines. A new guesser that can say how sure it
+is goes through `Worth`; none gets a fixed threshold. A/B `SWARMLLM_HEAD_SURENESS=0`.
+
+## On one computer a block drafter's guesses are a tree (2027-01-02)
+
+**What was left.** A block drafter (DFlash, § "A block drafter") proposes up to fifteen words in one forward, and its rows say of every
+place how likely each word is there. One computer checked the likeliest word of each place, as one line: the first wrong one ended it, however
+close the second had been. A split has checked trees since #134, because a round over the internet costs so much that a few more rows are
+nothing. On one card the rows were thought too dear. They are not any more: the checks of 2-16 rows go to the tensor cores and are captured,
+so on a 9B fifteen guesses cost less than one plain step.
+
+**What a round does now** (`draft_tree::BlockTree::grown`).
+- The tree is grown best first: the most probable word not yet in it, whatever branch it continues, each scored after the word before it IN THE
+  TREE. A DFlash 2 selector answers that exactly (`SharesAfter`); an older drafter's rows are independent of each other, and its share is the
+  same whatever came before.
+- A share is corrected by what this and earlier replies kept at that share (`guess_worth::TreeChances`): three stretches of the block, seven
+  classes of share. A drafter that says 0.9 and is right half the time is believed half the time; the order inside a class stays its own.
+- Of 4, 8 or 16 rows the round checks as many as pay at the reply's own pace (`guess_worth::TreePrice`). Three sizes and no more, because a
+  card keeps a recorded graph for each shape.
+- The check is one forward, captured (`SplitModel::rows_of_a_local_tree_check`). A recurrent model (Qwen 3.5, the Ternary Bonsai models) reads
+  each row after its PARENT's state; the parents are on the card before the graph starts (`layers::stage_a_tree_check`).
+- After it the kept branch's rows are brought together in every cache (`KvCacheStore::keep_the_path`), the recurrent states too: nothing is
+  read a second time. The guessers are handed the rows of the kept branch alone (`rows_along`).
+
+Only where one reply is checked alone and without a grammar: on a card whose check is captured, or on a processor that runs the whole model
+(there a check may have any number of rows, and the drafter is asked for no more places than the round may check, because each costs). A pass
+shared by several replies still checks lines.
+
+**Where a split ends** the tree is grown the same way (`EndDrafts`, A/B `SWARMLLM_END_TREE=marginals` for the drafter's bare shares). That
+computer learns what was kept from the words of the next check it answers (`BlockTree::taught_by`): nothing new crosses the line.
+
+**Tried and dropped: growing a sampled reply's tree for the words it will DRAW.** The noise each place is drawn with is known before the check,
+so a word half as likely whose noise is higher could go first. In a model of it the best guess was right 75% of the time against 50%. In nine
+sampled replies of Ternary Bonsai 2 9B (temperature 0.7) it took 536 rounds against 491 without, for the same words. A tree already holds the
+words the noise chooses between. The same was found for a line of guesses in December (§ "A sampled reply's checks and its guessers draw on one
+shared noise").
+
+**Prior art.** PrismML's fork of llama.cpp grows a best-first tree from a DFlash drafter's rows (their pull request 540) and reads the kept
+branch again on a recurrent model; Medusa (arXiv 2401.10774) and EAGLE-2 (arXiv 2406.16858) grow theirs by the drafter's own confidence;
+SpecInfer checks a token tree in one forward. What is ours: the shares corrected by what the reply kept, the size
+taken from measured costs, and a recurrent state kept along the branch.
+
+**Measured** (RTX 3070 Laptop, 8 GB, Ryzen 7 5800H; one binary, 300 words a reply, tokens a second after the first word; `~/swarmllm-gate/n0102/trees*.out`,
+2027-01-02). Ternary Bonsai 2 9B with its makers' DFlash 2, greedy, two runs of the trees:
+
+| | story | code | explanation | a long text summed up | its facts | who it is for |
+|---|---|---|---|---|---|---|
+| no drafter, the day before (a check still dear) | 97 | 96 | 96 | 97 | 98 | 99 |
+| no drafter (the conversation's own words, their checks now cheap) | 162 | 147 | 144 | 103 | 126 | 105 |
+| the drafter, one line of guesses | 172 | 258 | 192 | 174 | 176 | 121 |
+| the drafter, a tree | 163, 189 | 271, 266 | 202, 205 | 193, 189 | 187, 227 | 150, 167 |
+| a tree, without the drafter's own kernels | 164 | 252 | 183 | 165 | 183 | 137 |
+
+At temperature 0.7 (top p 0.9, three replies each): one line 145 / 198 / 149, a tree 172 / 256 / 203. Its checks cost 15 ms at 4 rows, 17 at 8, 21 at
+16, a plain step 12.4, a draft 9.5 (12.1 without the kernels, 17-20 before the ranking moved to the card).
+
+Qwen3.5 4B with its DFlash: one line 167 / 201 / 214 / 179 / 266 / 157, a tree 184 / 257 / 174 / 176 / 218 / 160; at 0.7 160 / 177 / 160 and
+177 / 219 / 175. Greedy replies part at a near tie between two forwards of other widths, so single questions differ either way; the sampled ones,
+six to nine replies, all gained.
+
+**Qwen3.5 9B on 8 GB** had no drafter: the Q8_0 pinned for it takes 1.4 GB. Two of 4 bits fit, and are level:
+
+| | story | code | explanation | summed up | facts | who |
+|---|---|---|---|---|---|---|
+| none | 49 | 122 | 54 | 41 | 49 | 41 |
+| `Anbeeld`'s DFlash, 766 MB | 87 | 217 | 110 | 86 | 118 | 80 |
+| `oneiron-dev`'s DFlash 2, 867 MB | 72 | 217 | 113 | 85 | 117 | 99 |
+
+2.73 against 2.84 guesses kept a round, drafts of 7.7 and 8.6 ms. The smaller is pinned, and a computer that holds the Q8_0 fetches it in its place
+(`huggingface::block_drafter::OUTGROWN`). At 0.7: 51 / 63 / 52 without, 77 / 167 / 113 with.
+
+## A block drafter's draft on a card is some thirty launches a layer fewer (2027-01-02)
+
+**Where a draft's time went.** A draft of Ternary Bonsai 2 9B's DFlash 2 took 17-18 ms on an RTX 3070 Laptop, as long as the check of
+sixteen rows it was made for, though the card reads the drafter's 1.5 GB in about 4. The rest was launches: one costs the processor about
+10 microseconds whatever it computes (WSL2). Three things made nearly all of them:
+- **The selector's candidates.** A DFlash 2 drafter asks for the sixteen likeliest words of each row, twice what `tree_rank`'s first kernels
+  keep, so the ranking was composed: an argmax, a gather and a scatter over fifteen rows of 248,320 scores, sixteen times.
+- **The convolutions**, four a layer and some fourteen launches each.
+- **Attention**: heads, norm, rotation, a mask sent over for every layer, two products and a softmax, about thirty-five a layer.
+
+**What it runs on now.** Nothing of a drafter's own where a model's layers have a kernel already.
+- `tree_rank::ranked_on_the_card` hands more than eight followers to the pair that keeps 64 (`top_k_on_the_card`).
+- `kernels/block_conv.cu` is the convolution in one launch (`split/block_drafter/card.rs`).
+- Q, K and V become heads, normed and turned, in one launch each (`heads_first::on_the_card`), and the block reads its cache through the
+  tree kernel (`decode_attn::gqa_tree_attention_cuda`): rows that see both ways are a tree whose every row sees every other. The two tables
+  of who sees whom are made once at the load.
+- Its keys and values are kept in halves, as the models' are, so the cache is half the memory. `cache_kept_in` is the one answer for the
+  cache and for its price (`charged_in` takes `on_a_card`). Priced at the old size a drafter could be refused on a card it fits.
+- A residual and the norm after it are one launch (`residual_norm::Residual`).
+- K and V are one weight, and gate and up (`DrafterLayer::joined_on_a_card`): three launches a pair where there were six. A DFlash 2's gates are
+  made while the ranking is waited for (`Selector::gates_beside`), so a draft waits for the card once.
+
+**Not built: the whole draft as one recorded graph.** What is left is about 200 launches, 1.5 ms of a round of 27, against a graph for every
+number of words the last round kept (1 to 16), recorded inside a reply, where a recording has taken from 0.1 to 9.8 s under WSL2.
+
+**A window the cache has outgrown is cut once for the block**, at its last row: the first of sixteen rows then reads fifteen positions fewer
+of the 2,048 or 4,096 behind it. Where the window is under 32 times the block the exact mask is used.
+
+A/B `SWARMLLM_BLOCK_KERNELS=0`. Test `cuda_the_cards_drafter_reads_as_the_composed_one`, which also proves that none of the three stood aside;
+every kernel in `every_card_kernel_loads_alone`.
+
+**Prior art.** llama.cpp builds a drafter's graph from the operations its models use, each with a kernel of its own; the convolution is a few
+`ggml_mul` and `ggml_add` there (`build_dflash2_conv`). Fusing small operations because a launch costs more than they do is what this
+repository does for a model's own step (§ "A decode token is bound by GPU submission COUNT").
+
 ## Qwen 3.5's prompt is saved short of its end, and restored whole (2026-10-18, FUTURE_WORK #228 (8))
 
 **What it replaced.** `PrefixCache::insert_from_kv` skipped any request holding SSM state
@@ -11687,6 +11829,27 @@ two differ in the last place. So a guess checked beside the word costs a quarter
 `n0102/rows/tern.cu` beside the release rigs. ⚠ A scale's place is its run's place in the 128 values, never in the CUDA block: a file whose
 runs are 64 long would have had two blocks write the same slot and two slots left as they were (found by review, before any release;
 `cuda_turned_weights_multiply_as_on_the_processor` holds a width of such runs).
+
+**From three rows on it runs on the tensor cores** (2027-01-02, `candle-kernels/src/ternary_rows.cuh`, `swarm_ptq1_0_rows_tc8` and `_tc16`,
+chosen by `ternary_rows_tc_takes`; A/B `SWARMLLM_PTQ_ROWS_TC=0`, counted by `rows_tc_products()`). Above, each row past the second costs a third
+of a read more: loads of its own, 32 dp4a and four conversions a block. On the int8 tensor cores 32 values of 16 weight rows by eight rows of
+the input are ONE `mma.m16n8k32`, so a product costs the read and the unpacking, and a second run of eight rows shares both. The sum an mma
+starts from is 1.5·2^23's bits less the row's own sum, so it ends as a float's bits and no conversion is made. Microseconds, the same card:
+
+| rows of the input | 3 | 4 | 5 | 8 | 9 | 12 | 16 |
+|---|---|---|---|---|---|---|---|
+| 17,408 by 5,120, the kernel above | 98 | 128 | 156 | 278 | (MMQ's) | | |
+| on the tensor cores | 78 | 77 | 79 | 79-92 | 124 | 126 | 128 |
+
+Past eight rows a tall weight (4,096 rows and more) has eight warps a block, a short one four: 126-140 and 27-28 µs the other way round
+against 124-128 and 36-38. Two, three and six warps, three stages and another order of the values were slower. Outputs are one thread's sum over
+the blocks in order, so they do not depend on the rows beside them, and differ from the vector kernel's in the last place (1e-6 relative).
+Not taken: PrismML's own engine keeps `dp4a` to eight rows and goes to MMQ past them.
+
+What it bought the 27B (8 GB laptop card, guess head, 300 words each, before → after with § "A head's guess is checked by how sure the head was"):
+a check of 2 / 3 / 4 / 5 / 8 rows 33.7 / 40.2 / 46.9 / 55.7 / ~80 → 34.5 / 35.8 / 36.5 / 37.5 / 39-42 ms beside a step of 28.6, and replies of
+37.5 / 46.3 / 40.2 / 46.0 / 48.6 / 58.6 → 52-59 / 59-62 / 48-51 / 41-65 / 71-72 / 139-156 tokens a second (a story, code, an explanation; a
+summary, a list and a look-up over a long text; two runs).
 
 **Whole models on the 8 GB laptop card** (RTX 3070, PTQ1_0, 2027-01-01 night, `~/swarmllm-gate/n0102/card.sh`: six questions of 300 words
 each, the last three over a long text, the card cooled to 62 degrees before each model; scores on the card: 120 of 120 first words from all
@@ -15806,3 +15969,17 @@ attend by `head_count_kv` 0 there.
 among those whose halves do (`llama_model_rope_type`). Every score after the first word was off by a cosine of 0.9998, close enough to write sensible text. The
 tiny file with llama.cpp's own scores beside it found it (`tests/fixtures/lfm2moe_tiny.*`, made by `examples/make_tiny_lfm2_gguf.py`;
 `split::tests::lfm2`: read at once, a word at a time, in uneven pieces, cut in parts, with guesses taken back, on a card).
+
+**Against llama.cpp on real files** (7f5d6806, 120 words of its own greedy reply, every position's scores; `~/swarmllm-gate/n0102/score/`):
+
+| file | where | cosine, median / worst | same first word |
+|---|---|---|---|
+| LFM2.5 1.2B, its Q4_K_M made plain half precision | card | 1.000000 / 1.000000 | 120 of 120 |
+| the same | processor | 0.999982 / 0.999628 | 120 of 120 |
+| LFM2.5 1.2B Q4_K_M | card | 0.998703 / 0.972212 | 115 of 120 |
+| the same | processor | 0.999019 / 0.976520 | 115 of 120 |
+| LFM2.5 24B-A2B Q2_K_L | processor | 0.998642 / 0.872389 | 113 of 118 |
+
+At Q4_K_M the yardstick is the half-precision file: llama.cpp's own Q4_K_M stands 0.999365 / 0.986027 from it with 116 first words of 120, ours 0.999361 /
+0.985522 with 117 on the card. So a 4-bit file's spread is the rounding of its products and not the family's arithmetic. **A copy of the file in
+half precision is the quick way to tell the two apart** (`llama-quantize --allow-requantize <file> <out> F16`): no product rounds its input then.

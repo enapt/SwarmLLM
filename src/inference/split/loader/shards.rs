@@ -391,7 +391,7 @@ impl SplitModel {
                     // card reads the same output head there (#485): the load
                     // weighs whether it will (`mtp::drafter_takes_the_card`).
                     block_drafter_charged: (!guessers_left_out)
-                        .then(|| drafter_charged_beside(model_dir))
+                        .then(|| drafter_charged_beside(model_dir, on_card))
                         .flatten(),
                     word_table: word_table.as_ref(),
                 },
@@ -507,11 +507,12 @@ impl SplitModel {
 /// it would sit on; `None` where no drafter is wanted, or where its header
 /// cannot be read — such a drafter fails to load at attach and never takes
 /// the card, so the guess head is placed as if it were not there.
-fn drafter_charged_beside(model_dir: &Path) -> Option<u64> {
+fn drafter_charged_beside(model_dir: &Path, on_a_card: bool) -> Option<u64> {
     drafter_beside(model_dir)
         .then(|| {
             super::super::block_drafter::charged_in(
                 &model_dir.join(super::super::block_drafter::BLOCK_DRAFTER_FILE),
+                on_a_card,
             )
         })
         .flatten()

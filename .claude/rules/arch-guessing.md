@@ -31,6 +31,25 @@ threshold. On a card the best word and its share are found there (`mtp::best_on_
 
 → `docs/invariants/inference.md` § "A head's guess is checked by how sure the head was"
 
+## On one computer a block drafter's guesses are checked as a TREE (2027-01-02)
+
+**`draft_tree::BlockTree::grown`**: the likeliest words first whatever branch they are on, each scored after the word before it IN THE TREE, its share corrected by what replies kept
+(`guess_worth::TreeChances`), and of 4, 8 or 16 rows as many as pay (`TreePrice`: a card keeps a graph a size). Only where the check is captured
+(`SplitModel::rows_of_a_local_tree_check`; a recurrent model's parents are on the card before it, `layers::stage_a_tree_check`); a grammar and a shared pass read one line. After it
+**`KvCacheStore::keep_the_path`** brings the kept branch together and nothing is read again; the guessers are handed its rows alone (`rows_along`). A/B `SWARMLLM_LOCAL_TREES=0`, `SWARMLLM_CHECK_TREE_GRAPH=0`.
+A model whole on the processor reads a tree of any size (`tree_checks_of_any_size`) and its drafter is asked for no more places than the round may check. Where a split ends the same tree is grown,
+taught by the words of the next check it answers (`BlockTree::taught_by`; A/B `SWARMLLM_END_TREE=marginals`). Never grow a tree for the words a sampled reply's noise will pick: measured twice, no gain.
+
+→ `docs/invariants/inference.md` § "On one computer a block drafter's guesses are a tree"
+
+## A block drafter's layers on a card run on the models' own kernels (2027-01-02)
+
+One launch for the convolution (`block_drafter::card`), for heads (`heads_first::on_the_card`), for attention (`decode_attn::gqa_tree_attention_cuda`) and for a residual with its norm: a launch
+costs the processor what it costs the card to read a megabyte. Its cache is halves on a card and floats on a processor, and **`block_drafter::cache_kept_in`** says so to the cache AND its price
+(`charged_in(path, on_a_card)`). A/B `SWARMLLM_BLOCK_KERNELS=0`; `cuda_the_cards_drafter_reads_as_the_composed_one` counts the launches, or a kernel that stands aside passes.
+
+→ `docs/invariants/inference.md` § "A block drafter's draft on a card is some thirty launches a layer fewer"
+
 ## A split's next guesses are made where it ENDS, and cross with the answer (#745, #751)
 
 The last segment has the final state, the head and the words kept: **`far_guesses::sent_with`** puts a rated tree after its answer's rows,

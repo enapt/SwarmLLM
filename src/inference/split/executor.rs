@@ -1545,10 +1545,10 @@ impl SplitModel {
     /// the capture with the rope rows (`layers::stage_tree_forward`) — and no
     /// mask, which would be a host copy inside it. Uncaptured, a level of the
     /// 0.5B drafter's tree was ~530 launches, nearly all host time (~12 ms on
-    /// an idle card). `SWARMLLM_TREE_GRAPH=0` keeps it op by op. Never a
-    /// Qwen 3.5 model's (#437): its recurrent layers read the tree's parents
-    /// off the host per call (`DeltaNetWeights::causal_conv_along`), which a capture
-    /// would not see.
+    /// an idle card). `SWARMLLM_TREE_GRAPH=0` keeps it op by op. Qwen 3.5's
+    /// recurrent layers read the tree's parents, which are made on the card
+    /// before the capture too (`layers::stage_a_tree_check`; until 2027-01-02
+    /// such a check ran op by op, 2-3x a captured one).
     fn tree_steps_may_be_captured(&self) -> bool {
         self.a_trees_steps_may_be_captured(self.flow_walk.is_some())
     }
@@ -1569,9 +1569,9 @@ impl SplitModel {
 
     fn a_trees_steps_may_be_captured(&self, flows: bool) -> bool {
         use crate::inference::decode_attn::card_kernel_covers;
-        // Qwen 3.5's layers only in a tree that FLOWS: its recurrent layers'
-        // tables are staged before the capture (`layers::stage_flowing_states`);
-        // a tree check that does not flow uploads its parents inside.
+        // Qwen 3.5's recurrent layers' tables are staged before the capture:
+        // `layers::stage_flowing_states` for a tree that FLOWS, else
+        // `layers::stage_a_tree_check`.
         crate::inference::cuda_graph::tree_steps_requested()
             && crate::inference::decode_attn::tree_kernel_enabled()
             && self.device.is_cuda()
@@ -1582,11 +1582,12 @@ impl SplitModel {
                         && card_kernel_covers(lw.n_head, lw.n_kv_head, lw.head_dim)
                 }
                 LayerVariant::Qwen35Attn { weights, .. } => {
-                    flows && card_kernel_covers(weights.n_head, weights.n_kv_head, weights.head_dim)
+                    card_kernel_covers(weights.n_head, weights.n_kv_head, weights.head_dim)
                 }
-                LayerVariant::Qwen35Ssm { weights, .. } => {
-                    flows && weights.flowing_level_may_be_captured()
+                LayerVariant::Qwen35Ssm { weights, .. } if flows => {
+                    weights.flowing_level_may_be_captured()
                 }
+                LayerVariant::Qwen35Ssm { weights, .. } => weights.tree_check_may_be_captured(),
                 LayerVariant::DeepSeek { .. }
                 | LayerVariant::Inkling2(_)
                 | LayerVariant::ShortConv(_) => false,
@@ -1643,14 +1644,17 @@ impl SplitModel {
     /// (`MAX_GUESSES_PER_CHECK`), a tree's price picks any row count, and op by
     /// op past 8 rows a small model's check cost what one of 32 does (0.5B
     /// Q8_0 at 2,052 positions: 8 rows 3.9 ms captured, 16 rows 7.6, 32 rows
-    /// 7.8). Every layer a dense one with a dense FFN — a recurrent model's
-    /// rows are [`Self::wide_tree_may_be_captured`]'s, and experts keep 8 rows
-    /// for the reason given there — and its attention tiled over the half
+    /// 7.8). Every layer with a dense FFN — experts keep 8 rows, for the reason
+    /// [`Self::wide_tree_may_be_captured`] gives — and its attention tiled over the half
     /// cache, as a wide flowing tree's (`decode_attn::tree_rows_tiled`,
     /// `layers::kv_half_on_card_enabled`): a chain past 8 rows reads the same
     /// kernel through `layers::chain_visibility_on`. The widths a reply may
     /// meet are recorded while the worker is idle ([`Self::widths_to_record`]).
     /// `SWARMLLM_CHECK_GRAPH_WIDE=0` keeps 8 rows, as before.
+    ///
+    /// **Qwen 3.5's layers too** (2027-01-02, #837): its recurrent layers read a
+    /// flowing tree's 16 rows in a capture since 2026-11-23, and a chain's are fewer
+    /// tables. A block drafter trained for 15 guesses had 7 of them checked.
     fn wide_check_may_be_captured(&self, rows: usize) -> bool {
         crate::inference::cuda_graph::wide_checks_requested()
             && self.device.is_cuda()
@@ -1658,12 +1662,38 @@ impl SplitModel {
             && crate::inference::decode_attn::tree_rows_tiled(rows)
             && self.layers.iter().all(|layer| match layer {
                 LayerVariant::Dense(lw) => matches!(lw.ffn, FfnVariant::Dense(_)),
+                LayerVariant::Qwen35Attn { ffn, .. } | LayerVariant::Qwen35Ssm { ffn, .. } => {
+                    matches!(ffn, FfnVariant::Dense(_))
+                }
                 _ => false,
             })
     }
 
+    /// The most rows a check of a TREE of guesses on this computer may read: of a model whole on
+    /// a card, what a captured check may ([`Self::widest_captured_check`]) where its tree checks
+    /// are captured; of one whole on the processor, as many as its rows are kept to come back
+    /// over, each at the price of a row there. 0 elsewhere: op by op on a card a branch costs more
+    /// than it keeps.
+    pub(crate) fn rows_of_a_local_tree_check(&self) -> usize {
+        if !self.is_first() || !self.is_last() || self.draft_tree_refusal().is_some() {
+            0
+        } else if self.device.is_cpu() {
+            crate::inference::cuda_graph::MAX_TREE_POSITIONS
+        } else if self.runs_entirely_on_card() && self.a_trees_steps_may_be_captured(false) {
+            self.widest_captured_check()
+        } else {
+            0
+        }
+    }
+
+    /// Does a tree check of any size cost what its rows do? Not on a card, which keeps a recorded
+    /// graph for each.
+    pub(crate) fn tree_checks_of_any_size(&self) -> bool {
+        self.device.is_cpu()
+    }
+
     /// The most positions one captured check of this model may carry: 16 where
-    /// a dense model's wide checks are captured
+    /// a model's wide checks are captured
     /// ([`Self::wide_check_may_be_captured`]), else 8 — the widest the worker's
     /// own guesses check on a card (`model_worker::LocalSpec`) and the widest
     /// the idle recording names. Fewer where a layer keeps its experts in a bank
@@ -1781,7 +1811,7 @@ impl SplitModel {
     /// then every tree row count where a tree's rows are captured
     /// ([`Self::tree_steps_may_be_captured`]) and read
     /// ([`Self::draft_tree_refusal`]), each up to
-    /// [`Self::widest_captured_check`] (16 on a dense model, #523). A whole model, or a split's FIRST
+    /// [`Self::widest_captured_check`] (16 without experts, #523). A whole model, or a split's FIRST
     /// segment — its forwards carry token ids, as the recording's do (#357
     /// (b)); a later segment's carry another computer's rows. Empty where
     /// nothing is captured (off a card, a card/processor split) and once
@@ -2015,6 +2045,10 @@ impl SplitModel {
                 let mut staged =
                     crate::inference::layers::stage_tree_forward(&self.device, &tables)
                         .map_err(SwarmError::internal)?;
+                if staged && self.flow_walk.is_none() && self.carries_recurrent_state() {
+                    crate::inference::layers::stage_a_tree_check(positions, &self.device)
+                        .map_err(SwarmError::internal)?;
+                }
                 // A flowing tree's recurrent layers: their row tables, the
                 // walk's replay and their scratch, made here
                 // (`stage_flowing_states`). A refusal — or a failure, which the

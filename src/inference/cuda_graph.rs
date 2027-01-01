@@ -87,8 +87,8 @@ pub(crate) const MAX_POSITIONS: usize = 8;
 
 /// The most rows a captured forward of a FLOWING tree may carry
 /// (`SplitModel::wide_tree_may_be_captured`), and since #523 any check or tree
-/// of a dense model (`SplitModel::wide_check_may_be_captured`, 16 rows 7.4-8.0
-/// → 4.3 ms on Qwen2.5-0.5B Q8_0): a flowing forward carries every
+/// of a model without experts (`SplitModel::wide_check_may_be_captured`, 16 rows
+/// 7.4-8.0 → 4.3 ms on Qwen2.5-0.5B Q8_0; Qwen 3.5's layers since 2027-01-02): a flowing forward carries every
 /// row its drafter call grew — two levels of 8 on a Qwen 3.5 split — and past
 /// [`MAX_POSITIONS`] it ran op by op, ~20.6 ms a forward of 16 rows on the
 /// 9B's near half against ~15 of card work (TH↔AU, 2026-11-23). Past 8 rows
@@ -119,7 +119,7 @@ pub(crate) fn wide_trees_requested() -> bool {
     })
 }
 
-/// On unless `SWARMLLM_CHECK_GRAPH_WIDE=0`: a dense model's check or tree of
+/// On unless `SWARMLLM_CHECK_GRAPH_WIDE=0`: a check or tree of a model without experts of
 /// up to [`MAX_TREE_POSITIONS`] rows may be captured
 /// (`SplitModel::wide_check_may_be_captured`), its widths recorded while the
 /// worker is idle, a chain of them read on the card's tree kernel
@@ -188,7 +188,7 @@ impl std::fmt::Display for StepShape {
 /// up to `widest_chain` (1 where the model reads a mask), then a tree of every
 /// row count up to `widest_tree` (0 where a tree's rows are not captured),
 /// leaving out each one `recorded` already. A tree's level and a flowing
-/// tree's new rows come in any count from 1 to 8 (16 on a dense model, #523),
+/// tree's new rows come in any count from 1 to 8 (16 without experts, #523),
 /// each first met inside a reply: on the 14B split between Thailand and
 /// Australia (v0.3.286, the card 2.8 GB fuller) each such first graph took
 /// 289-958 ms against 10-14 ms at v0.3.284, ~0.8 s of a 5 s reply
@@ -2749,6 +2749,10 @@ mod cuda {
             (
                 "a test's glue",
                 crate::inference::layers::inkling2::card::PTX,
+            ),
+            (
+                "a test's convolution",
+                crate::inference::split::BLOCK_CONV_PTX,
             ),
             (
                 "a test's cache",

@@ -6442,6 +6442,13 @@ fn local_coupling_wanted() -> bool {
     *ON.get_or_init(|| std::env::var("SWARMLLM_LOCAL_COUPLING").as_deref() != Ok("0"))
 }
 
+/// `SWARMLLM_LOCAL_TREES=0`: a block drafter's guesses are checked as one line, as before
+/// 2027-01-02 — for A/B inside one binary. Read once.
+fn local_trees_wanted() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_LOCAL_TREES").as_deref() != Ok("0"))
+}
+
 /// `SWARMLLM_LOCAL_CHECK_ROWS=each`: a local check draws its rows one at a
 /// time, each read back alone ([`CheckRows::EachRow`]) — for A/B inside one
 /// binary. Read once.
@@ -6459,6 +6466,8 @@ fn ngram_spec_round(
     index_pos: usize,
     next_token: u32,
     draft: &[u32],
+    // The shape of a check whose guesses are not one line: `next_token`'s row, then one a guess.
+    tree: Option<crate::inference::draft_tree::DraftTree>,
     generated: &[u32],
     sampling: &crate::types::SamplingParams,
     force_attn: bool,
@@ -6499,6 +6508,7 @@ fn ngram_spec_round(
             ms: started.elapsed().as_secs_f64() * 1000.0,
             proposed: 0,
             accepted: 0,
+            path: vec![0],
             caught,
             read_whole: false,
         });
@@ -6508,8 +6518,7 @@ fn ngram_spec_round(
     ids.push(next_token);
     ids.extend_from_slice(draft);
     let input = model.tensor_from_ids(&ids)?;
-    let (all, caught) = tokio::task::block_in_place(|| {
-        let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
+    let check = |model: &mut crate::inference::split::SplitModel| {
         model.reading_the_best(best, |model| match capture {
             Some(capture) => model
                 .forward_keeping(&input, index_pos, kv_store, req_id_str, capture, true)
@@ -6518,58 +6527,135 @@ fn ngram_spec_round(
                 .forward_verify_all_positions(&input, index_pos, kv_store, req_id_str)
                 .map(|all| (all, None)),
         })
+    };
+    let (all, mut caught) = tokio::task::block_in_place(|| {
+        let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
+        match &tree {
+            Some(tree) => model.with_draft_tree(tree.clone(), None, check)?,
+            None => check(model),
+        }
     })?;
 
-    let (produced, read_whole) =
-        words_of_a_check(&all, draft, generated, sampling, held, coupling)?;
+    let wrote = words_of_a_check(
+        &all,
+        draft,
+        tree.as_ref(),
+        generated,
+        sampling,
+        held,
+        coupling,
+    )?;
     let ms = started.elapsed().as_secs_f64() * 1000.0;
-    let kept = produced.len();
+    let kept = wrote.produced.len();
     // Drop the cache entries written for drafts that were not accepted. Without
     // this the next forward would attend over positions holding tokens the
     // reply does not contain — a silent corruption, not an error.
-    kv_store.truncate_request_to(model_key, req_id_str, index_pos + kept)?;
+    match &tree {
+        None => kv_store.truncate_request_to(model_key, req_id_str, index_pos + kept)?,
+        Some(_) => {
+            kv_store.keep_the_path(model_key, req_id_str, index_pos, &wrote.path)?;
+            if let Some(caught) = caught.as_mut() {
+                rows_along(caught, &wrote.path)?;
+            }
+        }
+    }
+    // Of a tree, the guesses on the reply's way: those kept, and the one that was wrong where
+    // any stood after them.
+    let proposed = tree.as_ref().map_or(draft.len(), |tree| {
+        let stopped_at = wrote.path.last().copied();
+        kept - 1 + usize::from(tree.children(stopped_at).next().is_some())
+    });
     Ok(SpecRound {
-        produced,
+        produced: wrote.produced,
         committed: kept,
         positions: ids.len(),
         ms,
-        proposed: draft.len(),
+        proposed,
         accepted: kept - 1,
+        path: wrote.path,
         caught,
-        read_whole,
+        read_whole: wrote.read_whole,
     })
+}
+
+/// Of the rows a tree's check kept for the guessers (`[1, rows, hidden]` a layer), those the
+/// reply took, in its order and no more, as a check of the guesses it kept would leave them.
+fn rows_along(
+    caught: &mut HashMap<usize, candle_core::Tensor>,
+    path: &[usize],
+) -> Result<(), SwarmError> {
+    if path.iter().enumerate().all(|(i, &row)| i == row) {
+        for rows in caught.values_mut() {
+            *rows = (rows.narrow(1, 0, path.len())).map_err(SwarmError::internal)?;
+        }
+        return Ok(());
+    }
+    let ids: Vec<u32> = path.iter().map(|&row| row as u32).collect();
+    let mut at: Option<candle_core::Tensor> = None;
+    for rows in caught.values_mut() {
+        let here = match at.take().filter(|t| t.device().same_device(rows.device())) {
+            Some(here) => here,
+            None => candle_core::Tensor::from_slice(&ids, ids.len(), rows.device())
+                .map_err(SwarmError::internal)?,
+        };
+        *rows = rows.index_select(&here, 1).map_err(SwarmError::internal)?;
+        at = Some(here);
+    }
+    Ok(())
+}
+
+/// What a check wrote ([`words_of_a_check`]).
+struct Wrote {
+    /// Every guess kept, then the word drawn after them.
+    produced: Vec<u32>,
+    /// The check's rows those words were drawn at, the reply's last word's first.
+    path: Vec<usize>,
+    /// Its rows came back whole ([`CheckRows::read_whole`]).
+    read_whole: bool,
 }
 
 /// The words a check wrote, from its scores `[1, 1 + guesses, vocab]`: every
 /// guess the reply's own draw agrees with, then the word drawn after them — so
-/// one more than the guesses kept. And whether its rows came back whole
-/// ([`CheckRows::read_whole`]). The ONE walk of a chain's check, whether its
+/// one more than the guesses kept. The ONE walk of a check, whether its
 /// forward was the reply's own ([`ngram_spec_round`]) or read other replies'
-/// guesses too ([`checked_together`]).
+/// guesses too ([`checked_together`]), and whether its guesses are one line or,
+/// where `tree` says so, a tree: the draw at a row keeps the guess after it that
+/// carries it, and no two after one row are the same word, so either way each word
+/// is the reply's own draw (`sampling::walk_verified_tree`).
 fn words_of_a_check(
     all: &candle_core::Tensor,
     draft: &[u32],
+    tree: Option<&crate::inference::draft_tree::DraftTree>,
     generated: &[u32],
     sampling: &crate::types::SamplingParams,
     mut held: Option<&mut crate::inference::reply_grammar::HeldReply>,
     coupling: Option<(&crate::inference::coupled_noise::CoupledNoise, u64)>,
-) -> Result<(Vec<u32>, bool), SwarmError> {
+) -> Result<Wrote, SwarmError> {
     let rows = CheckRows::read(all, sampling, held.is_some())?;
     let mut hist: Vec<u32> = generated.to_vec();
     let mut produced: Vec<u32> = Vec::with_capacity(draft.len() + 1);
-    for i in 0..=draft.len() {
-        // Row `i` draws the token at `first + i` (`LocalSpec::coupling`).
-        let coupled = coupling.map(|(noise, first)| (noise, first + i as u64));
-        let tok = rows.draw(all, i, sampling, &hist, held.as_deref_mut(), coupled)?;
+    let mut path = vec![0];
+    loop {
+        let at = path[produced.len()];
+        // The draw after `i` kept guesses is the token at `first + i` (`LocalSpec::coupling`).
+        let coupled = coupling.map(|(noise, first)| (noise, first + produced.len() as u64));
+        let tok = rows.draw(all, at, sampling, &hist, held.as_deref_mut(), coupled)?;
         produced.push(tok);
-        // The last position has no draft to check — its token is the round's
-        // bonus and always ends it.
-        if draft.get(i) != Some(&tok) {
-            break;
-        }
+        // A row with no guess after it ends the round: its token is the round's bonus.
+        let carries = |&row: &usize| draft.get(row - 1) == Some(&tok);
+        let next = match tree {
+            None => Some(at + 1).filter(carries),
+            Some(tree) => tree.children(Some(at)).find(carries),
+        };
+        let Some(next) = next else { break };
+        path.push(next);
         hist.push(tok);
     }
-    Ok((produced, rows.read_whole()))
+    Ok(Wrote {
+        produced,
+        path,
+        read_whole: rows.read_whole(),
+    })
 }
 
 /// What one [`ngram_spec_round`] did.
@@ -6589,6 +6675,8 @@ struct SpecRound {
     proposed: usize,
     /// Guesses accepted.
     accepted: usize,
+    /// The check's rows the reply took, `committed` of them: its first ones, but for a tree's.
+    path: Vec<usize>,
     /// The hidden states the forward was asked to keep, every position it
     /// read (`[1, positions, hidden]`); the first `committed` are the reply's.
     caught: Option<std::collections::HashMap<usize, candle_core::Tensor>>,
@@ -6616,7 +6704,7 @@ struct SpecRound {
 /// acceptance (`AcceptanceEstimate::recent`): two guesses found can be worth
 /// less than the check that reads them, where seven are not. On a card a check
 /// is held to a graph's width (`SplitModel::widest_captured_check`: 16 rows on
-/// a dense model since #523, 8 on others).
+/// a model without experts since #523, 8 on others).
 ///
 /// **A one-off is not a price** ([`Self::one_offs`]). On a card a worker's
 /// first forward of each shape runs without a graph (`cuda_graph`: a capture
@@ -7565,6 +7653,9 @@ struct MtpGuesses {
     /// abroad, and the work after an idle gap can pay for it (gotcha #756;
     /// #425 (a): 16.6 ms a guess on the field against 2.9 in a probe).
     first_ms: crate::inference::dsd_controller::RecentMedian,
+    /// The round's first guess where it had a backlog to read in first, else 0
+    /// ([`Self::guesses`]).
+    catch_up_ms: f64,
     /// What its rounds have written a millisecond, which the block drafter
     /// must beat to be checked instead ([`LocalSpec::next`]).
     delivered: crate::inference::dsd_controller::Delivered,
@@ -7833,6 +7924,9 @@ impl MtpGuesses {
     /// are kept less often the deeper they go — which the round's single
     /// acceptance figure does not see.
     const MOST_GUESSES: usize = crate::inference::pipeline::block_draft::HEAD_MOST_GUESSES as usize;
+    /// The most where the head says how sure it is of each (`guess_worth`), which sees how
+    /// far a run is worth going: what one recorded check takes beside the known word.
+    const MOST_SURE_GUESSES: usize = crate::inference::cuda_graph::MAX_POSITIONS - 1;
     /// The most a round makes for a split's coordinator, which prices each
     /// depth by its own record (`block_draft::SPLIT_HEAD_MOST_GUESSES`), and
     /// the most a chain kept ahead of a check runs past what was sent.
@@ -7901,6 +7995,7 @@ impl MtpGuesses {
             acceptance: crate::inference::dsd_controller::AcceptanceEstimate::recent(),
             guess_ms: Default::default(),
             first_ms: Default::default(),
+            catch_up_ms: 0.0,
             delivered: Default::default(),
             probing: Probing::default(),
             rounds: 0,
@@ -8330,8 +8425,12 @@ impl MtpGuesses {
                 None => model.mtp_sure_guess(&last_row, over)?,
             };
             if guessed.is_empty() {
-                self.first_ms
-                    .record(started.elapsed().as_secs_f64() * 1000.0);
+                let ms = started.elapsed().as_secs_f64() * 1000.0;
+                self.first_ms.record(ms);
+                // More rows than a round leaves: what rounds without a guess left unread.
+                if rows > Self::MOST_SURE_GUESSES + 1 {
+                    self.catch_up_ms = ms;
+                }
             }
             guessed.push(guess);
             sure.push(its_word);
@@ -8639,6 +8738,11 @@ struct BlockGuesses {
     delivered: crate::inference::dsd_controller::Delivered,
     /// Rounds set aside because a plain step or the head was writing faster.
     outpaced: u64,
+    /// How often its guesses held, by the shares it gave them: what its trees are grown by.
+    chances: crate::inference::guess_worth::TreeChances,
+    /// Rounds whose guesses were a tree, and the guesses in them.
+    trees: u64,
+    tree_rows: u64,
     rounds: u64,
     proposed: u64,
     accepted: u64,
@@ -8676,6 +8780,9 @@ impl BlockGuesses {
             shadows: 0,
             delivered: drafter.last_record(),
             outpaced: 0,
+            chances: drafter.last_chances(),
+            trees: 0,
+            tree_rows: 0,
             rounds: 0,
             proposed: 0,
             accepted: 0,
@@ -8863,6 +8970,37 @@ impl BlockGuesses {
             k,
         )
     }
+
+    /// [`Self::guesses`]' forward over `positions` guesses as a tree of up to `most`
+    /// (`BlockDrafter::grow`), by what this reply's trees have shown.
+    #[allow(clippy::too_many_arguments)]
+    fn grown(
+        &mut self,
+        model: &crate::inference::split::SplitModel,
+        next_token: u32,
+        index_pos: usize,
+        positions: usize,
+        over: crate::inference::split::GuessOver<'_>,
+        most: usize,
+    ) -> Result<crate::inference::draft_tree::BlockTree, SwarmError> {
+        let context = self.catch_up(model, index_pos)?;
+        let reply = crate::inference::split::Drafting {
+            cache: &mut self.cache,
+            context,
+            anchor: next_token,
+            guesses: positions,
+            kv_reserve: self.kv_reserve,
+            for_the_owner: self.for_the_owner,
+            over,
+        };
+        let all = |chances: &[f64]| chances.len();
+        attached_block_drafter(model)?.grow(model, reply, most, &self.chances, all)
+    }
+
+    /// The rows a check of its guesses as a tree reads, the reply's last word among them: a few
+    /// sizes, because a card keeps a recorded graph for each, and reads 8 or 16 rows of a large
+    /// weight in about the time of 5 or 9.
+    const TREE_ROWS: [usize; 3] = [4, 8, 16];
 
     /// The most rows a draft takes in and still says what a draft costs: a
     /// prompt's, read before the first guess, took 3-5 s on a processor, and as
@@ -9274,6 +9412,15 @@ fn who_guesses_here(
 /// where the block's chain alone kept 3.33 and 2.46 (gpt-oss-20b, 2026-12-26).
 const END_TREE_MOST: usize = 16;
 
+/// Is a tree at a split's end grown by what this drafter's guesses were worth so far, each after
+/// the word before it in the tree (`draft_tree::BlockTree`), as a whole model's is?
+/// `SWARMLLM_END_TREE=marginals`: the block's likeliest line whole and the rest by the drafter's
+/// own shares (`GrownTree::from_marginals`) — for A/B inside one binary. Read once.
+fn end_tree_by_what_held() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_END_TREE").as_deref() != Ok("marginals"))
+}
+
 /// The block drafters of replies whose split ends here (FUTURE_WORK #772, `SplitModel::attach_end_drafter`), one a reply: each answer's rows go
 /// in as it is made, and a tree of guesses after its last word goes out with it. Gone with the request.
 ///
@@ -9310,6 +9457,9 @@ fn a_place_among_end_drafts(
 
 struct EndDraft {
     guesses: BlockGuesses,
+    /// The tree sent with the last answer, and the position of the word it follows: the next
+    /// answer's words say which of it was right.
+    sent: Option<(usize, crate::inference::draft_tree::BlockTree)>,
     /// Positions its cache holds or waits to take in.
     held: usize,
     used: std::time::Instant,
@@ -9319,6 +9469,7 @@ impl EndDraft {
     fn new(model: &SplitModel, kv_store: &KvCacheStore, request_id: &Uuid) -> Option<Self> {
         BlockGuesses::for_model(model, kv_store, &request_id.to_string()).map(|guesses| Self {
             guesses,
+            sent: None,
             held: 0,
             used: std::time::Instant::now(),
         })
@@ -9570,6 +9721,10 @@ impl EndDrafts {
         }
         let committed = answered.kept.map_or(answered.rows, <[usize]>::len);
         let at = answered.index_pos + committed;
+        if let Some((_, tree)) = d.sent.take().filter(|s| s.0 == answered.index_pos) {
+            tree.taught_by(answered.words, &mut d.guesses.chances);
+            attached_block_drafter(model)?.keep_the_chances(&d.guesses.chances);
+        }
         let mut round = || -> Result<crate::inference::draft_tree::GrownTree, SwarmError> {
             let layers = model.end_drafter_layers();
             let rows_caught = layers
@@ -9617,12 +9772,22 @@ impl EndDrafts {
             }
             let most = d.guesses.most(model);
             let gamma = most.min(count);
+            let positions = block_tree_positions(gamma, most, block_tree_depth());
+            let over = crate::inference::split::GuessOver::Everything;
+            if end_tree_by_what_held() {
+                let rows = count.min(END_TREE_MOST);
+                let tree = (d.guesses).grown(model, next_word, at, positions, over, rows)?;
+                d.guesses.rounds += 1;
+                let guesses = tree.guesses.clone();
+                d.sent = Some((at, tree));
+                return Ok(guesses);
+            }
             let ranked = d.guesses.ranked(
                 model,
                 next_word,
                 at,
-                block_tree_positions(gamma, most, block_tree_depth()),
-                crate::inference::split::GuessOver::Everything,
+                positions,
+                over,
                 crate::inference::draft_tree::MARGINAL_WORDS,
             )?;
             d.guesses.rounds += 1;
@@ -10615,8 +10780,18 @@ fn refit_stale_priors(
     any
 }
 
+/// [`MtpGuesses::MOST_SURE_GUESSES`]; `SWARMLLM_HEAD_MOST_GUESSES` names another, for A/B.
+fn most_sure_guesses() -> usize {
+    static MOST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let named = std::env::var("SWARMLLM_HEAD_MOST_GUESSES").ok();
+        (named.and_then(|n| n.parse().ok()))
+            .map_or(MtpGuesses::MOST_SURE_GUESSES, |n: usize| n.clamp(1, 15))
+    })
+}
+
 /// Record every check width a reply on a card may ask for — a plain step up to
-/// `SplitModel::widest_captured_check` (16 rows on a dense model, #523; else
+/// `SplitModel::widest_captured_check` (16 rows where no layer mixes experts, #523; else
 /// [`MAX_POSITIONS`](crate::inference::cuda_graph::MAX_POSITIONS)) — on a
 /// throwaway request while the worker has nothing to do, stopping the moment a
 /// message comes (`keep_going`, as [`refit_stale_priors`]). Otherwise a width's
@@ -10915,8 +11090,8 @@ impl LocalSpec {
         model: &crate::inference::split::SplitModel,
         fixed: bool,
     ) -> Self {
-        // The widest check one graph carries: 16 rows on a dense model since
-        // #523, else 8.
+        // The widest check one graph carries: 16 rows where no layer mixes
+        // experts (#523), else 8.
         let widest = if model.device().is_cuda() && !fixed {
             model.widest_captured_check()
         } else {
@@ -11229,7 +11404,7 @@ impl LocalSpec {
         self.check.fit()?;
         let plain = step + self.plain_rest_ms.median().unwrap_or(0.0);
         let rest = mtp.rest_ms.median().or(self.plain_rest_ms.median());
-        let most = self.room().min(MtpGuesses::MOST_GUESSES) as u32;
+        let most = self.room().min(most_sure_guesses()) as u32;
         let checks = (1..=most).map_while(|g| self.check.predict_beside_a_step(1 + g, step));
         let checks = checks.map(|ms| ms + rest.unwrap_or(0.0));
         let plain_pace = 1.0 / plain.max(0.1);
@@ -11507,10 +11682,13 @@ impl LocalSpec {
         });
         let block = self.block.as_ref().map_or(String::new(), |b| {
             format!(
-                " block rounds {} guessed {} kept {} declined {} outpaced {} probes {} unchecked {} first {} draft {} ms rest {} ms upkeep {} ms alpha {:.2} writes {}/s{}",
+                " block rounds {} guessed {} kept {} trees {} of {} guesses {} declined {} outpaced {} probes {} unchecked {} first {} draft {} ms rest {} ms upkeep {} ms alpha {:.2} writes {}/s{}",
                 b.rounds,
                 b.proposed,
                 b.accepted,
+                b.trees,
+                b.tree_rows,
+                b.chances,
                 b.declined,
                 b.outpaced,
                 b.probing.probes,
@@ -11765,6 +11943,11 @@ impl LocalSpec {
         // The rows the head, the block drafter and the card's stand-in read,
         // kept by the check.
         let capture = self.rows_wanted();
+        let tree = (proposed.tree.as_ref())
+            .filter(|tree| !tree.is_one_line())
+            .map(|tree| tree.rows_of_a_check(*index_pos))
+            .transpose()
+            .map_err(SwarmError::Internal)?;
         let round = ngram_spec_round(
             model,
             kv_store,
@@ -11773,6 +11956,7 @@ impl LocalSpec {
             *index_pos,
             next_token,
             &proposed.draft,
+            tree,
             generated,
             sampling,
             force_attn,
@@ -11834,7 +12018,8 @@ impl LocalSpec {
         held: Option<&mut crate::inference::reply_grammar::HeldReply>,
     ) -> Result<Proposed, SwarmError> {
         let mut opened = self.open_round(model, kv_store, req_id_str, next_token, ItsCheck::Alone);
-        self.draft_alone(model, &mut opened, index_pos, next_token, force_attn);
+        let at = (index_pos, next_token);
+        self.draft_alone(model, &mut opened, at, force_attn);
         self.close_round(
             model, kv_store, req_id_str, index_pos, next_token, generated, sampling, force_attn,
             held, opened,
@@ -12070,14 +12255,40 @@ impl LocalSpec {
         &mut self,
         model: &crate::inference::split::SplitModel,
         opened: &mut Opened,
-        index_pos: usize,
-        next_token: u32,
+        (index_pos, next_token): (usize, u32),
         force_attn: bool,
     ) {
         if opened.block.asked == 0 {
             return;
         }
         let started = std::time::Instant::now();
+        let rows = self.rows_of_a_tree(model);
+        if rows > 1 && !opened.block.shadow {
+            let any_size = model.tree_checks_of_any_size();
+            let (price, chances) = (
+                self.price_of_a_tree(rows, any_size),
+                self.chances_of_a_tree(),
+            );
+            let grown = tokio::task::block_in_place(|| {
+                let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
+                // On a card a block costs what its first rows do; on the processor each row does.
+                let places = match any_size {
+                    true => opened.block.asked,
+                    false => attached_block_drafter(model)?.block_size(),
+                };
+                let one = self.drafting(model, places, index_pos, next_token)?;
+                attached_block_drafter(model)?
+                    .grow(model, one, rows - 1, &chances, |c| price.how_many(c))
+            });
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            let (guessed, tree) = match grown {
+                Ok(tree) => (Ok(tree.guesses.tokens.clone()), Some(tree)),
+                Err(e) => (Err(e), None),
+            };
+            self.the_block_guessed(opened, index_pos, guessed, ms, ItsCheck::Alone);
+            opened.block.tree = tree.filter(|_| opened.block.round);
+            return;
+        }
         let guessed = tokio::task::block_in_place(|| {
             let _g = crate::inference::attn_kernel::ForceStandardAttnGuard::new(force_attn);
             let one = self.drafting(model, opened.block.asked, index_pos, next_token)?;
@@ -12088,6 +12299,44 @@ impl LocalSpec {
         });
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         self.the_block_guessed(opened, index_pos, guessed, ms, ItsCheck::Alone);
+    }
+
+    /// The most rows a check of the block's guesses as a TREE may read, or 0 where they are
+    /// checked as one line: a model whose tree checks a card does not capture, and
+    /// `SWARMLLM_LOCAL_TREES=0`.
+    fn rows_of_a_tree(&self, model: &crate::inference::split::SplitModel) -> usize {
+        if self.fixed || !local_trees_wanted() {
+            return 0;
+        }
+        model.rows_of_a_local_tree_check().min(self.widest)
+    }
+
+    /// What the rows of a tree of up to `rows` cost, of [`BlockGuesses::TREE_ROWS`] or of any
+    /// size, from this reply's own checks, at the pace its block rounds write.
+    fn price_of_a_tree(
+        &self,
+        rows: usize,
+        any_size: bool,
+    ) -> crate::inference::guess_worth::TreePrice {
+        let priced = || {
+            let step = self.step_ms.median()?;
+            self.check.fit()?;
+            let pace = (self.block.as_ref().and_then(|b| b.delivered.per_ms()))
+                .map_or(1.0 / step, |p| p.max(1.0 / step));
+            let cost = |n: usize| {
+                let check = (self.check).predict_beside_a_step(n as u32, step)?;
+                Some((n - 1, (check - step).max(0.0) * pace))
+            };
+            let sizes = (2..=rows).filter(|n| any_size || BlockGuesses::TREE_ROWS.contains(n));
+            sizes.map(cost).collect::<Option<Vec<_>>>()
+        };
+        crate::inference::guess_worth::TreePrice {
+            sizes: priced().unwrap_or_default(),
+        }
+    }
+
+    fn chances_of_a_tree(&self) -> crate::inference::guess_worth::TreeChances {
+        (self.block.as_ref()).map_or_else(Default::default, |b| b.chances.clone())
     }
 
     /// The block drafter answered what the round asked in `ms`. A draft made
@@ -12164,9 +12413,15 @@ impl LocalSpec {
                     probe: block_probe,
                     round: mut block_round,
                     draft_ms: block_draft_ms,
+                    mut tree,
                     ..
                 },
         } = opened;
+        // What a grammar allows is asked of one line of guesses.
+        if let Some(whole) = tree.take_if(|_| held.is_some()) {
+            found = whole.guesses.trunk().tokens;
+            worth = found.len();
+        }
         let mut mtp_round = false;
         let mut mtp_declined = false;
         let mut mtp_guessed = 0;
@@ -12186,7 +12441,7 @@ impl LocalSpec {
             // guesses are kept.
             let by_sureness = self.worth_of_the_heads();
             let mut gamma = match &by_sureness {
-                Some(w) if w.another(&[]) => MtpGuesses::MOST_GUESSES.min(room),
+                Some(w) if w.another(&[]) => most_sure_guesses().min(room),
                 Some(_) => 0,
                 None => self.mtp_guess_count(room),
             };
@@ -12244,7 +12499,12 @@ impl LocalSpec {
                     mtp_ms = started.elapsed().as_secs_f64() * 1000.0
                         + std::mem::take(&mut mtp.lesson_ms);
                     mtp_guessed = mtp.last_made;
-                    mtp.guess_ms.record(mtp_ms / mtp_guessed as f64);
+                    // A guess that first read a run of rounds tells nothing of a guess's price.
+                    let caught_up = std::mem::take(&mut mtp.catch_up_ms);
+                    let priced = mtp_guessed - usize::from(caught_up > 0.0);
+                    if priced > 0 {
+                        (mtp.guess_ms).record((mtp_ms - caught_up).max(0.0) / priced as f64);
+                    }
                 }
                 match guessed {
                     Ok(guesses) if !guesses.is_empty() => {
@@ -12414,6 +12674,7 @@ impl LocalSpec {
         found.truncate(worth);
         Ok(Proposed {
             draft: found,
+            tree,
             began,
             one_offs_before,
             settling,
@@ -12454,6 +12715,7 @@ impl LocalSpec {
     ) -> Result<u32, SwarmError> {
         let Proposed {
             draft,
+            tree,
             began: round_started,
             one_offs_before,
             settling,
@@ -12486,6 +12748,17 @@ impl LocalSpec {
             .chain(round.produced.iter().copied())
             .take(round.committed)
             .collect();
+        if let (Some(tree), Some(block)) = (&tree, self.block.as_mut()) {
+            tree.teach(&round.path, &mut block.chances);
+            block.trees += 1;
+            block.tree_rows += draft.len() as u64;
+        }
+        // Of a tree, the guessers are handed the guesses it kept, whose rows are all that is left
+        // of the check.
+        let checked = match &tree {
+            Some(tree) if !tree.is_one_line() => &committed[1..],
+            _ => &draft[..],
+        };
         // The drafter's open call, if this round's guesses were its own.
         if let Some(sibling) = self.sibling.as_mut() {
             sibling.settle(round.accepted);
@@ -12495,7 +12768,7 @@ impl LocalSpec {
             *index_pos,
             &committed,
             round.produced.last().copied(),
-            &draft,
+            checked,
             round.caught.as_ref(),
         );
         *index_pos += round.committed;
@@ -12692,6 +12965,7 @@ impl LocalSpec {
             model.block_drafter(),
         ) {
             drafter.keep_the_record(&block.delivered);
+            drafter.keep_the_chances(&block.chances);
         }
         if let Some(card) = self.card.as_mut().filter(|_| card_round || card_declined) {
             if card_round {
@@ -12779,6 +13053,8 @@ struct BlockTurn {
     /// The round's guesses are its own.
     round: bool,
     draft_ms: f64,
+    /// Those guesses' shape, where they were made as a tree.
+    tree: Option<crate::inference::draft_tree::BlockTree>,
 }
 
 /// A round between its guesses and its check ([`LocalSpec::propose`]): what
@@ -12787,6 +13063,8 @@ struct BlockTurn {
 /// it, did it decline, was it asked only to learn whether it pays again.
 struct Proposed {
     draft: Vec<u32>,
+    /// The guesses' shape, where they are a tree ([`BlockTurn::tree`]).
+    tree: Option<crate::inference::draft_tree::BlockTree>,
     began: std::time::Instant,
     one_offs_before: u64,
     settling: bool,
@@ -20026,6 +20304,7 @@ fn settle_its_share(
             ms: share_ms,
             proposed: 0,
             accepted: 0,
+            path: vec![0],
             caught: Some(kept),
             read_whole: false,
         };
@@ -20037,9 +20316,14 @@ fn settle_its_share(
     let (Some(spec), Some(proposed)) = (guesser, p.proposed) else {
         return Err(SwarmError::Internal("guesses nobody made".into()));
     };
-    let (produced, read_whole) = words_of_a_check(
+    let Wrote {
+        produced,
+        path,
+        read_whole,
+    } = words_of_a_check(
         &scores,
         &proposed.draft,
+        None,
         &slot.generated_ids,
         &slot.sampling,
         slot.held.as_mut(),
@@ -20055,6 +20339,7 @@ fn settle_its_share(
         ms: share_ms,
         proposed: proposed.draft.len(),
         accepted: wrote - 1,
+        path,
         caught: Some(kept),
         read_whole,
     };
@@ -23187,6 +23472,10 @@ mod local_speculation_tests {
         use candle_core::{DType, Tensor};
         const MOST_WRITTEN: usize = 256;
         const TREE: usize = 16;
+        // `BlockTree`'s, taught by the replies before it as a node's are; of a drafter without a
+        // selector (the scores here are its rows' own).
+        const BY_WHAT_HELD: &str = "exact, a tree of 16 by what held";
+        let mut chances = crate::inference::guess_worth::TreeChances::default();
         let number = |name: &str, or: usize| {
             std::env::var(name)
                 .ok()
@@ -23306,8 +23595,9 @@ mod local_speculation_tests {
             let boundary = |_: usize| caught[&(split - 1)].clone();
             let boundary = drafter.normed(&fused(&boundary, true)).unwrap();
             let last = |rows: usize| read.saturating_sub(rows);
-            let arms: [(&str, &Tensor, usize, bool); 11] = [
+            let arms: [(&str, &Tensor, usize, bool); 12] = [
                 ("exact", &exact, 0, false),
+                (BY_WHAT_HELD, &exact, 0, true),
                 ("exact, a tree of 16", &exact, 0, true),
                 ("exact, the prompt's last 256", &exact, last(256), false),
                 ("exact, the prompt's last 64", &exact, last(64), false),
@@ -23358,8 +23648,28 @@ mod local_speculation_tests {
                             ids.iter().map(|&t| (t as u32, r[t] - norm)).collect()
                         })
                         .collect();
-                    let grown =
-                        GrownTree::from_marginals(&ranked, block, if tree { TREE } else { block });
+                    let held = (arm == BY_WHAT_HELD).then(|| {
+                        let after = |row: usize, _: u32| {
+                            let words = ranked.get(row).map_or(&[][..], Vec::as_slice);
+                            let shares = words.iter().map(|&(word, logp)| (word, logp.exp()));
+                            Ok::<_, SwarmError>(shares.collect())
+                        };
+                        let all = |c: &[f64]| c.len();
+                        crate::inference::draft_tree::BlockTree::grown(
+                            text[p], TREE, &chances, after, all,
+                        )
+                        .unwrap()
+                    });
+                    if let Some(tree) = &held {
+                        tree.taught_by(&text[p + 1..], &mut chances);
+                    }
+                    let grown = held.map_or_else(
+                        || {
+                            let most = if tree { TREE } else { block };
+                            GrownTree::from_marginals(&ranked, block, most)
+                        },
+                        |tree| tree.guesses,
+                    );
                     let (mut row, mut k) = (None, 0);
                     while let Some(next) = (0..grown.tokens.len()).find(|&g| {
                         grown.parents[g] == row && Some(&grown.tokens[g]) == text.get(p + 1 + k)
@@ -26988,6 +27298,109 @@ mod sibling_round_tests {
             Some(0),
             "a drafted check that computes every expert is not worth a guess"
         );
+    }
+}
+
+#[cfg(test)]
+mod a_tree_of_guesses_on_one_computer {
+    use super::*;
+    use crate::inference::draft_tree::DraftTree;
+    use crate::inference::split::tests::drafting::whole_model;
+    use crate::types::SamplingParams;
+
+    const PROMPT: [u32; 6] = [3, 17, 99, 250, 7, 41];
+
+    /// Rounds whose trees hold the reply's next words on a branch that is not the first, between
+    /// guesses that are wrong: they write what one word at a time writes, sampled or not, keep
+    /// the words found, and leave the guessers the rows of the words kept.
+    #[test]
+    fn a_check_of_a_tree_writes_the_words_written_one_at_a_time() {
+        let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+        rt.block_on(async { the_rounds() });
+    }
+
+    fn the_rounds() {
+        let mut model = whole_model();
+        let key = model.kv_model_key().to_string();
+        let greedy = SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let warm = SamplingParams {
+            temperature: 0.9,
+            ..Default::default()
+        };
+        let noise = crate::inference::coupled_noise::CoupledNoise::new(11);
+        let layers: std::collections::HashSet<usize> = [1].into();
+        for sampling in [&greedy, &warm] {
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(60));
+            let mut reply =
+                |request: &str, guess: &mut dyn FnMut(usize) -> (Vec<u32>, Vec<Option<u16>>)| {
+                    let prompt = model.tensor_from_ids(&PROMPT).unwrap();
+                    model.forward(&prompt, 0, &kv, request).unwrap();
+                    let (mut at, mut words, mut rounds) = (PROMPT.len(), vec![8u32], Vec::new());
+                    let mut rows: Vec<candle_core::Tensor> = Vec::new();
+                    while words.len() < 25 {
+                        let (draft, parents) = guess(words.len());
+                        let tree = (!parents.is_empty()).then(|| {
+                            let rows = std::iter::once(None)
+                                .chain(parents.iter().map(|p| Some(p.map_or(0, |p| p + 1))));
+                            DraftTree::new(at, rows.collect()).unwrap()
+                        });
+                        let round = ngram_spec_round(
+                            &mut model,
+                            &kv,
+                            &key,
+                            request,
+                            at,
+                            words[words.len() - 1],
+                            &draft,
+                            tree,
+                            &words,
+                            sampling,
+                            false,
+                            Some(&layers),
+                            None,
+                            Some((&noise, words.len() as u64)),
+                        )
+                        .unwrap();
+                        at += round.committed;
+                        let kept = round.caught.unwrap().remove(&1).unwrap();
+                        rows.push(kept.narrow(1, 0, round.committed).unwrap());
+                        words.extend(&round.produced);
+                        rounds.push((round.proposed, round.accepted));
+                    }
+                    let rows = candle_core::Tensor::cat(&rows, 1).unwrap();
+                    (words, rounds, rows)
+                };
+            // One guess a round, nearly always wrong: a check, so a sampled word is drawn by the
+            // noise the trees' words are.
+            let (alone, _, rows_alone) = reply("alone", &mut |_| (vec![5], Vec::new()));
+            // Two words wrong, then the reply's next three, a wrong word beside the second.
+            let (words, rounds, rows) = reply("guessed", &mut |n| {
+                let next = |i: usize| alone.get(n + i).copied().unwrap_or(0);
+                let wrong = |i: usize| (next(i) + 1) % 256;
+                (
+                    vec![wrong(0), next(0), 77, wrong(1), next(1), next(2)],
+                    vec![None, None, Some(0), Some(1), Some(1), Some(4)],
+                )
+            });
+            let n = alone.len().min(words.len());
+            assert_eq!(words[..n], alone[..n]);
+            // Each round kept its three words: proposed and kept alike, none refused, but at
+            // the end of the words known.
+            assert_eq!(
+                rounds[..5],
+                [(3, 3); 5],
+                "temperature {}",
+                sampling.temperature
+            );
+            let n = rows.dim(1).unwrap().min(rows_alone.dim(1).unwrap());
+            let gap = (rows.narrow(1, 0, n).unwrap() - rows_alone.narrow(1, 0, n).unwrap())
+                .and_then(|d| d.abs()?.max_all()?.to_scalar::<f32>())
+                .unwrap();
+            assert!(gap < 1e-4, "the rows kept are not the reply's: {gap}");
+        }
     }
 }
 

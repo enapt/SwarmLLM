@@ -5779,6 +5779,40 @@ impl SsmState {
             || self.kept.as_ref().is_some_and(|(at, _)| *at == positions)
     }
 
+    /// Whether [`Self::keep_the_path`] would succeed.
+    pub(crate) fn can_keep(&self, at: usize, path: &[usize]) -> bool {
+        self.flow.is_none()
+            && self.previous_at == Some(at)
+            && self.previous.is_some()
+            && self.rows.is_some()
+            && !path.is_empty()
+            && path.iter().all(|&row| row < self.rows_held)
+    }
+
+    /// After a step that read a tree of guesses from position `at`: the state after the rows of
+    /// `path`, the way down the tree the reply took, each read after the one before it. They are
+    /// the reply's next positions ([`crate::inference::split::KvCacheStore::keep_the_path`]).
+    /// As [`Self::rewind_to`] does for a step's first rows, from the same kept inputs.
+    pub(crate) fn keep_the_path(&mut self, at: usize, path: &[usize]) -> CandleResult<()> {
+        let (true, Some(read), Some(kept)) = (self.can_keep(at, path), &self.previous, &self.rows)
+        else {
+            candle_core::bail!("the last step did not keep the rows {path:?} from {at}")
+        };
+        let in_place = !self.current.recurrent_state.device().is_cpu();
+        let rows = qwen35::rows_picked(kept, path)?;
+        let into = in_place.then_some(&self.current);
+        self.current = qwen35::replay_rows(read, &rows, path.len(), into)?;
+        self.at = at + path.len();
+        self.branched = false;
+        self.kept.take_if(|(kept_at, _)| *kept_at > at);
+        // A rewind further back replays the step's first rows, which are the reply's only as far
+        // as the path ran along them.
+        self.rows_held = (path.iter().enumerate())
+            .take_while(|&(i, &row)| i == row)
+            .count();
+        Ok(())
+    }
+
     /// The rows a rewind to `positions` replays: inside the last step (after
     /// its start, before where the state is now) and within the rows it kept.
     fn rows_to_replay(&self, positions: usize) -> Option<usize> {
@@ -6823,6 +6857,12 @@ pub(crate) fn stage_tree_forward(
         tree_rope_rows(rows, cos, sin)?;
     }
     Ok(true)
+}
+
+/// [`stage_tree_forward`]'s part for a model with recurrent layers and a tree that does not flow:
+/// what each of them reads of the tree's shape ([`qwen35::stage_a_check`]).
+pub(crate) fn stage_a_tree_check(rows: usize, device: &Device) -> CandleResult<()> {
+    qwen35::stage_a_check(rows, device)
 }
 
 /// Is this thread inside a tree's forward that carries its visibility? Every

@@ -1600,6 +1600,154 @@ pub(crate) fn worth_checking(
     kept
 }
 
+/// A block drafter's guesses for one check on this computer, as a tree: the guesses, and the
+/// share of the likelihood the drafter gave each after the word before it, which the words the
+/// reply writes then judge ([`Self::teach`]).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct BlockTree {
+    pub(crate) guesses: GrownTree,
+    pub(crate) shares: Vec<f32>,
+}
+
+impl BlockTree {
+    /// Grown best first: of every word that could follow a row already in the tree, the one most
+    /// likely to be written, until there are `most`. `after(depth, word)` are the words that may
+    /// stand `depth` places after the first guess where `word` stands before them (`anchor`, the
+    /// reply's last word, before the first), each with its share; `chances` says how often such a
+    /// share held. Then the first `how_many` of them stay, by their chances in that order, and the
+    /// likeliest way down is laid out first, so the rows a check keeps are mostly in their place.
+    ///
+    /// Prior art: DDTree (arXiv 2604.12989) grows a block's tree so, from each place's own
+    /// shares; PrismML's llama.cpp (#540) from a DFlash 2 selector's, which know the word before.
+    /// Neither corrects a share by what the reply kept.
+    pub(crate) fn grown<E>(
+        anchor: u32,
+        most: usize,
+        chances: &crate::inference::guess_worth::TreeChances,
+        mut after: impl FnMut(usize, u32) -> Result<Vec<(u32, f32)>, E>,
+        how_many: impl FnOnce(&[f64]) -> usize,
+    ) -> Result<Self, E> {
+        struct Row {
+            word: u32,
+            parent: Option<u16>,
+            depth: usize,
+            share: f32,
+            chance: f64,
+        }
+        let most = most.min(MAX_TREE_ROWS);
+        let mut rows: Vec<Row> = Vec::with_capacity(most);
+        let mut offered: Vec<Row> = Vec::new();
+        let mut offer = |offered: &mut Vec<Row>, parent: Option<(usize, &Row)>| -> Result<(), E> {
+            let (depth, word, reached) =
+                parent.map_or((0, anchor, 1.0), |(_, p)| (p.depth + 1, p.word, p.chance));
+            let parent = parent.map(|(at, _)| at as u16);
+            offered.extend(after(depth, word)?.into_iter().map(|(word, share)| Row {
+                word,
+                parent,
+                depth,
+                share,
+                chance: reached * chances.chance(depth, share),
+            }));
+            Ok(())
+        };
+        if most > 0 {
+            offer(&mut offered, None)?;
+        }
+        while rows.len() < most {
+            // The first of equals: the order the words came in.
+            let best = (offered.iter().enumerate())
+                .filter(|(_, row)| row.chance > 0.0)
+                .reduce(|a, b| if b.1.chance > a.1.chance { b } else { a })
+                .map(|(i, _)| i);
+            let Some(best) = best else { break };
+            rows.push(offered.swap_remove(best));
+            if rows.len() < most {
+                let at = rows.len() - 1;
+                offer(&mut offered, Some((at, &rows[at])))?;
+            }
+        }
+        let worth: Vec<f64> = rows.iter().map(|row| row.chance).collect();
+        rows.truncate(how_many(&worth));
+        let Ok(tree) = DraftTree::new(1, rows.iter().map(|row| row.parent).collect()) else {
+            return Ok(Self::default());
+        };
+        let chance: Vec<f32> = rows.iter().map(|row| row.chance as f32).collect();
+        let order = trunk_first(&tree, &chance);
+        let values: Vec<(u32, f32, f32)> = (rows.iter())
+            .map(|row| (row.word, row.chance.ln() as f32, row.share))
+            .collect();
+        let Ok((laid, values)) = reorder(&tree, &values, &order) else {
+            return Ok(Self::default());
+        };
+        Ok(Self {
+            guesses: GrownTree {
+                parents: laid.parents,
+                tokens: values.iter().map(|v| v.0).collect(),
+                path_logp: values.iter().map(|v| v.1).collect(),
+            },
+            shares: values.iter().map(|v| v.2).collect(),
+        })
+    }
+
+    /// Each guess follows the one before it: an ordinary check reads them.
+    pub(crate) fn is_one_line(&self) -> bool {
+        (self.guesses.parents.iter().enumerate())
+            .all(|(row, parent)| parent.map(usize::from) == row.checked_sub(1))
+    }
+
+    /// The rows of a check that reads the reply's last word at position `at` and these guesses
+    /// after it.
+    pub(crate) fn rows_of_a_check(&self, at: usize) -> Result<DraftTree, String> {
+        let after_the_word = |p: &Option<u16>| Some(p.map_or(0, |p| p + 1));
+        let guesses = self.guesses.parents.iter().map(after_the_word);
+        DraftTree::new(at, std::iter::once(None).chain(guesses).collect())
+    }
+
+    /// [`Self::teach`], by the `words` the reply went on with: for a tree whose check another
+    /// computer chose the rows of. Of the words after the last guess that was right nothing is
+    /// known; nor where the words end.
+    pub(crate) fn taught_by(
+        &self,
+        words: &[u32],
+        chances: &mut crate::inference::guess_worth::TreeChances,
+    ) {
+        let mut before: Option<u16> = None;
+        for (depth, &word) in words.iter().enumerate() {
+            let mut right = None;
+            let after = (self.guesses.parents.iter().enumerate()).filter(|g| *g.1 == before);
+            for (guess, _) in after {
+                let kept = self.guesses.tokens[guess] == word;
+                chances.judged(depth, self.shares[guess], kept);
+                right = right.or(kept.then_some(guess as u16));
+            }
+            if right.is_none() {
+                return;
+            }
+            before = right;
+        }
+    }
+
+    /// The check kept the rows of `path` (its first, the reply's last word, included) and the
+    /// next word was none of the guesses after the last of them: every guess that stood after a
+    /// kept row was right or wrong.
+    pub(crate) fn teach(
+        &self,
+        path: &[usize],
+        chances: &mut crate::inference::guess_worth::TreeChances,
+    ) {
+        for (depth, &row) in path.iter().enumerate() {
+            let parent = row.checked_sub(1).map(|guess| guess as u16);
+            for (guess, _) in (self.guesses.parents.iter().enumerate()).filter(|g| *g.1 == parent) {
+                chances.judged(
+                    depth,
+                    self.shares[guess],
+                    path.get(depth + 1) == Some(&(guess + 1)),
+                );
+            }
+        }
+    }
+}
+
 /// The `most` likeliest of a tree's guesses, likeliest first and a parent
 /// before its children: any first `n` of them are a tree.
 pub(crate) fn likeliest(path_logp: &[f32], most: usize) -> Vec<usize> {
@@ -2357,6 +2505,98 @@ mod tests {
             parents: vec![None, Some(0), Some(1), None, Some(0), Some(4), Some(3)],
             path_logp: vec![-0.1, -0.3, -0.5, -2.0, -1.5, -1.6, -2.2],
         }
+    }
+
+    /// After 7 the drafter gives 1 (0.6) and 2 (0.4); after 1, 3 or 4; after 2, 5 nearly surely.
+    fn pairs(depth: usize, before: u32) -> Result<Vec<(u32, f32)>, String> {
+        Ok(match (depth, before) {
+            (0, 7) => vec![(1, 0.6), (2, 0.4)],
+            (1, 1) => vec![(3, 0.5), (4, 0.3)],
+            (1, 2) => vec![(5, 0.95), (3, 0.05)],
+            (2, 5) => vec![(6, 0.9)],
+            (d, _) if d < 3 => vec![(9, 0.1)],
+            _ => Vec::new(),
+        })
+    }
+
+    /// A word is scored after the word that stands before it in the TREE, the likeliest words
+    /// of the whole tree are taken, and the way down by each place's likeliest lies first.
+    #[test]
+    fn a_block_tree_takes_the_likeliest_words_whatever_branch_they_are_on() {
+        let even = crate::inference::guess_worth::TreeChances::default();
+        let tree = BlockTree::grown(7, 5, &even, pairs, |worth| {
+            // The likeliest first: 0.6, 0.4, 0.38 (after 2), 0.342 (after that), 0.3 (after 1).
+            let near = [0.6, 0.4, 0.38, 0.342, 0.3];
+            assert!(worth.iter().zip(near).all(|(a, b)| (a - b).abs() < 1e-6));
+            worth.len()
+        })
+        .unwrap();
+        // The likeliest word at each place first, then the branches beside it.
+        assert_eq!(tree.guesses.tokens, [1, 3, 2, 5, 6]);
+        assert_eq!(
+            tree.guesses.parents,
+            [None, Some(0), None, Some(2), Some(3)]
+        );
+        assert_eq!(tree.shares, [0.6, 0.5, 0.4, 0.95, 0.9]);
+        assert!(!tree.is_one_line());
+        let rows = tree.rows_of_a_check(10).unwrap();
+        assert_eq!(
+            rows.parents,
+            [None, Some(0), Some(1), Some(0), Some(3), Some(4)]
+        );
+        // Fewer asked for: the likeliest of those, still a tree.
+        let two = BlockTree::grown(7, 5, &even, pairs, |_| 2).unwrap();
+        assert_eq!(two.guesses.parents, [None, None]);
+        let none = BlockTree::grown(7, 0, &even, pairs, |w| w.len()).unwrap();
+        assert!(none.guesses.tokens.is_empty() && none.is_one_line());
+        assert!(
+            BlockTree::grown(7, 5, &even, |_, _| Err::<Vec<_>, _>("gone"), |w| w.len()).is_err()
+        );
+    }
+
+    /// Every guess that stood after a word the reply kept was right or wrong; one after a word
+    /// it did not keep says nothing.
+    #[test]
+    fn a_block_tree_is_judged_along_the_words_the_reply_kept() {
+        let mut chances = crate::inference::guess_worth::TreeChances::default();
+        let tree = BlockTree::grown(7, 5, &chances, pairs, |w| w.len()).unwrap();
+        // The reply wrote 2, 5, then something else: rows 3 and 4 of the check.
+        for _ in 0..30 {
+            tree.teach(&[0, 3, 4], &mut chances);
+        }
+        assert!(chances.chance(0, 0.4) > 0.6, "2 was right");
+        assert!(chances.chance(0, 0.6) < 0.2, "1 was not");
+        // 5 was right after 2 and 6 was not after 5: as sure as each other, one class.
+        let (five, six) = (chances.chance(1, 0.95), chances.chance(2, 0.9));
+        assert!((0.4..0.6).contains(&five) && (0.4..0.6).contains(&six));
+        // 3 stood after 1, which the reply never wrote.
+        assert!((chances.chance(1, 0.5) - 0.5).abs() < 1e-6);
+    }
+
+    /// What a split's end learns of its tree from the words it answers next is what a check
+    /// that kept those rows would have taught, up to where the words end.
+    #[test]
+    fn a_block_tree_is_taught_by_the_words_alone() {
+        use crate::inference::guess_worth::TreeChances;
+        let tree = BlockTree {
+            guesses: GrownTree {
+                tokens: vec![1, 3, 2, 5],
+                parents: vec![None, Some(0), None, Some(2)],
+                path_logp: vec![0.0; 4],
+            },
+            shares: vec![0.6, 0.5, 0.35, 0.95],
+        };
+        // 2, then a word that was not guessed after it.
+        let (mut by_words, mut by_rows) = (TreeChances::default(), TreeChances::default());
+        tree.taught_by(&[2, 9, 5], &mut by_words);
+        tree.teach(&[0, 3], &mut by_rows);
+        assert_eq!(by_words.to_string(), by_rows.to_string());
+        assert!(by_words.chance(0, 0.6) < 0.55, "1 was wrong");
+        assert!(by_words.chance(1, 0.95) < 0.8, "and 5 after 2");
+        // The words end with a right guess: what stood after it is not judged.
+        let mut short = TreeChances::default();
+        tree.taught_by(&[2], &mut short);
+        assert!((short.chance(1, 0.95) - 0.95).abs() < 1e-6);
     }
 
     /// The tree a check that kept `kept` and sampled `next` sends at once is

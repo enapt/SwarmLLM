@@ -2207,40 +2207,22 @@ Linux, and does its driver take file pages at all (a tester's 12 GB card)? Refus
 
 **Keep:** without `READ_ONLY` the driver refuses (`OUT_OF_MEMORY`); a private writable mapping is copied page by page (2.1 s).
 
-#### #629 — A sampled reply checks one guess a place, where a check of several costs the same
-`P4` · perf-local, model-independent · **OPEN, demoted 2026-12-19 (premise checked)** — 2026-12-19 · related: #628 (coupled noise), #134 (draft trees)
+#### #629 — A reply guessed by a guess head, a small model or the conversation's own words checks one guess a place
+`P4` · perf-local, model-independent · **PARTIAL — a block drafter's guesses are a tree since 2027-01-02** — 2026-12-19 · related: #628 (coupled noise), #134 (draft trees)
 
-**Premise checked 2026-12-19, before building — worth ~3-5% at best, so P4.** (1) The rows are not free where the entry
-says: its own figures read 133 ms at two rows and 155 at three, ~22 ms (~16%) a row on the 14B card+processor split.
-(2) Published multi-draft results at T=1 put a SECOND candidate at one place at +0.10-0.17 absolute acceptance where
-one is kept 0.42-0.51 (SpecHub, arXiv 2411.05289, Llama-2-7B, its Table: RRS 0.102/0.091, SpecHub 0.166); a third adds
-~0.1 block efficiency on ~2.5 (Khisti et al., arXiv 2410.18234; GLS, arXiv 2506.05632, extends #628's coupling to K
-drafts, reported at K=8 only). That is at or below a second CHAINED guess's value (α² = 0.22 at α 0.47), so at a fixed
-row count a star buys ~+0.05 words a round on the 14B, and on a card where rows are near free ~+0.1-0.15 on ~2.5-3
-(~4%), against the plumbing below (a re-read of an off-trunk winner in the next round, as `TreeRounds::reread` does for
-a split; tree shapes on the card's captured checks). Measure before building: have the guessers name their 2nd/3rd
-coupled candidate at the first place (`gumbel_argmax`'s top-n) and count where the check's draw fell, on the 7B card +
-0.5B sibling at T=1; build only if the 2nd catches > 0.2 of rounds.
+**Now:** one computer checks a TREE of a block drafter's guesses, on a card and on a processor (`draft_tree::BlockTree::grown`,
+`docs/invariants/inference.md` § "On one computer a block drafter's guesses are a tree"). Ternary Bonsai 2 9B on the 3070 against one line of the
+same guesses: +4 to +30% greedy, +18 to +36% at temperature 0.7. The 2026-12-19 premise check had put it at 3-5%: it priced a second candidate at
+ONE place, for a chain; a block names fifteen places at no extra draft, so a tree spends rows wherever they are likeliest to be kept.
 
-At temperature 1.0 a guesser close to the model is kept 0.47-0.69 of the time even with the shared noise of #628
-(Qwen2.5-14B split card/processor: 0.47; Qwen2.5-Coder-7B with its 0.5B sibling: 0.69). Where the step is bound by
-reading weights from system memory, extra rows are nearly free: the 14B's check (28 layers on an 8 GB card, 20 on
-the processor) took 133 ms at two rows and 155 at three against a 104-137 ms step (`out/cp14_1218_2100`). So a
-check could hold several candidates for the next place for about the price of one.
+**Next:** the other guessers check lines. A guess head would have to guess once a branch (each guess is a forward: 1.5 ms on the 27B), so it can
+offer siblings of the words it is unsure of and nothing below them; count how often its second word is the one kept before building. A small model
+(`sibling_drafter`) already grows trees for a split.
 
-The candidates: with the shared noise a guesser's draw is the argmax of its score plus the noise, so its top few
-by that same sum are the likeliest to be the model's own draw at that place. Check a star (the top k at the first
-place) or a small tree. The model's draw at each place stays its own exact sample (the noise is keyed by place, not
-branch), so the reply's chances do not change. The local loop checks chains only (`LocalSpec`); a split already
-checks trees (`SplitModel::with_draft_tree`, `draft_tree_after`). Building it locally needs a tree check and keeping
-only the taken branch's cache rows.
-
-Expected: on the 14B, the first place's kept share rising from 0.47 toward 0.65 is ~10-15% more words a round. That
-is modest, but the same lever reaches every DDR-bound check: processor nodes, the Mac, hybrids. Not measured.
-Prior art: SpecTr (arXiv 2310.15141, optimal transport over k drafts, verified with a residual distribution);
-the Gumbel-max coupling #628 uses (Daliri et al., arXiv 2408.07978, one draft); SpecInfer's and Sequoia's token
-trees; EAGLE-2's dynamic trees. Ours needs no residual distribution: every check draws with the shared noise, and a
-branch is kept where it equals that draw.
+**Keep:** growing a tree for the words the reply's shared noise will draw gains nothing (measured 2026-12-19 and 2027-01-02). Published second
+candidates at one place: +0.10-0.17 acceptance at 0.42-0.51 (SpecHub, arXiv 2411.05289; GLS, arXiv 2506.05632; Khisti et al., arXiv 2410.18234).
+Prior art: SpecTr (arXiv 2310.15141), SpecInfer's and Sequoia's token trees, EAGLE-2's dynamic trees. Ours needs no residual distribution: every
+check draws with the shared noise, and a branch is kept where it equals that draw.
 
 #### #609 — A processor's prompt at an agent's depth is a third to two thirds attention, and its kernel leaves half a core idle
 `P2` · perf-local · **OPEN (six-row tiles shipped in v0.3.347: an 8K prompt +4%; levers left below)** — 2026-12-15 · related: #606, #179, #546
@@ -3323,8 +3305,7 @@ wakes no expert on a processor, which is what made gpt-oss no faster on 8 GB.
   uses `SWARMLLM_FLOW_COPY_STORE=0`.
 - Left in stage 3: summed row per segment (3b), hot-rows head beside the first segment (3c), share the borrowed head
   in an A->B->A split, head charged to the planner's budget, drafting on the fastest computer, DSD/flow paths.
-- Dropped: a card chain check carrying 16 rows in one graph (no gain past 8 rows; MMQ jump, widths 9-16 cost 31-59 ms
-  vs 22-27); stage 5 EAGLE-3 (does not move the 70B, bound by processor layers); a whole processor model with its own
+- Dropped: stage 5 EAGLE-3 (does not move the 70B, bound by processor layers); a whole processor model with its own
   guess head attaches no drafter.
 - Not pinned: Qwen3.5-27B's Q8_0 drafter is 2.27 GB, over `MOST_DRAFTER_BYTES` (2 GiB). A 9B on a nearly full card
   lost layers to other programs, never to the drafter (it loads after the layers).
@@ -4065,7 +4046,8 @@ llama.cpp. Granite 4.2 runs; Qwen3-VL and Qwen2.5-VL run text only. `qwen3next` 
 `glm4moe` (GLM-4.5-Air) have loaders but are refused until a real file's reply is checked against llama.cpp.
 `qwen4exp` (Qwen4, Qwen3.8-Flash-Next) is #788; `glm5-next` is held (no reference to port). `spark2_5` is a family, not a
 mapping. **Muse Glimmer 30B** (`muse-glimmer`) runs since 2026-12-27, its replies llama.cpp's on the real file (`docs/invariants/inference.md` § "Muse Glimmer"). **Inkling 2 Mini** (`inkling2`) runs since 2027-01-01, whole on one computer: llama.cpp's words on the real
-file and 19 tok/s on an 8 GB card where llama.cpp writes 15-17 (same document § "Inkling 2"). A split of it waits for its residual streams to cross. Other families much downloaded in December 2026 and
+file and 19 tok/s on an 8 GB card where llama.cpp writes 15-17 (same document § "Inkling 2"). A split of it waits for its residual streams to cross. **LFM2 / LFM2.5** (`lfm2`, `lfm2moe`) run since 2027-01-02, checked on the real
+1.2B and 24B-A2B (same document § "LFM2"). Other families much downloaded in December 2026 and
 unknown here: DeepSeek-V4.1-Flash, NemoChonk.
 
 **Next:** One REAL qwen3next file's reply against llama.cpp (bartowski Q2_K 28.2 GB or larger, on two cards or swarm

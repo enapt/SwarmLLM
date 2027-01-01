@@ -38,6 +38,7 @@ fn build_fused_decode_ptx() {
         "inkling.cu",
         "tree_rank.cu",
         "clock_hold.cu",
+        "block_conv.cu",
     ];
 
     for k in KERNELS {

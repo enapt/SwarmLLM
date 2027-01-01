@@ -8857,7 +8857,9 @@ impl ModelProcessPool {
         // model's drafter reads its own head, so it borrows none.
         if layers.drafter == 0 && whole && layers.banks.iter().any(Option::is_some) {
             layers.drafter = crate::inference::split::block_drafter_charged_beside_a_first_segment(
-                &model_dir, 0,
+                &model_dir,
+                0,
+                self.card_in_play(),
             )
             .unwrap_or(0);
         }

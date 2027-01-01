@@ -9,6 +9,9 @@
 //! 21% of the card's time in a 0.5B drafter's three-level call (nsys,
 //! 2026-10-22). The kernel reads each row once with up to 64 blocks.
 //!
+//! A DFlash 2 drafter's selector asks for 16 a row: past eight the second pair
+//! below answers ([`top_k_on_the_card`], up to 64), never the composition.
+//!
 //! NOT bit-identical to the composition (the log-sum-exp sums in another
 //! order; a tie goes to the smaller id, as the host's ranking breaks it). The
 //! ranking decides only what is guessed, never the reply. A/B
@@ -51,8 +54,8 @@ fn fused() -> bool {
 
 /// What the card made of a level's rows.
 pub(crate) enum CardRanking {
-    /// The kernel does not take these logits — not on a card, more followers
-    /// asked than it keeps, a vocabulary too wide for exact float ids, or
+    /// The kernels do not take these logits — not on a card, more followers
+    /// asked than either keeps, a vocabulary too wide for exact float ids, or
     /// switched off. The caller composes.
     NotTaken,
     /// A row held a NaN or +inf, or nothing finite: the host ranks the level,
@@ -64,14 +67,28 @@ pub(crate) enum CardRanking {
 }
 
 /// Each row of `logits` (`[rows, vocab]`) ranked at `temperature` (1 for a
-/// greedy request): its `k` likeliest followers, `k <= MOST_FOLLOWERS`.
+/// greedy request): its `k` likeliest followers, `k <= MOST_CANDIDATES`.
 pub(crate) fn ranked_on_the_card(
     logits: &Tensor,
     temperature: f32,
     k: usize,
 ) -> Result<CardRanking> {
-    if !fused() || !matches!(logits.device(), Device::Cuda(_)) || k > MOST_FOLLOWERS {
+    if !fused() || !matches!(logits.device(), Device::Cuda(_)) {
         return Ok(CardRanking::NotTaken);
+    }
+    // More followers than this pair keeps, a DFlash 2 selector's 16: the pair that ranks a
+    // sampled reply's rows keeps up to 64, in two launches too. Composed, each of the 16 was
+    // an argmax over every score, a read and a write: most of a draft's time.
+    if k > MOST_FOLLOWERS {
+        return Ok(match top_k_on_the_card(logits, temperature, k)? {
+            CardTopK::NotTaken => CardRanking::NotTaken,
+            CardTopK::NotFinite => CardRanking::NotFinite,
+            CardTopK::Rows(rows) => CardRanking::Ranked(
+                rows.iter()
+                    .map(|row| row.iter().map(|c| (c.token, c.logp)).collect())
+                    .collect(),
+            ),
+        });
     }
     let Ok((rows, vocab)) = logits.dims2() else {
         return Ok(CardRanking::NotTaken);

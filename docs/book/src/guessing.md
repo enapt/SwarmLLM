@@ -156,7 +156,10 @@ Some newer models come with their own guessers:
   kept, it waits while the connection is metered, it never takes the disk's
   last 10%, and it is deleted with the model. A computer that runs models only
   on its processor does not fetch it for a model with a guess head: the head
-  is faster there.
+  is faster there. On a graphics card it guesses a **tree**: where two words are
+  both likely, both are guessed, with what would follow each, and the model
+  checks all of them in one pass. How sure the drafter has to be is learned
+  from what the reply kept.
 - **Where a split ends**, a block drafter sits on the computer that
   finishes each word. It reads the
   layers that run there, and its guesses travel back with the answer, so they
@@ -242,7 +245,10 @@ guess head beside a split), `SWARMLLM_SPLIT_HEAD_AHEAD=0` (no guessing the next
 round during a check), `SWARMLLM_MOST_COPIES=4` (at most four words copied from
 the conversation a check), `SWARMLLM_SPLIT_COUPLING=0` (a split's guess head always
 guesses the likeliest word), `SWARMLLM_BLOCK_DRAFTER=0` (no block drafter),
-`SWARMLLM_GEMMA_HELPER=0` (no Gemma 4 helper), `SWARMLLM_LEARNED_PAIRS=0` (no
+`SWARMLLM_LOCAL_TREES=0` (its guesses on one computer are checked as one line, not
+as a tree), `SWARMLLM_BLOCK_KERNELS=0` (the drafter runs without its own graphics card code),
+`SWARMLLM_END_TREE=marginals` (where a split ends, the drafter's own odds are not
+corrected), `SWARMLLM_GEMMA_HELPER=0` (no Gemma 4 helper), `SWARMLLM_LEARNED_PAIRS=0` (no
 guessing from what the reply has shown), `SWARMLLM_FAR_GUESSES=0` (no guesses from
 the computer that finishes each word),
 `SWARMLLM_FAR_GUESSES_WEIGHED=0` (always ask that computer for the full number of

@@ -116,6 +116,15 @@ impl HowOften {
         seen.judged = seen.judged * Self::KEEP + 1.0;
     }
 
+    /// A run ended at its first guess: what was seen of the later ones fades, or a stretch of
+    /// misses would keep them from being tried again for the rest of the reply.
+    fn no_later_guess(&mut self) {
+        for seen in &mut self.seen[1] {
+            seen.right *= Self::KEEP;
+            seen.judged *= Self::KEEP;
+        }
+    }
+
     /// What a guess at `place`, not made yet, is worth on average above `cost` words where it
     /// is checked only if it is worth more, `reach` being the chance that the ones before it
     /// are right: over how sure the head has been of late.
@@ -168,6 +177,9 @@ impl Made {
     pub(crate) fn note(&mut self, at: usize, guesses: Vec<(u32, f32)>, learned: &mut HowOften) {
         for (place, &(_, sure)) in guesses.iter().enumerate() {
             learned.made(place, sure);
+        }
+        if guesses.len() == 1 {
+            learned.no_later_guess();
         }
         self.last = Some((at, guesses));
     }
@@ -248,6 +260,103 @@ impl Worth {
     }
 }
 
+/// How often a block drafter's guesses were right, by the share of the likelihood the drafter
+/// gave them: what its tree is grown by. The share keeps its say between two guesses of one
+/// class, so a word it put first is still tried before the one it put second.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TreeChances {
+    /// Of each place in the block and share: guesses right, and how many the shares promised.
+    seen: [[Promised; SHARES.len() + 1]; 3],
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct Promised {
+    right: f64,
+    promised: f64,
+}
+
+/// Where one class of shares ends and the next begins.
+const SHARES: [f32; 6] = [0.03, 0.1, 0.3, 0.6, 0.85, 0.97];
+
+impl TreeChances {
+    /// The drafter's word for itself counts as this many right guesses.
+    const ITS_WORD: f64 = 3.0;
+    /// What a guess leaves of those before it.
+    const KEEP: f64 = 0.99;
+
+    /// The first guess, which follows a known word, the next few, and the far end of a block.
+    fn class(depth: usize, share: f32) -> (usize, usize) {
+        let place = match depth {
+            0 => 0,
+            1..=4 => 1,
+            _ => 2,
+        };
+        (place, SHARES.iter().filter(|&&edge| share >= edge).count())
+    }
+
+    /// The chance that a guess `depth` words after the first is right, where those before it are.
+    pub(crate) fn chance(&self, depth: usize, share: f32) -> f64 {
+        let (place, class) = Self::class(depth, share);
+        let seen = self.seen[place][class];
+        let held = (Self::ITS_WORD + seen.right) / (Self::ITS_WORD + seen.promised);
+        (f64::from(share) * held).clamp(0.0, 0.999)
+    }
+
+    /// The word at such a guess's place is known, those before it having been right.
+    pub(crate) fn judged(&mut self, depth: usize, share: f32, right: bool) {
+        let (place, class) = Self::class(depth, share);
+        let seen = &mut self.seen[place][class];
+        seen.right = seen.right * Self::KEEP + f64::from(u8::from(right));
+        seen.promised = seen.promised * Self::KEEP + f64::from(share);
+    }
+
+    /// These, as the next reply starts from them: half their weight.
+    pub(crate) fn for_the_next_reply(&self) -> Self {
+        let mut next = self.clone();
+        for seen in next.seen.iter_mut().flatten() {
+            seen.right *= 0.5;
+            seen.promised *= 0.5;
+        }
+        next
+    }
+}
+
+/// For a reply's closing line: of each class of shares, guesses right of those promised.
+impl std::fmt::Display for TreeChances {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (place, classes) in ["first", "next", "far"].iter().zip(&self.seen) {
+            write!(f, "{place}[")?;
+            for seen in classes {
+                write!(f, " {:.0}/{:.0}", seen.right, seen.promised)?;
+            }
+            write!(f, " ]")?;
+        }
+        Ok(())
+    }
+}
+
+/// What reading a tree of each size costs beside a plain step, in words at the reply's pace.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TreePrice {
+    /// Guesses, and the words their rows cost; none while no check has been timed.
+    pub(crate) sizes: Vec<(usize, f64)>,
+}
+
+impl TreePrice {
+    /// How many of a tree's guesses are worth their rows, `chances` being each one's chance of
+    /// being kept, the likeliest first. One of the sizes: each is a shape of its own on a card.
+    /// The guesses are made by then, so the smallest is checked where none pays.
+    pub(crate) fn how_many(&self, chances: &[f64]) -> usize {
+        let gain = |&(n, cost): &(usize, f64)| {
+            let n = n.min(chances.len());
+            (n, chances[..n].iter().sum::<f64>() - cost)
+        };
+        (self.sizes.iter().map(gain))
+            .reduce(|best, size| if size.1 > best.1 { size } else { best })
+            .map_or(chances.len(), |(n, _)| n)
+    }
+}
+
 /// What a reply has written and how long it took, its last few dozen rounds: the pace a row of
 /// a check must beat ([`Worth::pace`]). Longer than a guesser's own record
 /// (`dsd_controller::Delivered`), which a few lucky rounds lift by a tenth.
@@ -298,6 +407,44 @@ mod tests {
         assert_eq!(how_sure(&[], f32::NEG_INFINITY), 0.0);
     }
 
+    /// A share the drafter gives too freely is believed less, and its order is kept.
+    #[test]
+    fn a_trees_chances_follow_what_the_reply_kept() {
+        let mut chances = TreeChances::default();
+        assert!((chances.chance(0, 0.9) - 0.9).abs() < 1e-6);
+        for i in 0..60 {
+            chances.judged(0, 0.9, i % 2 == 0);
+        }
+        let after = chances.chance(0, 0.9);
+        assert!((0.48..0.58).contains(&after), "{after}");
+        assert!(chances.chance(0, 0.94) > after);
+        // Another place in the block, and another share, are their own.
+        assert!((chances.chance(2, 0.9) - 0.9).abs() < 1e-6);
+        assert!((chances.chance(0, 0.2) - 0.2).abs() < 1e-6);
+        // Never more than sure, however many were right.
+        for _ in 0..200 {
+            chances.judged(0, 0.5, true);
+        }
+        assert!(chances.chance(0, 0.59) <= 0.999);
+    }
+
+    #[test]
+    fn a_tree_is_as_large_as_its_rows_pay() {
+        let price = TreePrice {
+            sizes: vec![(3, 0.2), (7, 0.5), (15, 1.2)],
+        };
+        // Sure of a long run: all of it. Sure of three words: three.
+        assert_eq!(price.how_many(&[0.9; 15]), 15);
+        let mut short = vec![0.9, 0.8, 0.7];
+        short.extend([0.01; 12]);
+        assert_eq!(price.how_many(&short), 3);
+        // Fewer guesses than a size: those there are.
+        assert_eq!(price.how_many(&[0.9; 5]), 5);
+        // Nothing timed yet: every guess, whose check then says what it costs.
+        assert_eq!(TreePrice::default().how_many(&[0.1; 15]), 15);
+        assert_eq!(price.how_many(&[]), 0);
+    }
+
     /// The 27B's own costs (2027-01-02): a step 26 ms, each row of a check ~5 more.
     fn on_a_card() -> Worth {
         Worth {
@@ -306,6 +453,35 @@ mod tests {
             pace: 1.0 / 26.0,
             learned: HowOften::default(),
         }
+    }
+
+    /// A stretch of prose in which every second guess was wrong: one guess a round for a
+    /// while, and a second one again before the reply is over.
+    #[test]
+    fn the_second_guess_is_tried_again_after_a_stretch_of_misses() {
+        let mut worth = on_a_card();
+        let mut made = Made::default();
+        let round = |worth: &mut Worth, made: &mut Made, at: usize, second_is_right: bool| {
+            let mut guesses = vec![(7, 0.95)];
+            if worth.another(&[0.95]) {
+                guesses.push((8, 0.95));
+            }
+            let later = guesses.len() > 1;
+            made.note(at, guesses, &mut worth.learned);
+            let words = [7, if second_is_right { 8 } else { 9 }];
+            made.judge(at + 1, words.into_iter(), &mut worth.learned);
+            later
+        };
+        let mut at = 0;
+        while round(&mut worth, &mut made, at, false) {
+            at += 1;
+            assert!(at < 200, "a second guess that is never right is still made");
+        }
+        let waited = (0..200).position(|i| round(&mut worth, &mut made, at + i, true));
+        assert!(waited.is_some(), "never tried again");
+        // Now it is right each time, and made more and more.
+        let of_late = (200..300).filter(|i| round(&mut worth, &mut made, at + i, true));
+        assert!(of_late.count() > 50);
     }
 
     #[test]

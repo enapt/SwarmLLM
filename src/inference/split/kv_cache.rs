@@ -206,6 +206,26 @@ impl SeqCache {
         self.current_seq_len = self.current_seq_len.min(len).max(self.start);
     }
 
+    /// Of the rows written from position `at` on, those of `path` (ascending) brought together
+    /// there, one after another, and the rest forgotten: [`KvCacheEntry::keep_the_path`].
+    fn bring_together(&mut self, at: usize, path: &[usize]) -> candle_core::Result<()> {
+        let Some(from) = at.checked_sub(self.start) else {
+            candle_core::bail!(
+                "a cache that starts at {} asked for rows from {at}",
+                self.start
+            )
+        };
+        if let Some(ad) = &self.all_data {
+            for (to, run) in runs_to_move(path) {
+                // The copy first: a row is never read where one was just written.
+                let rows = ad.narrow(self.dim, from + run.start, run.len())?;
+                ad.slice_set(&rows.force_contiguous()?, self.dim, from + to)?;
+            }
+        }
+        self.truncate(at + path.len());
+        Ok(())
+    }
+
     /// The idle compaction's one step (#367 (d), [`KvCacheStore::compact_card_caches`]):
     /// this buffer re-made in a fresh allocation — from whichever card pool the
     /// caller's scope names — its contents copied over and the old one let go.
@@ -358,6 +378,19 @@ impl SeqCache {
         };
         first + buffer - self.max_seq_len
     }
+}
+
+/// The rows of `path` (ascending) that are not where they belong, `path[i]` at `i`: runs of
+/// rows that follow one another, each with the place its first one goes to.
+fn runs_to_move(path: &[usize]) -> Vec<(usize, std::ops::Range<usize>)> {
+    let mut runs: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
+    for (to, &row) in path.iter().enumerate().filter(|&(to, &row)| to != row) {
+        match runs.last_mut() {
+            Some((_, run)) if run.end == row => run.end += 1,
+            _ => runs.push((to, row..row + 1)),
+        }
+    }
+    runs
 }
 
 /// How far a [`SeqCache`] buffer of `buffer` positions grows in one step
@@ -669,6 +702,12 @@ impl KvPair {
     pub(crate) fn truncate(&mut self, len: usize) {
         self.k.truncate(len);
         self.v.truncate(len);
+    }
+
+    /// See [`SeqCache::bring_together`].
+    fn bring_together(&mut self, at: usize, path: &[usize]) -> candle_core::Result<()> {
+        self.k.bring_together(at, path)?;
+        self.v.bring_together(at, path)
     }
 
     /// See [`SeqCache::slide_beyond`].
@@ -1214,6 +1253,16 @@ impl LayerKv {
             tracing::warn!("KV mirror catch-up failed, falling back to conversion: {e}");
             self.shadow = None;
         }
+    }
+
+    /// Of the rows written from position `at` on, those of `path` brought together there and the
+    /// rest forgotten ([`KvCacheEntry::keep_the_path`]). The mirror keeps what did not move and
+    /// takes the rest from here at the next append.
+    fn bring_together(&mut self, at: usize, path: &[usize]) -> candle_core::Result<()> {
+        if let Some(shadow) = self.shadow.as_mut() {
+            shadow.truncate(at + rows_in_their_place(path));
+        }
+        self.main.bring_together(at, path)
     }
 
     /// Reset both representations together.
@@ -2019,6 +2068,46 @@ impl KvCacheEntry {
         }
     }
 
+    /// After a check of a TREE of guesses that began at position `at`: of its rows, those of
+    /// `path` (ascending, the way down the tree the reply took) are the reply's next positions,
+    /// and the rest are forgotten. A path that is the check's first rows is an ordinary cut
+    /// ([`Self::truncate_to`]); off them, each attention layer's rows are copied together and
+    /// each recurrent layer replays the path's inputs.
+    ///
+    /// Prior art: Medusa's `KVCache.copy(indices, prev_length)` copies the accepted path's keys to
+    /// the front; PrismML's llama.cpp (#540) commits the accepted path of a tree over the same
+    /// recurrent layers from per-row inputs.
+    pub(crate) fn keep_the_path(
+        &mut self,
+        at: usize,
+        path: &[usize],
+    ) -> Result<(), crate::error::SwarmError> {
+        use crate::error::SwarmError;
+        if rows_in_their_place(path) == path.len() {
+            return self.truncate_to(at + path.len());
+        }
+        let ascending = path.windows(2).all(|w| w[0] < w[1]);
+        let last = path.last().copied().unwrap_or(0);
+        let attention = self.layers.iter().flatten();
+        let held = attention.clone().all(|kv| kv.current_seq_len() > at + last);
+        let reached = attention.clone().all(|kv| kv.can_truncate_to(at));
+        let recurrent = self.ssm_states.iter().flatten();
+        if !(ascending && held && reached && recurrent.clone().all(|s| s.can_keep(at, path))) {
+            return Err(SwarmError::Internal(format!(
+                "a check from position {at} does not hold the rows {path:?} of its tree"
+            )));
+        }
+        for s in self.ssm_states.iter_mut().flatten() {
+            s.keep_the_path(at, path)
+                .map_err(|e| SwarmError::Internal(format!("ssm path: {e}")))?;
+        }
+        for kv in self.layers.iter_mut().flatten() {
+            kv.bring_together(at, path)
+                .map_err(|e| SwarmError::Internal(format!("kv path: {e}")))?;
+        }
+        Ok(())
+    }
+
     /// The implementation this replaced, kept ONLY for A/B measurement.
     ///
     /// Snapshot the kept prefix (one copy), reset, re-append it (a second copy,
@@ -2060,6 +2149,13 @@ impl KvCacheEntry {
         }
         Ok(())
     }
+}
+
+/// How many of `path`'s rows are where they belong already, `path[i]` at `i`.
+fn rows_in_their_place(path: &[usize]) -> usize {
+    (path.iter().enumerate())
+        .take_while(|&(to, &row)| to == row)
+        .count()
 }
 
 /// How a KV cache is shortened on a rejected speculative draft.
@@ -2939,6 +3035,25 @@ impl KvCacheStore {
                 .and_then(|rows| rows.truncated_to(target_len));
         }
         Ok(())
+    }
+
+    /// [`KvCacheEntry::keep_the_path`] of this request's cache. Never where a tree flows through it,
+    /// whose rows here are not the requester's.
+    pub(crate) fn keep_the_path(
+        &self,
+        model_key: &str,
+        request_id: &str,
+        at: usize,
+        path: &[usize],
+    ) -> Result<(), crate::error::SwarmError> {
+        let key = Self::cache_key(model_key, request_id);
+        match self.caches.get_mut(key.as_str()) {
+            Some(entry) if entry.live_rows.is_some() => Err(crate::error::SwarmError::Internal(
+                "a tree flows through this cache: it keeps no path of a check".into(),
+            )),
+            Some(mut entry) => entry.keep_the_path(at, path),
+            None => Ok(()),
+        }
     }
 
     /// Let this request's cache be cut back to where it stands after any number

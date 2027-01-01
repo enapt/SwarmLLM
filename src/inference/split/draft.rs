@@ -2711,9 +2711,20 @@ mod tests {
         assert!(matches!(ranked(&inf, 0.0, 8), CardRanking::NotFinite));
         let empty = vec![vec![f32::NEG_INFINITY; 151_936]];
         assert!(matches!(ranked(&empty, 0.0, 8), CardRanking::NotFinite));
-        // More followers than the kernel keeps: composed instead.
+        // More followers than the first pair keeps, a DFlash 2 selector's 16: the second's.
+        let block = random(15, 248_320);
+        let CardRanking::Ranked(got) = ranked(&block, 1.0, 16) else {
+            panic!("a selector's candidates are ranked on the card");
+        };
+        for (row, got) in block.iter().zip(&got) {
+            let want = likeliest(row, 1.0, 16, None);
+            let words = |of: &[(u32, f32)]| of.iter().map(|&(t, _)| t).collect::<Vec<_>>();
+            assert_eq!(words(got), words(&want));
+            assert!(got.iter().zip(&want).all(|(a, b)| (a.1 - b.1).abs() < 1e-3));
+        }
+        // More than either keeps: composed instead.
         assert!(matches!(
-            ranked(&random(1, 500), 0.0, 9),
+            ranked(&random(1, 500), 0.0, 65),
             CardRanking::NotTaken
         ));
     }

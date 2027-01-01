@@ -308,6 +308,57 @@ fn a_kept_path_read_again_continues_as_if_read_alone() {
     assert_close(&last, &read_fresh(&mut model, &seq), "after the re-read");
 }
 
+/// A path kept where it lies, off the check's first rows, is brought together there, and the
+/// reply goes on from it as if it had read those words alone: nothing is read again. Each path
+/// of the tree, with layers that keep the f16 mirror's widths and with a sliding window.
+#[test]
+fn a_kept_path_is_brought_together_and_read_on_from() {
+    let (tokens, parents) = tree();
+    for windows in [[None; 3], [Some(6), None, Some(6)]] {
+        let mut model = in_windows(whole_model(), windows);
+        let key = model.kv_model_key().to_string();
+        for path in [
+            vec![0],
+            vec![0, 1],
+            vec![0, 2],
+            vec![0, 2, 4],
+            vec![0, 1, 3, 5],
+        ] {
+            let what = format!("windows {windows:?}, path {path:?}");
+            let kv = KvCacheStore::new(std::time::Duration::from_secs(60));
+            let prompt = model.tensor_from_ids(&PROMPT).unwrap();
+            model.forward(&prompt, 0, &kv, "p").unwrap();
+            let input = model.tensor_from_ids(&tokens).unwrap();
+            let t = DraftTree::new(PROMPT.len(), parents.clone()).unwrap();
+            model
+                .with_draft_tree(t, None, |m| {
+                    m.forward_verify_all_positions(&input, PROMPT.len(), &kv, "p")
+                })
+                .unwrap()
+                .unwrap();
+            // Rows nobody read, or not on the way down, are refused and change nothing.
+            assert!(kv.keep_the_path(&key, "p", PROMPT.len(), &[0, 9]).is_err());
+            assert!(kv
+                .keep_the_path(&key, "p", PROMPT.len(), &[0, 4, 2])
+                .is_err());
+            kv.keep_the_path(&key, "p", PROMPT.len(), &path).unwrap();
+            let at = PROMPT.len() + path.len();
+            assert_eq!(kv.request_positions(&key, "p"), at, "{what}");
+            let mut seq = PROMPT.to_vec();
+            seq.extend(path.iter().map(|&row| tokens[row]));
+            for next in [33, 8] {
+                let step = model.tensor_from_ids(&[next]).unwrap();
+                let out = model
+                    .forward_verify_all_positions(&step, seq.len(), &kv, "p")
+                    .unwrap();
+                seq.push(next);
+                let want = read_fresh(&mut model, &seq);
+                assert_close(&rows_of(&out)[0], &want, &what);
+            }
+        }
+    }
+}
+
 /// A level of a drafter's tree captured as a CUDA graph (#134) reads what the
 /// same level read op by op does — and WAS captured, the decode graph's own
 /// count says so: a conversation's first step and the first forward of a

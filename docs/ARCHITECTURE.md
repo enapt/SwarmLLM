@@ -46,7 +46,7 @@ swarmllm/
 │   │   ├── split/        (mod, model, loader, executor, draft (`draft_after`: a small model's guesses for a bigger one's request), kv_cache, kv_write (a step's K/V written into a cache of another dtype — the half cache, one launch on a card), kv_budget, entry, gguf_meta, shard_reader, rope, prefix_cache, hybrid (which layers of a segment go on the card — .145, #431), token_embedding, per_layer (Gemma 4 E2B/E4B's per-layer inputs, #115 (3c)), block_drafter (DFlash: a small model trained beside its target guesses a whole block in one forward, #428), mtp (the file's own next-token-prediction block as a guess head — Qwen 3.5/3.6/3.8, #425), stand_in (a stand-in for the run of layers a card's guess skips, fitted while the reply is written, #366), learned (a guesser fitted from the reply's own rows: which final state follows a word, #751), row_tree (a tree of guesses grown several rows a step), shared_kv_head (Gemma 4's own helper, reading the big model's cache, #745), view (a loaded model serves any run inside a range it holds from the same weights, #449), sibling_drafter (a small model of the same family held whole beside a whole model, guessing for it, #541), loader/ (mod, shards), tests/)
 │   │   │   └── tests/    (mod, common, core, drafting, gqa, gemma2, moe_mla, llama4_glm4, kv_refresh, per_layer_and_shared_kv, image_spans, draft_trees — a tree of guesses read in one forward, each row as its own path, views — a run served from a loaded range, #449)
 │   │   ├── chat_template/ (mod, fallbacks, tojson (the `transformers` signature, not minijinja's), tool_turns (how a template is shown a conversation's tool calls and answers, #283), vars (a caller's template variables — OpenAI's `chat_template_kwargs` and `reasoning_effort`, the Responses API's `reasoning.effort`, Anthropic's `thinking` — settled at the API door and rendered under the renderer's own names, #391), tests, fixtures/{llama3_official,qwen3_official,qwen3_gguf_shipped,qwen35_gguf_shipped,glm4_gguf_shipped,gemma4_gguf_shipped}.jinja — rendering is `minijinja` + `minijinja-contrib` pycompat, the engine HF's TGI and SGLang use; the hand-rolled parser/eval subset was retired 2026-09-10)
-│   │   └── layers/       (mod, qwen35, key_index — Qwen4's sparse index: which positions a long text's rows read, #788; moe_card — the card's grouped mixture-of-experts products and `kernel_type`, the one list of what its kernels read, #292; prompt_card_hold — how long a prompt's chunks stay narrow after one the card refused, #822; moe_bank — a layer's expert bank: every expert in pinned card-mapped RAM, the ones it used lately in slots on the card, #366 (5); bank_answers — the experts a bank misses multiplied by the processor inside the running step, their copies made beside it; answer_team — its threads, awake between two layers)
+│   │   └── layers/       (mod, qwen35, short_conv — LFM2's short convolution and the rows it keeps between forwards, #390; key_index — Qwen4's sparse index: which positions a long text's rows read, #788; moe_card — the card's grouped mixture-of-experts products and `kernel_type`, the one list of what its kernels read, #292; prompt_card_hold — how long a prompt's chunks stay narrow after one the card refused, #822; moe_bank — a layer's expert bank: every expert in pinned card-mapped RAM, the ones it used lately in slots on the card, #366 (5); bank_answers — the experts a bank misses multiplied by the processor inside the running step, their copies made beside it; answer_team — its threads, awake between two layers)
 │   ├── credit/    (ledger, transaction, priority, anti_gaming, trust, escrow)
 │   ├── identity/  (keypair, nickname)
 │   ├── crypto/    (session, pipeline_seal, gossip_seal, relay_seal, key_rotation, provider_keys)
@@ -76,7 +76,7 @@ swarmllm/
 │   │                          quantized/grid_quants.rs + grid_tables.rs — llama.cpp's formats of three bits and less (IQ1, IQ2, IQ3, Q2_0; #404) and the ternary PQ2_0 and PTQ1_0 (#837), one product for all
 │   │                          of them (kernels: candle-kernels/src/grid_quants.cuh); quantized/turn.rs — a weight stored TURNED (the Ternary Bonsai
 │   │                          files: signs and a Walsh-Hadamard transform, said by the header alone), undone in every product and row (kernels and
-│   │                          PTQ1_0's own product: candle-kernels/src/turn.cuh); quantized/host_blocks.rs — a quantized tensor that is a VIEW of blocks another owner holds (an expert in a bank's pinned stack, #366 (5));
+│   │                          PTQ1_0's own products: candle-kernels/src/turn.cuh, and from three rows on the tensor cores: ternary_rows.cuh); quantized/host_blocks.rs — a quantized tensor that is a VIEW of blocks another owner holds (an expert in a bank's pinned stack, #366 (5));
 │   │                          QTensor::gather_rows — read rows out of a quantized tensor
 │   │                          without dequantizing it whole, CPU slice + CUDA index_select
 │   │                          over a byte view; the embedding table is the caller;
@@ -267,7 +267,9 @@ swarmllm/
 │                 bit-identical); tree_rank.cu — a
 │                 drafter's tree level ranked (log-sum-exp + top 8 a row) in two launches, NOT
 │                 bit-identical; inkling.cu — what Inkling 2 computes between its products
-│                 (`layers/inkling2/card.rs`), NOT bit-identical; clock_hold.cu — one block spinning 2 ms, so a card between a split's
+│                 (`layers/inkling2/card.rs`), NOT bit-identical; block_conv.cu — a DFlash 2
+│                 drafter's convolution in one launch (`split/block_drafter/card.rs`), NOT
+│                 bit-identical; clock_hold.cu — one block spinning 2 ms, so a card between a split's
 │                 forwards keeps its clocks (`inference::clock_hold`, #487). A NEW kernel goes here, not into
 │                 vendor/candle/candle-kernels — that copy exists for patches to upstream kernels and
 │                 for llama.cpp's MMQ, which is copied verbatim and must stay so)
@@ -882,7 +884,8 @@ sliding-window kernel ridge fitted from the reply's own real forwards), `learned
 model as a guess head: its weights, its per-request cache, its forward),
 `block_drafter.rs` (a DFlash block drafter, `block_drafter.gguf` beside a whole
 model or a split's first segment: reads the model's own layer outputs, guesses a
-whole block in ONE forward through the model's token table and output head, #428),
+whole block in ONE forward through the model's token table and output head, #428;
+`block_drafter/card.rs` is its convolution in one launch),
 `end_drafter.rs` (the same drafter, `end_drafter.gguf`, beside a split's LAST segment
 on a card: the near layers' share left out, the token table read off the disk, #772),
 `sibling_drafter.rs` (a small model of the family held whole beside a whole model
