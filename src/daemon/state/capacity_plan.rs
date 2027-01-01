@@ -198,7 +198,10 @@ pub(crate) fn bits_per_weight(quant: &str) -> Option<f64> {
         "IQ4_NL" | "NVFP4" => 4.5,
         "Q3_K_L" => 4.27,
         "Q3_K_M" => 3.91,
-        "Q3_K_S" => 3.5,
+        "Q3_K_S" | "Q3_K" => 3.5,
+        // The dynamic builds' names: a mix of types at about this many bits.
+        "Q3_K_XL" => 4.0,
+        "Q3_K_XXS" | "Q2_K_XL" => 3.0,
         "IQ3_M" => 3.66,
         "IQ3_S" => 3.44,
         "IQ3_XS" => 3.3,

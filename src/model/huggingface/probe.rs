@@ -436,14 +436,22 @@ async fn head_of_upload(
     filename: &str,
     credentials: Credentials,
 ) -> Result<UploadHead, String> {
-    use futures::{StreamExt, TryStreamExt};
+    use futures::StreamExt;
     let names = several_files::file_names(filename)?;
-    futures::stream::iter(names)
+    let mut heads: Vec<Result<FileHead, String>> = futures::stream::iter(names)
         .map(|name| async move { head_of_file(repo_id, &name, credentials).await })
         .buffered(FILES_AT_ONCE)
-        .try_collect()
-        .await
-        .map(UploadHead)
+        .collect()
+        .await;
+    // A build whose second file its repository keeps once for all of them.
+    if let [Ok(_), Err(missing)] = &heads[..] {
+        if probe_failure(missing) == ProbeFailure::NoSuchFile {
+            if let Some(shared) = super::search::shared_second_file_of(repo_id).await? {
+                heads[1] = head_of_file(repo_id, &shared, credentials).await;
+            }
+        }
+    }
+    heads.into_iter().collect::<Result<_, _>>().map(UploadHead)
 }
 
 async fn head_of_file(

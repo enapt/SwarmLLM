@@ -99,7 +99,8 @@ const COMPANION_PREFIXES: &[&str] = &["mtp-", "dflash-", "eagle3-", "dspark-"];
 
 /// Is `filename` the model itself — not a vision projector (`mmproj`), a head or
 /// helper ([`COMPANION_PREFIXES`]), a quantizer's calibration
-/// ([`is_a_calibration`]) or a LoRA patch uploaded beside it? unsloth's Muse Glimmer 1.5 30B, 3.5 million
+/// ([`is_a_calibration`]), a file its builds share
+/// ([`super::several_files::is_shared_by_builds`]) or a LoRA patch uploaded beside it? unsloth's Muse Glimmer 1.5 30B, 3.5 million
 /// downloads, has ONE file tagged Q4_K_M, its 1.9 GB `dflash-` helper, and that
 /// was the file chosen (2026-12-27). The one answer for
 /// every path that offers a repo's files: the search's file list
@@ -113,6 +114,7 @@ pub fn is_the_model_file(filename: &str) -> bool {
     let name = own_name(&lower);
     let stem = name.strip_suffix(".gguf").unwrap_or(name);
     !name.contains("mmproj")
+        && !super::several_files::is_shared_by_builds(name)
         && !is_a_calibration(stem)
         && !stem.ends_with("-lora")
         && !COMPANION_PREFIXES.iter().any(|p| name.starts_with(p))
@@ -143,6 +145,10 @@ pub(super) fn model_files(siblings: Vec<HfFileInfo>) -> Vec<HfFileInfo> {
         .iter()
         .map(|f| (f.rfilename.clone(), f.size))
         .collect();
+    let shared = super::several_files::shared_second_file(
+        siblings.iter().map(|f| (f.rfilename.as_str(), f.size)),
+    )
+    .map(|(_, size)| size);
     siblings
         .into_iter()
         .filter(|f| f.rfilename.ends_with(".gguf") && is_the_model_file(&f.rfilename))
@@ -153,9 +159,13 @@ pub(super) fn model_files(siblings: Vec<HfFileInfo>) -> Vec<HfFileInfo> {
             if piece.number != 1 {
                 return None;
             }
-            // Every piece must be there: `None` for a set with one missing.
+            // Every piece must be there: `None` for a set with one missing, but for a
+            // second of two that the repository keeps once for all its builds.
             let each: Option<Vec<Option<u64>>> = (1..=piece.of)
-                .map(|n| sizes.get(&piece.name_of(n)).copied())
+                .map(|n| {
+                    let own = sizes.get(&piece.name_of(n)).copied();
+                    own.or_else(|| shared.filter(|_| (n, piece.of) == (2, 2)).map(Some))
+                })
                 .collect();
             let size = each?.into_iter().sum();
             Some(HfFileInfo {
@@ -247,8 +257,8 @@ pub(crate) fn choose_file(
             .map(str::to_string)
     };
     let Some(asked) = quant else {
-        if let Some(packed) = ternary_pick(names.iter().copied()) {
-            return Ok(packed.to_string());
+        if let Some(picked) = makers_pick(names.iter().copied()) {
+            return Ok(picked.to_string());
         }
         let want = super::offered_quant(names.iter().copied());
         // A file whose name says no quantisation comes before a last resort, as
@@ -334,18 +344,34 @@ fn has_its_guess_head(filename: &str) -> bool {
     stem.split('-').skip(1).any(|word| word == "mtp")
 }
 
-/// Of a repository with packed ternary files ([`is_ternary_packed`]), the one to take
-/// unasked: the tightest packing, which loses nothing against the others and is read
-/// fastest, with the model's guess head where it comes so. `None` for every other
-/// repository, where the smallest of such files is the worst.
-pub fn ternary_pick<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    names
-        .into_iter()
+/// The file to take unasked where a repository's makers fitted the weights to their
+/// formats, so that the ordinary rule (Q4_K_M, else a Q4) gives a bigger file and nothing
+/// for it. `None` for every other repository, where the smallest of such files is the worst.
+/// - Packed ternary files ([`is_ternary_packed`]): the tightest packing, which loses nothing
+///   against the others and is read fastest, with the model's guess head where it comes so.
+/// - ISTA-DASLab's GSQ builds: the heaviest of three bits and a half. In the makers' tables
+///   it keeps 98.4 to 100.2% of the full model (four models, 2027-01-01) at 11.8 GB for a
+///   27B, where a Q4_K_M takes 17; the 4.5-bit one of Qwen4 35B-A3B adds 4.3 GB and is as
+///   good within the noise.
+pub fn makers_pick<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let tagged: Vec<(String, &str)> = (names.into_iter())
         .filter(|f| is_the_model_file(f) && cannot_host(f).is_none())
         .filter_map(|f| Some((extract_quant_tag(f)?, f)))
+        .collect();
+    let packed = (tagged.iter())
         .filter(|(tag, _)| is_ternary_packed(tag))
-        .min_by_key(|(tag, f)| (tag != "PTQ1_0", !has_its_guess_head(f)))
-        .map(|(_, f)| f)
+        .min_by_key(|(tag, f)| (tag != "PTQ1_0", !has_its_guess_head(f)));
+    let fitted = (tagged.iter())
+        .filter(|(tag, f)| tag.starts_with("IQ3") && is_a_gsq_build(f))
+        .max_by_key(|(tag, f)| (tag == "IQ3_S", has_its_guess_head(f)));
+    packed.or(fitted).map(|&(_, f)| f)
+}
+
+/// Does `filename` say GSQ, ISTA-DASLab's fitting of a model to formats of two to four
+/// bits (`Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf`; arXiv 2604.18556)?
+fn is_a_gsq_build(filename: &str) -> bool {
+    let name = own_name(filename).to_ascii_lowercase();
+    name.split('-').any(|word| word == "gsq")
 }
 
 /// `name-00001-of-00003.gguf`: digits, `-of-`, digits.
@@ -435,6 +461,15 @@ async fn fetch_detail(client: &reqwest::Client, repo_id: &str) -> Result<HfModel
     resp.json()
         .await
         .map_err(|e| format!("Failed to parse file list: {e}"))
+}
+
+/// The file `repo_id` keeps once in the place of every build's second of two
+/// ([`super::several_files::shared_second_file`]), by its name.
+pub(super) async fn shared_second_file_of(repo_id: &str) -> Result<Option<String>, String> {
+    let files = fetch_detail(&HF_META_CLIENT, repo_id).await?.siblings;
+    let files = files.unwrap_or_default();
+    let named = files.iter().map(|f| (f.rfilename.as_str(), f.size));
+    Ok(super::several_files::shared_second_file(named).map(|(name, _)| name.to_string()))
 }
 
 /// Repos asked for their files at once by one search.

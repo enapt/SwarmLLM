@@ -89,6 +89,34 @@ pub(super) fn file_names(filename: &str) -> Result<Vec<String>, String> {
     }
 }
 
+/// Is `filename` a file that repositories keep ONCE for all of their builds, in the
+/// place of each build's second of two: Qwen4's table of word groups, 12 to 41 GB, the
+/// same for every build of a model (`ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`, in the most
+/// downloaded repository of low-bit Qwen4 builds, 2027-01-01)? It numbers itself 2 of 2
+/// inside, and its page tells people to link it under the missing name. No model by
+/// itself (`super::is_the_model_file`).
+pub(super) fn is_shared_by_builds(filename: &str) -> bool {
+    let name = filename.rsplit('/').next().unwrap_or(filename);
+    name.ends_with(".gguf") && name.to_ascii_lowercase().contains("-ngram-")
+}
+
+/// Which of a repository's `files` (name, size) stands for the second of two where a
+/// build has none of its own: the lightest. Every computer must take the same one — the
+/// joined header is the model's identity — and each row of the table is read from the
+/// disk as asked, so a heavier copy costs a download and nothing else (the lightest seen,
+/// IQ4_NL, is what the most downloaded full builds carry).
+///
+/// Prior art: llama.cpp takes such a file by `--ple` or by that link
+/// (`llama_model_loader`, a file that holds the table alone).
+pub(super) fn shared_second_file<'a>(
+    files: impl IntoIterator<Item = (&'a str, Option<u64>)>,
+) -> Option<(&'a str, u64)> {
+    (files.into_iter())
+        .filter(|(name, _)| is_shared_by_builds(name) && super::is_a_repo_file(name))
+        .filter_map(|(name, size)| Some((name, size?)))
+        .min_by_key(|&(name, size)| (size, name))
+}
+
 /// Where a range of an upload is on HuggingFace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Place<'a> {

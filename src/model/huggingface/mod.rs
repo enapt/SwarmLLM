@@ -22,7 +22,7 @@ pub use probe::{
 };
 pub use search::{
     cannot_host, extract_quant_tag, file_for_quant, is_a_last_resort, is_the_model_file,
-    quant_is_unreadable, search_gguf_models, ternary_pick, CannotHost, FileChoice,
+    makers_pick, quant_is_unreadable, search_gguf_models, CannotHost, FileChoice,
 };
 pub use shards::{download_shard, parse_retry_after, DownloadedPart};
 pub use watcher::{
@@ -181,7 +181,8 @@ pub fn is_embedding_repo(pipeline_tag: Option<&str>, tags: &[String]) -> bool {
 /// with no sizes to compare — the lightest offered (`capacity_plan::
 /// bits_per_weight`), of the files this node could host ([`cannot_host`]); a
 /// format of one to three bits only where nothing else is, and then the
-/// heaviest ([`is_a_last_resort`]).
+/// heaviest ([`is_a_last_resort`]). Before all of it, a file the repository's makers
+/// fitted to its format ([`makers_pick`]).
 /// A projector file is not a quantisation of the model ([`is_the_model_file`]). The
 /// trending list estimated every repo as Q4_K_M, so a repo offering only Q8_0
 /// read 337 MB there and 609.5 MB in the search (field report 2026-10-15).
@@ -205,12 +206,14 @@ pub fn offered_quant<'a>(filenames: impl IntoIterator<Item = &'a str>) -> Option
     };
     let lightest = || weighed(false).min_by(|a, b| a.0.total_cmp(&b.0));
     let heaviest_of_the_rest = || weighed(true).max_by(|a, b| a.0.total_cmp(&b.0));
+    if let Some(picked) = makers_pick(filenames.iter().copied()) {
+        return extract_quant_tag(picked);
+    }
     quants
         .iter()
         .find(|q| *q == "Q4_K_M")
         .or_else(|| quants.iter().find(|q| q.starts_with("Q4")))
         .cloned()
-        .or_else(|| extract_quant_tag(ternary_pick(filenames.iter().copied())?))
         .or_else(|| Some(lightest()?.1))
         .or_else(|| quants.iter().find(|q| !is_a_last_resort(q)).cloned())
         .or_else(|| Some(heaviest_of_the_rest()?.1))

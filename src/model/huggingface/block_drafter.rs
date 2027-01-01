@@ -460,7 +460,7 @@ fn folded(name: &str) -> String {
 
 /// The model `name` is a copy of: the name up to its first word that names a
 /// quantisation (Meta's own "Muse Glimmer 1.5 30B INT4 (Q4_K)", Qwen's "Qwen3 8B
-/// Awq Compatible Instruct") or says its refusals were taken out
+/// Awq Compatible Instruct", ISTA-DASLab's "Qwen4 35B A3B GSQ-RCO") or says its refusals were taken out
 /// ([`super::says_its_refusals_are_gone`]: "Ornith 1.5 9B Uncensored",
 /// "Huihui Qwen3 8B Abliterated v2", "Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive";
 /// headers read 2026-12-27). The weights are the same model's or all but, so its
@@ -475,7 +475,7 @@ fn the_model_it_is(name: &str) -> String {
             .is_some_and(|bits| bits.starts_with(|c: char| c.is_ascii_digit()))
             || super::extract_quant_tag(w).is_some()
             || super::says_its_refusals_are_gone(w)
-            || ["int4", "int8", "qat", "awq", "gguf", "ud"].contains(&lower.as_str())
+            || ["int4", "int8", "qat", "awq", "gguf", "ud", "gsq"].contains(&lower.as_str())
     };
     name.split(|c: char| c.is_whitespace() || matches!(c, '-' | '(' | ')'))
         .filter(|w| !w.is_empty())
@@ -1197,6 +1197,7 @@ mod tests {
                 "Muse Glimmer 1.5 30B INT4 (Q4_K)",
                 "Muse-Glimmer-1.5-30B-INT4 Q4_K",
                 "Muse-Glimmer-1.5-30B-Uncensored",
+                "Muse Glimmer 1.5 30B GSQ-RCO",
             ] {
                 let found = pinned_for(pins, Some(name), "muse-glimmer", 6656);
                 assert_eq!(

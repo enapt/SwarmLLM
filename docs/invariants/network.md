@@ -5637,6 +5637,18 @@ release holds and serves such parts like any other.
   `is_one_file_at_the_top`), before the publisher: releases up to v0.3.363 drop a name with `/`,
   and ranked by publisher first the two would hold different uploads of one model.
 
+- **A second file kept once for all builds** (2027-01-02). The most downloaded low-bit Qwen4
+  uploads (ISTA-DASLab's GSQ-RCO, 8.9 million a month, and the copies of it) give every build
+  only `…-00001-of-00002.gguf`; the second, the table of word groups, 12 to 41 GB and the same
+  for all of them, is once in `ngram/…-ngram-….gguf`, numbers itself 2 of 2 inside, and their
+  page tells people to link it under the missing name. Each build was refused as incomplete.
+  `several_files::shared_second_file` stands it in where the repository has no second file
+  of the build's own, in the search's list (`search::model_files`: one entry a build, at the size
+  of both) and in the probe (`head_of_upload`). Of two such tables it is always the
+  LIGHTEST: the joined header is the model's identity, so every computer must take the same
+  one. It stands for a second of TWO and nothing else, and is no model itself
+  (`is_the_model_file`).
+
 **Checked**: llama.cpp's own test model whole and in the three files it was cut into
 (`ggml-org/models`), all 57 tensors byte for byte through the real probe and part downloads
 (`a_real_upload_in_three_files_is_the_file_it_was_cut_from`, `#[ignore]`d: it needs the network).

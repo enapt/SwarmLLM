@@ -374,11 +374,11 @@ const TERNARY_27B: [&str; 9] = [
 /// its name, and a helper in the middle of whose name `DFlash2` stands is no model.
 #[test]
 fn of_one_set_of_weights_packed_in_several_ways_the_tightest_is_taken() {
-    use super::search::{choose_file, ternary_pick};
+    use super::search::{choose_file, makers_pick};
     let repo = "prism-ml/Ternary-Bonsai-2.5-27B-gguf";
     let of_27b = |quant| choose_file(repo, &TERNARY_27B, quant);
     let tightest = "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf";
-    assert_eq!(ternary_pick(TERNARY_27B), Some(tightest));
+    assert_eq!(makers_pick(TERNARY_27B), Some(tightest));
     assert_eq!(of_27b(None).as_deref(), Ok(tightest));
     assert_eq!(of_27b(Some("ptq1_0")).as_deref(), Ok(tightest));
     assert_eq!(
@@ -399,8 +399,33 @@ fn of_one_set_of_weights_packed_in_several_ways_the_tightest_is_taken() {
     assert!(!is_the_model_file(of_9b[0]));
     assert_eq!(extract_quant_tag(of_9b[1]).as_deref(), Some("PQ2_0"));
     assert_eq!(choose_file(repo, &of_9b, None).as_deref(), Ok(of_9b[3]));
-    // No packed file: the ordinary rule, where the smallest is the worst.
-    assert_eq!(ternary_pick(["m-Q2_0.gguf", "m-IQ1_S.gguf"]), None);
+    // Builds fitted to formats of two to four bits (ISTA-DASLab's GSQ): three bits and a half,
+    // which its makers recommend, with the guess head; an asked one is still the asked one.
+    let of_gsq = [
+        "Qwen3.8-27B-GSQ-RCO-IQ2_S-mtp.gguf",
+        "Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf",
+        "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf",
+        "Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf",
+        "imatrix-qwen3.8-27b.gguf",
+        "mmproj-Qwen3.8-27B-BF16.gguf",
+    ];
+    assert_eq!(choose_file(repo, &of_gsq, None).as_deref(), Ok(of_gsq[2]));
+    assert_eq!(
+        choose_file(repo, &of_gsq, Some("IQ2_S")).as_deref(),
+        Ok(of_gsq[0])
+    );
+    // Before the heavier Q4 such a repository may hold, and its Q2_K_XL.
+    let of_35b = [
+        "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf",
+        "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+    ];
+    assert_eq!(makers_pick(of_35b), Some(of_35b[0]));
+    assert_eq!(offered_quant(of_35b).as_deref(), Some("IQ3_S"));
+    // None of either: the ordinary rule, where the smallest is the worst.
+    assert_eq!(makers_pick(["m-Q2_0.gguf", "m-IQ1_S.gguf"]), None);
 }
 
 /// **The search lists only files that are the model itself** (field report
@@ -461,6 +486,47 @@ fn the_search_lists_only_the_model_files_of_a_repo() {
             ("m-Q4_K_M.gguf".to_string(), Some(20)),
         ]
     );
+    // A repository that keeps every build's second file once, in a folder of its own: each
+    // build is one entry at the size of both, by the lightest of the shared ones, which are
+    // no model themselves. Names and sizes are ISTA-DASLab's Qwen4 35B-A3B GSQ-RCO's, 8.9
+    // million downloads a month (2027-01-01), and were all refused.
+    let listing = || {
+        vec![
+            file("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 15),
+            file("Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf", 16),
+            file("mmproj-Qwen4-35B-A3B-BF16.gguf", 1),
+            file("ngram/Qwen4-35B-A3B-ngram-BF16.gguf", 41),
+            file("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", 22),
+        ]
+    };
+    let kept: Vec<(String, Option<u64>)> = super::search::model_files(listing())
+        .into_iter()
+        .map(|f| (f.rfilename, f.size))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            (
+                "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf".to_string(),
+                Some(37)
+            ),
+            (
+                "Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf".to_string(),
+                Some(38)
+            ),
+        ]
+    );
+    let named = listing();
+    let second = super::several_files::shared_second_file(
+        named.iter().map(|f| (f.rfilename.as_str(), f.size)),
+    );
+    assert_eq!(second, Some(("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", 22)));
+    // It stands for a second of TWO alone.
+    let of_three = super::search::model_files(vec![
+        file("m-Q4_K_M-00001-of-00003.gguf", 15),
+        file("ngram/m-ngram-Q8_0.gguf", 22),
+    ]);
+    assert!(of_three.is_empty());
     // Beside the models of the Hub's 100 most downloaded uploads, 2026-12-27.
     for beside in [
         "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",

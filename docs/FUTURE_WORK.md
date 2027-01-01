@@ -4047,6 +4047,10 @@ a node wrote 18-22 tok/s from it on an 8 GB laptop card with 16 GB of memory →
 **And a drafter, 2026-12-28:** RadixArk's DFlash 2 (240 MB) is pinned and reads what the attention layers read of the streams: 21-22 → 29-36 tokens a
 second on code, 17-20 → 20-27 on prose, on the 8 GB laptop card → `docs/invariants/inference.md` § "Qwen4's drafter reads…".
 
+**And the low-bit builds people take, 2027-01-02:** ISTA-DASLab's GSQ-RCO (8.9 million downloads a month) and its copies keep the table once
+for all builds, and every build was refused as incomplete → `docs/invariants/network.md` § "An upload in several files…". Unasked, the
+build at three bits and a half is taken (`huggingface::makers_pick`).
+
 **Next:** its steps are not captured on a card (`decode_graph_ineligibility`), which matters only where the whole model is on cards; no
 trees of guesses (its rows choose what they read by their place in the text); pictures.
 
