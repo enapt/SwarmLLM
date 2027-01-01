@@ -10493,6 +10493,16 @@ six to nine replies, all gained.
 2.73 against 2.84 guesses kept a round, drafts of 7.7 and 8.6 ms. The smaller is pinned, and a computer that holds the Q8_0 fetches it in its place
 (`huggingface::block_drafter::OUTGROWN`). At 0.7: 51 / 63 / 52 without, 77 / 167 / 113 with.
 
+**Qwen3.5 4B: three drafters, level** (2027-01-02, the same card, 300 words, then the i7-12700H alone, 100 words; each twice, in the order 1 2 3 3 2 1; tokens a second, the mean of the six questions over both runs):
+
+| | on the card | on the processor | the card's memory in use |
+|---|---|---|---|
+| `Anbeeld`'s DFlash, Q8_0, 685 MB, pinned until now | 210 | 25.3 | 4,415 MiB |
+| the same, Q4_K_M, 381 MB, pinned | 212 | 25.9 | 4,033 MiB |
+| `oneiron-dev`'s DFlash 2, Q4_K_M, 465 MB | 205 | 25.8 | 4,030 MiB |
+
+Single questions differ by up to a fifth between two runs of one file, more than the files do. A computer that holds the Q8_0 keeps it: it works, and nothing is downloaded twice.
+
 ## A block drafter's draft on a card is some thirty launches a layer fewer (2027-01-02)
 
 **Where a draft's time went.** A draft of Ternary Bonsai 2 9B's DFlash 2 took 17-18 ms on an RTX 3070 Laptop, as long as the check of

@@ -1197,6 +1197,21 @@ shape, its name still held (test `a_forced_call_is_never_held_to_another_tools_d
 llama.cpp (the call grammar is eager for a required call; a lazy one waits for a marker the model may never write). A
 split still only asks: its wrong call is `ToolChoiceNotFollowed`, a 422 no client library retries by itself.
 
+### A call quoted in an argument is that argument's text (2027-01-02)
+
+A model asked to copy a page writes the page into an argument, and the page may show a tool call in the model's own notation. Gemma 4's reader cut the reply at every
+`<|tool_call>call:` and took each piece that read; LFM2's, written the same night as the fix, did so at `<|tool_call_start|>`. Of
+`write(text='…[x()]…')` the first piece does not read, because its quote is cut, and the second does: the page's `x()` was made in place of the model's `write`. So whoever
+wrote the page chose the call.
+
+- **`tool_parse::calls_one_by_one`** looks for the next call only behind the last one READ, with its quotes honoured, and stops at one that does not read: behind it nothing is known.
+- **`is_inside_a_call`** is the other half: another family's call (Qwen's JSON, Mistral's list) may hold the marker too. Behind another format's marker, in an object that has begun
+  to name a call, or behind an object that is one, whose quotes the model may have got wrong, the reader stands aside. An object that is no call, a file's contents shown before the call
+  (`{"name":"app","version":1}`), does not stop it: the first form refused any JSON with a `"name"` and left LFM2's real call in the reply as raw markers (review, 2027-01-02).
+
+Prior art: llama.cpp picks one grammar a template (`common/chat`) and reads the reply through it from the first marker, quotes honoured. Tests
+`a_gemma_call_quoted_in_an_argument_is_not_made`, `lfm2s_list_of_python_calls_is_read_as_calls`.
+
 ## A tool-carrying reply streams the part that cannot be a tool call
 
 **`tool_parse::content_prefix_len`** is the single answer to "how much of this

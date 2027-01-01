@@ -85,14 +85,16 @@ const QWEN35_9B: PinnedDrafter = PinnedDrafter {
     sha256: "56bf9df07d6f8b140c818d387d4758530bee1ba18f10d54982dba602471035e7",
 };
 
+/// Of 4 bits since 2027-01-02, as the 9B's: as quick as its 8 bits on a card and on a processor,
+/// and as a DFlash 2 for the same model, in 380 MB less of a card.
 const QWEN35_4B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen3.5 4B",
     target_architecture: "qwen35",
     target_width: 2560,
     repo: "Anbeeld/Qwen3.5-4B-DFlash-GGUF",
-    file: "qwen35-4b-dflash-Q8_0.gguf",
-    size_bytes: 685_133_504,
-    sha256: "9b6ffdd36bd9cb88a694461fe0aef68f6983ea1c3a79d63e0da552b326013a02",
+    file: "qwen35-4b-dflash-Q4_K_M.gguf",
+    size_bytes: 381_456_064,
+    sha256: "83586a63eab58b4ef9dd1d72de667738fcedb289e97d98d01d8df66f23df610f",
 };
 
 const QWEN35_35B: PinnedDrafter = PinnedDrafter {

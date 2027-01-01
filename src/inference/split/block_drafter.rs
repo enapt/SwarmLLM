@@ -3773,20 +3773,22 @@ mod tests {
     /// A drafter of made-up weights: a windowed layer that sees one way, then
     /// one that sees both, with DFlash 2's convolutions or without.
     fn a_made_up_drafter(convolutions: bool) -> candle_core::Result<BlockDrafter> {
-        let made = (convolutions, GgmlDType::F32);
+        let made = (convolutions, GgmlDType::F32, GgmlDType::F32);
         a_made_up_drafter_on(&Device::Cpu, (16, 4, 2, 4, 24), Some(6), made)
     }
 
     /// [`a_made_up_drafter`] on `device`: as wide as the figures say (hidden, heads, heads of
-    /// keys, a head, the feed-forward), its first layer reading `window` positions.
+    /// keys, a head, the feed-forward), its first layer reading `window` positions, its weights
+    /// what `rounded_as` leaves of the made-up ones, kept as `kept_as`.
     fn a_made_up_drafter_on(
         device: &Device,
         (hidden, n_head, n_kv_head, head_dim, ffn): (usize, usize, usize, usize, usize),
         window: Option<usize>,
-        (convolutions, kept_as): (bool, GgmlDType),
+        (convolutions, rounded_as, kept_as): (bool, GgmlDType, GgmlDType),
     ) -> candle_core::Result<BlockDrafter> {
         let weight = |out: usize, of: usize, seed: u64| {
             let w = Tensor::from_vec(values(out * of, seed), (out, of), device)?;
+            let w = QTensor::quantize(&w, rounded_as)?.dequantize(device)?;
             QMatMul::from_qtensor(QTensor::quantize(&w, kept_as)?)
         };
         let norm = |width: usize, seed: u64| {
@@ -3869,11 +3871,14 @@ mod tests {
             (false, plain, 300, 5e-3),
             (true, plain, 300, 5e-3),
             (true, plain, 700, 5e-2),
-            (true, eight, 300, 5e-2),
+            (true, eight, 300, 0.0),
         ] {
-            let made = (convolutions, kept_as);
-            let drafter = a_made_up_drafter_on(&card, (WIDE, 4, 2, 128, 640), Some(600), made);
-            let mut drafter = drafter.map_err(SwarmError::internal)?;
+            let made_up = |rounded_as: GgmlDType, kept_as: GgmlDType| {
+                let made = (convolutions, rounded_as, kept_as);
+                a_made_up_drafter_on(&card, (WIDE, 4, 2, 128, 640), Some(600), made)
+                    .map_err(SwarmError::internal)
+            };
+            let mut drafter = made_up(kept_as, kept_as)?;
             let run = |drafter: &BlockDrafter, composed: bool| -> Result<Vec<f32>, SwarmError> {
                 COMPOSED_IN_TEST.store(composed, Relaxed);
                 let mut cache = BlockCache::default();
@@ -3940,10 +3945,26 @@ mod tests {
             let apart = |(a, b): (&f32, &f32)| (a - b).abs() / a.abs().max(1.0);
             let apart = composed.iter().zip(&on_kernels).map(apart);
             let (at, most) = (apart.enumerate())
-                .reduce(|m, v| if v.1 > m.1 { v } else { m })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
                 .unwrap();
             let what = format!("convolutions {convolutions}, {kept_as:?}, {read_before} read");
             eprintln!("{what}: {most:.1e} apart at most");
+            if kept_as == eight {
+                // A product of eight bits rounds its input, and the kernel for a joined weight is
+                // not always the one for its parts: each is held to the same weights in floats.
+                let exact = run(&made_up(eight, plain)?, true)?;
+                let from_exact = |got: &[f32]| {
+                    let squares = got
+                        .iter()
+                        .zip(&exact)
+                        .map(|(g, e)| f64::from(g - e).powi(2));
+                    (squares.sum::<f64>() / exact.len() as f64).sqrt()
+                };
+                let (apart, joined) = (from_exact(&composed), from_exact(&on_kernels));
+                eprintln!("{what}: rms {apart:.4} from the exact products, joined {joined:.4}");
+                assert!(joined < apart * 1.5, "{what}: {joined} against {apart}");
+                continue;
+            }
             let (a, b) = (composed[at], on_kernels[at]);
             assert!(most <= off, "{what}: value {at} {a} composed, {b}");
         }

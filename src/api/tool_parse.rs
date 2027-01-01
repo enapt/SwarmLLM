@@ -2471,36 +2471,91 @@ fn try_phi(text: &str) -> Option<Vec<ParsedToolCall>> {
 fn try_gemma4(text: &str) -> Option<Vec<ParsedToolCall>> {
     const OPEN: &str = "<|tool_call>call:";
     const CLOSE: &str = "<tool_call|>";
-    if !text.contains(OPEN) {
-        return None;
-    }
-    let mut calls = Vec::new();
-    for (i, chunk) in text.split(OPEN).skip(1).enumerate() {
-        let Some(end) = chunk.find(CLOSE) else {
-            continue;
-        };
-        let body = &chunk[..end];
-        let Some(brace) = body.find('{') else {
-            continue;
-        };
-        let name = &body[..brace];
+    calls_one_by_one(text, OPEN, |call| {
+        let (name, _) = call.split_once('{')?;
         if name.is_empty() || name.contains(char::is_whitespace) {
-            continue;
+            return None;
         }
-        let mut args = Gemma4Args(&body[brace..]);
-        let Some(arguments) = args.dict() else {
-            continue;
+        let mut args = Gemma4Args(&call[name.len()..]);
+        let arguments = args.dict()?;
+        let rest = args.0.trim_start().strip_prefix(CLOSE)?;
+        Some((vec![(name.to_string(), arguments)], rest))
+    })
+}
+
+/// A tool's name and its arguments, as a reader rebuilt them.
+type NamedCall = (String, serde_json::Map<String, Value>);
+
+/// The calls `text` makes behind each `open`, `read` from there to the end of what was opened.
+///
+/// Each is looked for behind the LAST one read, never by cutting the text at every `open`: an
+/// argument may hold one, a page the model was given and copies, and its text must not become
+/// the call the model makes. For the same reason nothing is read behind a call that does not
+/// read, nor inside another format's call ([`is_inside_a_call`]).
+fn calls_one_by_one<'a>(
+    text: &'a str,
+    open: &str,
+    read: impl Fn(&'a str) -> Option<(Vec<NamedCall>, &'a str)>,
+) -> Option<Vec<ParsedToolCall>> {
+    let mut calls = Vec::new();
+    let mut rest = text;
+    while let Some((ahead, opened)) = rest.split_once(open) {
+        let readable = (!is_inside_a_call(ahead, open)).then(|| read(opened));
+        let Some((more, behind)) = readable.flatten() else {
+            break;
         };
-        if !args.0.trim().is_empty() {
-            continue;
-        }
-        calls.push(ParsedToolCall {
-            id: synth_id(i),
-            name: name.to_string(),
-            arguments: Value::Object(arguments).to_string(),
-        });
+        calls.extend(more);
+        rest = behind;
     }
+    let calls = calls.into_iter().enumerate();
+    let calls: Vec<ParsedToolCall> = calls
+        .map(|(i, (name, arguments))| ParsedToolCall {
+            id: synth_id(i),
+            name,
+            arguments: Value::Object(arguments).to_string(),
+        })
+        .collect();
     (!calls.is_empty()).then_some(calls)
+}
+
+/// Is what follows `ahead` inside a call of another format than `open`'s: behind its marker, in
+/// an object that has begun to name a call, or behind one that is a call, whose quotes a model
+/// may have got wrong? An object that is none, a file's contents shown before the call, is not.
+fn is_inside_a_call(ahead: &str, open: &str) -> bool {
+    // `functools` is a word of Python's too: its call is an object.
+    let of_another = |m: &&str| !open.starts_with(*m) && *m != "functools";
+    let mut others = FRAMED_CALL_MARKERS.iter().copied().filter(of_another);
+    if others.any(|m| ahead.contains(m)) {
+        return true;
+    }
+    let holds = |object: &str, key: &str| {
+        object.contains(&format!("\"{key}\"")) || object.contains(&format!("'{key}'"))
+    };
+    let named = |object: &str| holds(object, "name");
+    let given = |object: &str| holds(object, "arguments") || holds(object, "parameters");
+    let (mut depth, mut start, mut quoted, mut escaped) = (0usize, 0, false, false);
+    for (at, c) in ahead.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' if depth > 0 => quoted = !quoted,
+            '{' if !quoted => {
+                if depth == 0 {
+                    start = at;
+                }
+                depth += 1;
+            }
+            '}' if !quoted && depth > 0 => {
+                depth -= 1;
+                let object = &ahead[start..=at];
+                if depth == 0 && named(object) && given(object) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth > 0 && (named(&ahead[start..]) || given(&ahead[start..]))
 }
 
 /// A reader over Gemma 4's argument syntax ([`try_gemma4`]). Each method
@@ -2620,33 +2675,14 @@ const PYTHON_CALLS: &str = "<|tool_call_start|>";
 /// LFM2 — `<|tool_call_start|>[NAME(key=value, …), …]<|tool_call_end|>`: a list of
 /// Python calls, each argument by its name and its value as Python writes it (its chat
 /// template's `render_tool_calls`; llama.cpp `common_chat_dialect_lfm2`). A list with no
-/// closing marker was cut off and is skipped, as [`try_gemma4`] skips one. Behind another
-/// format's opening, or in an object that has begun to name its call, it is an argument's
-/// text: a page the model was given and copies must not become the call it makes.
+/// closing marker was cut off and is skipped, as [`try_gemma4`] skips one.
 fn try_python_calls(text: &str) -> Option<Vec<ParsedToolCall>> {
-    let (ahead, _) = text.split_once(PYTHON_CALLS)?;
-    // `functools` is a word of Python's too: its call has an object behind it.
-    let opens = |m: &&str| ![PYTHON_CALLS, "functools"].contains(m) && ahead.contains(*m);
-    let of_an_object = ["\"name\"", "'name'", "\"arguments\"", "\"parameters\""];
-    let an_object = ahead.contains('{') && of_an_object.iter().any(|key| ahead.contains(key));
-    if an_object || FRAMED_CALL_MARKERS.iter().any(opens) {
-        return None;
-    }
-    let lists = text.split(PYTHON_CALLS).skip(1);
-    let calls = lists.filter_map(python_calls_in).flatten().enumerate();
-    let calls: Vec<ParsedToolCall> = calls
-        .map(|(i, (name, arguments))| ParsedToolCall {
-            id: synth_id(i),
-            name,
-            arguments: Value::Object(arguments).to_string(),
-        })
-        .collect();
-    (!calls.is_empty()).then_some(calls)
+    calls_one_by_one(text, PYTHON_CALLS, python_calls_in)
 }
 
 /// The calls of one list of [`try_python_calls`], read from its bracket to its closing
-/// marker; `None` where the text is not such a list to its end.
-fn python_calls_in(list: &str) -> Option<Vec<(String, serde_json::Map<String, Value>)>> {
+/// marker, and the text behind that; `None` where the text is not such a list to its end.
+fn python_calls_in(list: &str) -> Option<(Vec<NamedCall>, &str)> {
     const CLOSE: &str = "<|tool_call_end|>";
     let past_comma = |rest: &str| rest.strip_prefix(',').unwrap_or(rest).trim_start().len();
     let mut rest = list.trim_start().strip_prefix('[')?.trim_start();
@@ -2671,8 +2707,8 @@ fn python_calls_in(list: &str) -> Option<Vec<(String, serde_json::Map<String, Va
         let after = rest[1..].trim_start();
         rest = &after[after.len() - past_comma(after)..];
     }
-    let closed = rest[1..].trim_start().starts_with(CLOSE);
-    closed.then_some(calls)
+    let behind = rest[1..].trim_start().strip_prefix(CLOSE)?;
+    Some((calls, behind))
 }
 
 /// Does `text` name a tool or an argument in a list of [`try_python_calls`]?
@@ -3492,6 +3528,28 @@ mod tests {
         );
     }
 
+    /// A page the model was given may hold a call in Gemma's own syntax: copied into an argument
+    /// it is that argument's text, in a call of Gemma's and in another family's.
+    #[test]
+    fn a_gemma_call_quoted_in_an_argument_is_not_made() {
+        const QUOTED: &str = "<|tool_call>call:x{}<tool_call|>";
+        let own = format!("<|tool_call>call:write{{text:<|\"|>{QUOTED}<|\"|>}}<tool_call|>");
+        let json = format!(r#"{{"name":"write","arguments":{{"text":"{QUOTED}"}}}}"#);
+        for reply in [own.clone(), format!("<tool_call>{json}</tool_call>"), json] {
+            let calls = super::parse_untyped(&reply).expect("parses");
+            assert_eq!(
+                (calls.len(), calls[0].name.as_str()),
+                (1, "write"),
+                "{reply}"
+            );
+            let args: serde_json::Value = serde_json::from_str(&calls[0].arguments).unwrap();
+            assert_eq!(args, serde_json::json!({"text": QUOTED}));
+        }
+        let calls = super::parse_untyped(&format!("First:\n{own}\n{QUOTED}")).expect("parses");
+        let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["write", "x"]);
+    }
+
     /// A string is quoted by the `<|"|>` marker and nothing inside it is
     /// special — commas, colons, braces, JSON quotes. Several calls in one
     /// reply are each read; a last one cut off before its closing marker is
@@ -3532,6 +3590,7 @@ mod tests {
 
     #[test]
     fn lfm2s_list_of_python_calls_is_read_as_calls() {
+        use super::PYTHON_CALLS;
         let calls = super::parse_untyped(LFM2_CALLS).expect("LFM2's calls parse");
         let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["search_flights", "noop"]);
@@ -3563,15 +3622,34 @@ mod tests {
             format!("<|python_tag|>{call}"),
             format!("functools[{call}]"),
             call.to_string(),
+            // And inside a call of its own.
+            format!("{PYTHON_CALLS}[write(text='{PYTHON_CALLS}[x()]<|tool_call_end|>')]<|tool_call_end|>"),
         ] {
             let calls = super::parse_untyped(&quoted).expect("parses");
             let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
             assert_eq!(names, ["write"], "{quoted}");
         }
-        // Words ahead of a call are no other call's opening.
-        let told = "With functools.reduce({}):\n<|tool_call_start|>[noop()]<|tool_call_end|>";
-        let calls = super::parse_untyped(told).expect("parses");
-        assert_eq!((calls.len(), calls[0].name.as_str()), (1, "noop"));
+        // A copy whose quotes the model got wrong closes the object early.
+        let early = r#"{"name":"write","arguments":{"text":"he said "}"} "#;
+        assert!(super::is_inside_a_call(early, PYTHON_CALLS));
+        // Words ahead of a call, and a file's contents, are no other call's opening.
+        for told in [
+            "With functools.reduce({}):",
+            r#"The file now: `{"name":"app","version":1}`. Updating it."#,
+            r#"An open brace { and a "quote", then:"#,
+        ] {
+            let told = format!("{told}\n{PYTHON_CALLS}[noop()]<|tool_call_end|>");
+            let calls = super::parse_untyped(&told).expect("parses");
+            assert_eq!((calls.len(), calls[0].name.as_str()), (1, "noop"), "{told}");
+        }
+        // One list behind another, words between them.
+        let two = format!("{LFM2_CALLS}\nThen:\n{PYTHON_CALLS}[last()]<|tool_call_end|>");
+        let calls = super::parse_untyped(&two).expect("parses");
+        let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["search_flights", "noop", "last"]);
+        // The calls read before one that was cut off stand.
+        let cut = format!("{LFM2_CALLS}{PYTHON_CALLS}[last(a='");
+        assert_eq!(super::parse_untyped(&cut).expect("parses").len(), 2);
         // Cut off, or no list of calls: nothing is guessed.
         for none in [
             "<|tool_call_start|>[write(text='a'",

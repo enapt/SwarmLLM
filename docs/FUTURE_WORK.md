@@ -3334,7 +3334,10 @@ and what bounds it: `docs/invariants/inference.md` § "A block drafter where a s
 3. **The reply learner's words as branches** of the drafter's tree: the learner took one question from 8.6 to 14.5 tok/s over four askings, and where the drafter sits it does not run.
 4. **Three computers**: the middle one's layers are missing too; its share would come with 2.
 5. **More models, each measured before it is pinned** (`block_drafter::{PINNED, AT_THE_END}`): Ornith 1.5 35B A3B (4.5 million downloads; `na0x2c6/Ornith-1.5-35B-A3B-DFlash-GGUF` Q8_0, 421 MB, SHA-256 fe60bd77ad7eb65a1357c8b959d053ef528e38a4b883a8f175afa8698ce83a6a,
-   header read 2026-12-27: 6 layers, block 16, target layers 2-38 of 40, the shape of the pinned Qwen 3.5 35B's), Qwen3-Coder-30B-A3B (`Anbeeld/Qwen3-Coder-30B-A3B-DFlash-GGUF`). The 35B does not fit the test laptop: measure it over two computers.
+   header read 2026-12-27: 6 layers, block 16, target layers 2-38 of 40, the shape of the pinned Qwen 3.5 35B's). The 35B does not fit the test laptop: measure it over two computers.
+   **Qwen3-Coder-30B-A3B is measured and not pinned** (`Anbeeld/Qwen3-Coder-30B-A3B-DFlash-GGUF` Q4_K_M, 287 MB; Q2_K of the model on the 8 GB card, 2027-01-02, two runs an arm, with / without): code 42-47 / 49-50,
+   an explanation 64 / 52-58, a story 60-62 / 53-59, the rest level. A check of four rows cost 47 ms beside a step of 16-20, since its experts lie half in ordinary memory and each row wakes others. On a card that
+   holds the model whole (12 GB and more at Q2_K), and where a split of it ends, it is not measured.
 
 **Keep:**
 - **Prior art:** vLLM drafts on the last pipeline stage and relays every target layer's raw rows to it (#50514 for EAGLE-3, #66177 for DFlash);
