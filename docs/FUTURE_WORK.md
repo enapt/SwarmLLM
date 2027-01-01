@@ -47,8 +47,7 @@ and a model-independent speed lever every night that reaches processors and the 
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.372, first**: what a Mac owner's graphics chip does with a prompt of ~2,000 tokens (#1: `apple_graphics` in `/api/admin/peers`); what the reported virtual machine's host gives back now (#793: `host_asked`, tens of seconds); `expert_banks` of a split's part (#366 (5));
-  a Mac owner's prompt with `SWARMLLM_APPLE_GRAPHICS` on and off (#1).
+- **Owed from v0.3.372, first**: why a Mac's `last_prompt` told of 32 calls after a Qwen3.5 4B prompt (#1; the graphics themselves were read on a real chip 2027-01-01 and are right, `docs/plans/apple_gpu.md`); what the reported virtual machine's host gives back now (#793: `host_asked`, tens of seconds); `expert_banks` of a split's part (#366 (5)).
 - **Owed from v0.3.370**: on somebody else's computer, a mixture beside a card (#366 (5): `a bank's step timed both ways`), a long question beside one (#829) and a chat's next turn (#830).
 - **Owed from v0.3.369**: #827 on a Windows computer short of memory; a mixture
   beside a card on Linux (#663's log line, #824's `registered_mb`).

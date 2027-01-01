@@ -222,7 +222,11 @@ The judge is llama.cpp on a card, whose activations are floats as the chip's are
 its card build puts it third. The two builds of llama.cpp are as far apart there (1.0 to 2.2 a score over the last five positions) as ours are from either. So a Gemma's near choice is judged
 by both builds, or not at all. The first thing to run was that control, not the kernels.
 
-**To be read after the release that has it:** the first M-series peer's `apple_graphics`, and its prompt speed before and after.
+**On a real chip (2027-01-01, a Mac with an M-series chip in the swarm, updated by itself, asked over the swarm).** On, no trouble. Of one prompt of 1,754 tokens (Llama 3.2 3B) the graphics
+did 1,883 calls and the processor 77; the largest error of a product was 1% of the line, of an attention 19%. Six replies of up to 200 words (Llama 3.2 3B and Qwen3.5 4B; the three prompts
+above), word by word in llama.cpp: 471 of 475 and 595 of 598 its first choice, the widest gap 0.245.
+
+**Open:** after a Qwen3.5 4B prompt of 1,642 tokens `last_prompt` told of 32 calls, where hundreds were made: what ends a reading too early there (`Reading::a_forward_is_over`) is not known.
 
 **Prior art:** Firefox's `DriverCrashGuard` (a mark flushed before a risky step, read by the next start) and Chromium's GPU process (crashes
 counted, then software). The trap both name, a user's own kill that looks like a crash, is what 7 is for.
