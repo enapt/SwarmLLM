@@ -62,6 +62,16 @@ const QWEN36_27B: PinnedDrafter = PinnedDrafter {
     sha256: "1a13e32db05bac10ce6d060370f5c5006178f19c60955ab619c669bfb67c760d",
 };
 
+const QWEN38_27B: PinnedDrafter = PinnedDrafter {
+    target_name: "Qwen3.8 27B",
+    target_architecture: "qwen35",
+    target_width: 5120,
+    repo: "z-lab/Qwen3.8-27B-DFlash2-GGUF",
+    file: "Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+    size_bytes: 1_143_006_816,
+    sha256: "1a25c56858e1ebe93f2718ac1d49d1151f9323325c1bbfd6209370f4db131ebd",
+};
+
 /// Of 4 bits since 2027-01-02: beside the 9B on an 8 GB card, where its Q8_0 (1.4 GB) did not
 /// fit, replies are twice as fast. `oneiron-dev`'s DFlash 2 (867 MB) kept 2.84 guesses a round
 /// against 2.73 and its draft took 8.6 ms against 7.7: level, for 100 MB more of the card.
@@ -355,15 +365,7 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
         size_bytes: 1_647_944_672,
         sha256: "703529e40dc132fca3992a151c5e78d7644c377da48f433c5360560764d9b957",
     },
-    PinnedDrafter {
-        target_name: "Qwen3.8 27B",
-        target_architecture: "qwen35",
-        target_width: 5120,
-        repo: "z-lab/Qwen3.8-27B-DFlash2-GGUF",
-        file: "Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
-        size_bytes: 1_143_006_816,
-        sha256: "1a25c56858e1ebe93f2718ac1d49d1151f9323325c1bbfd6209370f4db131ebd",
-    },
+    QWEN38_27B,
 ];
 
 /// Gemma 4's own helpers (#745, `split::shared_kv_head`), Q8_0 conversions of
@@ -401,9 +403,8 @@ pub(crate) const HELPERS: &[PinnedDrafter] = &[
 ];
 
 /// Block drafters that sit beside a model's END, on a card or a processor, and guess for whoever leads the split (#772, `split::end_drafter`), short of the
-/// near layers' rows. Measured there: gpt-oss-20b, Qwen 3.5 4B and 9B, Qwen3 14B and 8B, Muse Glimmer 1.5 30B, Ornith 1.5 9B. The Qwen3 4B's, the 35Bs' and Qwen 3.6 27B's are the same drafter of the same family,
-/// taken on that: where one guesses badly for a split, the asker's own choice (`pipeline::whose_round`, #786) stops paying for it. Not Qwen 3.8
-/// 27B's, a DFlash 2, measured in no split's end.
+/// near layers' rows. Measured there: gpt-oss-20b, Qwen 3.5 4B and 9B, Qwen3 14B and 8B, Qwen 3.8 27B, Muse Glimmer 1.5 30B, Ornith 1.5 9B. The Qwen3 4B's, the 35Bs' and Qwen 3.6 27B's are the same drafter of the same family,
+/// taken on that: where one guesses badly for a split, the asker's own choice (`pipeline::whose_round`, #786) stops paying for it.
 /// gpt-oss-20b's is a Q5_K_M conversion of z-lab's weights (8 layers, block 8, target layers 1, 6, 11, 16, 21 of 24), the file itself hashed
 /// 2026-12-26. It does not go beside a whole model or a first segment (measured nowhere, and a first segment on an 8 GB card has no room for it).
 pub(crate) const AT_THE_END: &[PinnedDrafter] = &[
@@ -419,6 +420,7 @@ pub(crate) const AT_THE_END: &[PinnedDrafter] = &[
     QWEN36_35B,
     QWEN35_35B,
     QWEN36_27B,
+    QWEN38_27B,
     QWEN35_9B,
     QWEN35_4B,
     QWEN3_14B,
@@ -1303,10 +1305,10 @@ mod tests {
             q38.size_bytes < 1_200_000_000,
             "its Q4_K_M: the Q8_0 takes 913 MB more beside the model for 2% more words a check"
         );
-        assert_eq!(
-            pinned_for(PINNED, Some("Qwen3.8-27B"), "qwen35", 5120),
-            Some(q38)
-        );
+        for pins in [PINNED, AT_THE_END] {
+            let p = pinned_for(pins, Some("Qwen3.8-27B"), "qwen35", 5120);
+            assert_eq!(p, Some(q38));
+        }
         assert_eq!(
             pinned_for(PINNED, Some("Qwen3.5 27B"), "qwen35", 5120),
             None

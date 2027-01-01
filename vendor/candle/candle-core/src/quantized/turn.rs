@@ -281,6 +281,8 @@ pub struct Turns {
     groups: Option<(usize, usize)>,
     /// By the weights' width, and whether their heads are in another order.
     made: HashMap<(usize, bool), Arc<Turn>>,
+    /// The widths of all of them together ([`MOST_COLUMNS`]).
+    columns: usize,
 }
 
 /// The weights every reader of which multiplies by it through a [`super::QMatMul`],
@@ -418,7 +420,7 @@ impl Turns {
             crate::bail!("an output tied to a token table that is not turned")
         }
         let names = turned.into_iter().chain(back).collect();
-        Ok(Some(Self { signs, block, names, groups, made: Default::default() }))
+        Ok(Some(Self { signs, block, names, groups, made: Default::default(), columns: 0 }))
     }
 
     /// How tensor `name`, of `shape`, is stored.
@@ -431,11 +433,15 @@ impl Turns {
         if let Some(turn) = self.made.get(&(width, groups.is_some())) {
             return Ok(Stored::Turned(turn.clone()));
         }
+        let columns = self.columns.saturating_add(width);
+        if columns > MOST_COLUMNS {
+            crate::bail!("{name} is turned and {width} wide, more columns than are read of one file")
+        }
         let heads = groups.map(|(values, keys)| Heads { each: width / values, groups: keys, repeats: values / keys });
         let plain;
         let signs = match self.signs.get(&width) {
             Some(signs) => signs,
-            None if self.signs.is_empty() && width <= WIDEST_UNSIGNED => {
+            None if self.signs.is_empty() => {
                 plain = vec![1i8; width];
                 &plain
             }
@@ -443,12 +449,14 @@ impl Turns {
         };
         let turn = Arc::new(Turn::new(signs, self.block, heads)?);
         self.made.insert((width, groups.is_some()), turn.clone());
+        self.columns = columns;
         Ok(Stored::Turned(turn))
     }
 }
 
 const TOKEN_TABLE: &str = "token_embd.weight";
 
-/// A file that gives no signs gives no widths either: a width past this is not made
-/// room for on a header's word.
-const WIDEST_UNSIGNED: usize = 1 << 20;
+/// The most columns one file's turns have together, a float each and kept as long as the
+/// header is. A model's are some tens of thousands, its layers sharing a few widths; a header
+/// that named a width of its own for each of thousands of tensors had gigabytes made for it.
+const MOST_COLUMNS: usize = 1 << 20;

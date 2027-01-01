@@ -3155,6 +3155,9 @@ run it alone, and a shrinking disk gives back the least run first →
 - *Its disk may not have the room*: its owner chose 91 GB of what it holds, and a part goes only while another computer holds it.
   Then the card's window alone is taken, and the 35B still lacks layers.
 - *One run a day* is a limit for a swarm of many cards; this one has a single large card, so the second model waits a day.
+- *Downloads can be made up* (security review, 2027-01-02): a model's share is of the LARGEST count on the list (`popular::share_of`), so one inflated count
+  shrinks everybody's. Weigh by rank, or hold the ratio. And a mixture counts as runnable by the largest memory any one computer STATES
+  (`coverage::most_memory_beside_a_card_mb`, unclamped, as the swarm's sum of cards has always been): hold it to what that computer was seen to carry.
 
 **Keep:** two models trade places only where one is worth a third more; the 27B was given back on 12-30 by the order the storage
 limit uses, not by the use rule, so both had to change.
@@ -3317,7 +3320,7 @@ wakes no expert on a processor, which is what made gpt-oss no faster on 8 GB.
 
 **Now:** gpt-oss-20b cut at layer 14, 140 ms apart, first askings: 10.5 / 9.5 tok/s on code / prose against 6.0 / 5.4 with v0.3.362's guesser; 1 ms apart 27.8 / 20.9 against 15.6 / 19.5. Qwen 3.5 4B 18.7 / 21.3 against 7.6 / 7.0, 9B 20.7 / 10.7 against 5.7 / 5.2. No new row on the wire. On a
 PROCESSOR's end too since 2026-12-27: 4B 15.6 / 15.1 s → 8.1 / 7.1 (80 words, 140 ms apart), gpt-oss 14.3 / 15.2 → 12.1 / 12.3. Qwen3 14B with a DFlash 2 (first layers on a processor): 19.5 / 19.3 s → 9.2 / 12.0 where it ends on a card, Qwen3 8B 11.8 / 12.1 → 3.3 / 4.6, Qwen3 4B 8.1 / 7.7 → 3.6 / 3.7, Ornith 1.5 9B 13.9 / 14.7 → 5.2 / 7.0 and its uncensored copy
-13.1 / 12.3 → 5.8 / 5.0; an uncensored copy takes the drafter of the model it was. What was built, the tables
+13.1 / 12.3 → 5.8 / 5.0; an uncensored copy takes the drafter of the model it was. Qwen 3.8 27B since 2027-01-02: 3.1-3.6 words a round instead of 1.3-1.7. What was built, the tables
 and what bounds it: `docs/invariants/inference.md` § "A block drafter where a split ends".
 
 **Left, in order:**

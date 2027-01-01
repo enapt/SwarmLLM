@@ -2621,10 +2621,15 @@ const PYTHON_CALLS: &str = "<|tool_call_start|>";
 /// Python calls, each argument by its name and its value as Python writes it (its chat
 /// template's `render_tool_calls`; llama.cpp `common_chat_dialect_lfm2`). A list with no
 /// closing marker was cut off and is skipped, as [`try_gemma4`] skips one. Behind another
-/// format's opening it is an argument's text, a file about these calls say.
+/// format's opening, or in an object that has begun to name its call, it is an argument's
+/// text: a page the model was given and copies must not become the call it makes.
 fn try_python_calls(text: &str) -> Option<Vec<ParsedToolCall>> {
     let (ahead, _) = text.split_once(PYTHON_CALLS)?;
-    if ahead.contains("<tool_call>") || ahead.contains(QWEN_XML_FUNCTION) {
+    // `functools` is a word of Python's too: its call has an object behind it.
+    let opens = |m: &&str| ![PYTHON_CALLS, "functools"].contains(m) && ahead.contains(*m);
+    let of_an_object = ["\"name\"", "'name'", "\"arguments\"", "\"parameters\""];
+    let an_object = ahead.contains('{') && of_an_object.iter().any(|key| ahead.contains(key));
+    if an_object || FRAMED_CALL_MARKERS.iter().any(opens) {
         return None;
     }
     let lists = text.split(PYTHON_CALLS).skip(1);
@@ -3549,10 +3554,24 @@ mod tests {
         let args: serde_json::Value = serde_json::from_str(&calls[0].arguments).unwrap();
         let meant = serde_json::json!({"text": "a = 1\nb = (2, 3)", "mode": "append"});
         assert_eq!(args, meant);
-        // Inside another family's call it is what that call writes.
-        let quoted = r#"<tool_call>{"name":"write","arguments":{"text":"<|tool_call_start|>[x()]<|tool_call_end|>"}}</tool_call>"#;
-        let calls = super::parse_untyped(quoted).expect("parses");
-        assert_eq!((calls.len(), calls[0].name.as_str()), (1, "write"));
+        // Inside another family's call it is what that call writes: text the model was given.
+        let call =
+            r#"{"name":"write","arguments":{"text":"<|tool_call_start|>[x()]<|tool_call_end|>"}}"#;
+        for quoted in [
+            format!("<tool_call>{call}</tool_call>"),
+            format!("[TOOL_CALLS][{call}]"),
+            format!("<|python_tag|>{call}"),
+            format!("functools[{call}]"),
+            call.to_string(),
+        ] {
+            let calls = super::parse_untyped(&quoted).expect("parses");
+            let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, ["write"], "{quoted}");
+        }
+        // Words ahead of a call are no other call's opening.
+        let told = "With functools.reduce({}):\n<|tool_call_start|>[noop()]<|tool_call_end|>";
+        let calls = super::parse_untyped(told).expect("parses");
+        assert_eq!((calls.len(), calls[0].name.as_str()), (1, "noop"));
         // Cut off, or no list of calls: nothing is guessed.
         for none in [
             "<|tool_call_start|>[write(text='a'",

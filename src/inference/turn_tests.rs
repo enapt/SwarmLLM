@@ -317,6 +317,40 @@ fn a_word_for_turned_weights_this_build_does_not_know_is_refused() {
     assert_eq!(Value::Bool(true).value_type(), ValueType::Bool);
 }
 
+/// **What a header's turned weights are made room for is bounded for the file, not a tensor**:
+/// without signs of its own a header of some hundred bytes a tensor named a width for each, and
+/// every one was made and kept. A model's own few widths are all read.
+#[test]
+fn a_header_has_room_made_for_a_models_widths_and_no_more() {
+    use candle_core::quantized::turn::Stored;
+    let names: Vec<String> = (0..200).map(|n| format!("blk.{n}.attn_q.weight")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let unsigned = || {
+        let mut metadata = said(&names);
+        let mode = Value::String("identity".into());
+        metadata.insert("prism.hadamard.sign_mode".into(), mode);
+        Turns::read(&metadata).unwrap().unwrap()
+    };
+    let made = |widths: &mut dyn Iterator<Item = usize>| -> usize {
+        let mut turns = unsigned();
+        let stored = names.iter().zip(widths).map(|(name, width)| {
+            match turns.stored(name, &candle_core::Shape::from((1, width))) {
+                Ok(Stored::Turned(_)) => width,
+                _ => 0,
+            }
+        });
+        stored.sum()
+    };
+    let largest = [2048usize, 5120, 6144, 17_408, 16_384, 53_248];
+    assert_eq!(
+        made(&mut largest.into_iter()),
+        largest.iter().sum::<usize>()
+    );
+    let asked = made(&mut (1..).map(|n| n * BLOCK));
+    assert!(asked <= 1 << 20, "{asked} columns made");
+    assert_eq!(made(&mut std::iter::once(1 << 21)), 0);
+}
+
 /// **The card turns an input to the processor's bits, and multiplies as it does**: the
 /// kernels PTQ1_0 has of its own (1 to 16 rows) and the ones every format shares, more
 /// rows than a check of guesses has, a width of several blocks of threads, and a group.
@@ -392,7 +426,15 @@ fn cuda_turned_weights_multiply_as_on_the_processor() {
                     let before = rows_tc_products();
                     let got = flat(&there.forward(&some).unwrap());
                     let want = flat(&all.narrow(0, 0, rows).unwrap());
-                    assert_near(&got, &want, 0.012, &what);
+                    // The card's Q4_0 takes its zero point off by the sum of the input's own
+                    // values, not of the rounded ones it multiplied (ggml's `quantize_q8_1`):
+                    // the block's rounding comes back eightfold, 2.4 times the processor's.
+                    let off = if dtype == GgmlDType::Q4_0 {
+                        0.03
+                    } else {
+                        0.012
+                    };
+                    assert_near(&got, &want, off, &what);
                     let few = (4..=16).contains(&rows) || (rows == 3 && n >= 5120);
                     let tc = few && width % 512 == 0;
                     if (rows <= 8 || tc) && dtype == GgmlDType::Ptq1_0 {

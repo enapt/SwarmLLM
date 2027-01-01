@@ -11816,6 +11816,11 @@ weight's (`data`, `rows_bytes`, a GGUF written) is an error, and so is a header 
 forgets the turn must fail, never answer. One `Turn` is shared by the weights of one width, so a group of products (q, k, v; gate and up)
 turns its input once.
 
+**What a header is made room for is bounded for the FILE** (`turn::MOST_COLUMNS`, a million columns; a 27B has some tens of thousands). A turn keeps a float a
+column for as long as the header is held, and the header is read in the daemon itself, off Hugging Face and off other computers. A first form, never released, bounded one
+width: a header without signs that named another width for each of 4,000 tensors, 380 KB of it, had 16 GB made (security review, 2027-01-02). Guard
+`a_header_has_room_made_for_a_models_widths_and_no_more`.
+
 **The linear-attention output's heads are in another order too** (`gdn_v_grouped`): the input arrives repeat by repeat and is read group by
 group (`turn::Heads`), inside the turn.
 
@@ -15596,6 +15601,16 @@ second to the 30th of 32):
 | a DFlash 2 trained by others (`oneiron-dev/Ornith-1.5-9B-DFlash2-GGUF`, 867 MB) | 4.9, 5.0 / 6.8, 6.7 | 7.9, 7.3 / 7.8, 8.8 |
 
 The DFlash 2 kept no more and takes 97 MB more, so the makers' is pinned.
+
+**Qwen 3.8 27B, its makers' DFlash 2** (`z-lab/Qwen3.8-27B-DFlash2-GGUF` Q4_K_M, 1,143 MB, 5 layers, block 8, reading layers 5, 19, 33, 47 and 61 of 64; the model at IQ2_XXS, layers 0-25 on the
+processor, 26-63 on the card, so three of the five; 2027-01-02, 80 words, both orders, `~/swarmllm-gate/n0102/split38.sh`). It was the one popular drafter with no seat at an end, for want of this measurement:
+
+| at the far end, 140 ms apart | code | prose |
+|---|---|---|
+| the reply learner | 26.9, 26.1 s; 1.3-1.4 words a round | 21.9, 22.3 s; 1.6-1.7 |
+| the drafter | 18.4, 15.3 s; 3.2-3.6 | 14.9, 14.4 s; 3.0-3.1 |
+
+A round there was 600 to 800 ms, most of it the first layers on a processor at 35-55 ms a row: where those sit on a card the words a round are what counts.
 
 **Qwen3.5 2B and Qwen3 1.7B, whole, with a DFlash 2** (`oneiron-dev`'s, Q4_K_M; one binary, 2026-12-31, the i7-12700H or the 3070 alone, tokens a second, two rounds each; story / code / explanation / a long
 text summed up, listed, asked about):

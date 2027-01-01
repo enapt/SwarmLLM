@@ -13189,8 +13189,8 @@ mod card_quantized_products {
                 let w = Tensor::from_vec(values(own * k), (own, k), &Device::Cpu).unwrap();
                 let q = QTensor::quantize(&w, dtype).unwrap();
                 let row = q.storage_size_in_bytes() / own;
-                let all = q.data().unwrap().iter().copied().cycle();
-                let all: Vec<u8> = all.take(n * row).collect();
+                let its = q.data().unwrap().into_owned();
+                let all: Vec<u8> = its.into_iter().cycle().take(n * row).collect();
                 let all = QStorage::from_data(all.into(), &card, dtype).unwrap();
                 let q = QTensor::new(all, (n, k)).unwrap();
                 let bytes = q.storage_size_in_bytes();

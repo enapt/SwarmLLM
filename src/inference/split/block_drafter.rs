@@ -272,6 +272,12 @@ fn drafter_kernels_on() -> bool {
     if COMPOSED_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
+    drafter_kernels_wanted()
+}
+
+/// [`drafter_kernels_on`] as the switch has it: what the cache goes by, which the composed
+/// attention reads too wherever a kernel stands aside.
+fn drafter_kernels_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_BLOCK_KERNELS").map_or(true, |v| v.trim() != "0"))
 }
@@ -2596,7 +2602,7 @@ fn cache_kept_in(
 ) -> KvStorage {
     use crate::inference::decode_attn;
     if on_a_card
-        && drafter_kernels_on()
+        && drafter_kernels_wanted()
         && crate::inference::layers::kv_half_on_card_enabled()
         && decode_attn::tree_kernel_enabled()
         && decode_attn::tree_rows_tiled(1)
@@ -3840,7 +3846,7 @@ mod tests {
 
     /// On a card a drafter's layers run on the kernels the models' own layers and trees have,
     /// and on one of its own for the convolution: its rows are the composed ones', over a few
-    /// rounds of blocks and context, to what halves in the cache round off. A window the cache
+    /// rounds of blocks and context, out of a cache of halves either way. A window the cache
     /// has outgrown is cut once for the block there, so a few positions of hundreds differ.
     ///
     /// ⚠ Needs a card: look for no SKIPPED line.
@@ -3931,12 +3937,15 @@ mod tests {
             let values = if kept_as == eight { 10 } else { 0 };
             assert_eq!(heads, 18 + values, "projections of {kept_as:?}");
             assert_eq!(convolved > 0, convolutions, "{convolved} convolutions");
-            for (at, (a, b)) in composed.iter().zip(&on_kernels).enumerate() {
-                assert!(
-                    (a - b).abs() <= off * a.abs().max(1.0),
-                    "convolutions {convolutions}, {read_before} read: value {at} {a} composed, {b}"
-                );
-            }
+            let apart = |(a, b): (&f32, &f32)| (a - b).abs() / a.abs().max(1.0);
+            let apart = composed.iter().zip(&on_kernels).map(apart);
+            let (at, most) = (apart.enumerate())
+                .reduce(|m, v| if v.1 > m.1 { v } else { m })
+                .unwrap();
+            let what = format!("convolutions {convolutions}, {kept_as:?}, {read_before} read");
+            eprintln!("{what}: {most:.1e} apart at most");
+            let (a, b) = (composed[at], on_kernels[at]);
+            assert!(most <= off, "{what}: value {at} {a} composed, {b}");
         }
         Ok(())
     }
