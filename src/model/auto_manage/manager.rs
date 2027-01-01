@@ -444,11 +444,14 @@ pub struct AutoShardManager {
     /// download pass last summed it (`vram::global_pool_vram_mb`, once a cycle
     /// — on a node without a card each reading runs `nvidia-smi`); 0 until
     /// then. What a model is tried on is held to it (`unused::the_cards_could_run`,
-    /// #452). The highest reading of the last [`super::unused::CARD_POOL_HELD_FOR`]
-    /// (`unused::card_pool_held`), never a card computer's restart.
-    pub(super) swarm_card_mb: std::sync::atomic::AtomicU64,
-    /// The highest card pool read, and when (`unused::card_pool_held`).
-    pub(super) card_pool_peak: std::sync::Mutex<Option<(u64, std::time::Instant)>>,
+    /// #452). The highest reading of the last [`super::unused::CARD_POOL_HELD_FOR`],
+    /// never a card computer's restart.
+    pub(super) swarm_card_mb: super::unused::HighestLately,
+    /// The most memory ONE computer that runs models on a card says it could
+    /// give a model, card and machine together
+    /// (`coverage::most_memory_beside_a_card_mb`), read and kept as the line
+    /// above: what a mixture of experts is held to.
+    pub(super) most_beside_a_card: super::unused::HighestLately,
     /// The bytes of holes in models people run outside the swarm this computer
     /// chose to fetch over the last day (`coverage::HoleRepairs`, #491): taken
     /// only by `select_within_budget`, for a part
@@ -754,8 +757,8 @@ impl AutoShardManager {
             targets_seen,
             room_wanted: std::sync::Mutex::new(None),
             placed_room_unmet: Default::default(),
-            swarm_card_mb: std::sync::atomic::AtomicU64::new(0),
-            card_pool_peak: std::sync::Mutex::new(None),
+            swarm_card_mb: Default::default(),
+            most_beside_a_card: Default::default(),
             hole_repairs: Default::default(),
             outside_runs,
             runs_here: Default::default(),
@@ -1758,20 +1761,14 @@ impl AutoShardManager {
 
         // Log global pool capacity for visibility
         let pool_vram = global_pool_vram_mb(&self.shared_state);
-        let held = {
-            let mut peak = self
-                .card_pool_peak
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let next = super::unused::card_pool_held(*peak, pool_vram, std::time::Instant::now());
-            *peak = Some(next);
-            next.0
-        };
-        self.swarm_card_mb
-            .store(held, std::sync::atomic::Ordering::Relaxed);
+        let held = self.swarm_card_mb.note(pool_vram);
+        let beside_a_card = self
+            .most_beside_a_card
+            .note(self.most_memory_beside_a_card_mb());
         tracing::debug!(
             pool_vram_mb = pool_vram,
             held_mb = held,
+            beside_a_card_mb = beside_a_card,
             peers = self.shared_state.peer_registry.len(),
             "AutoShardManager: global VRAM pool"
         );
@@ -3872,10 +3869,11 @@ mod room_wanted {
     /// weighs a copy by.
     #[test]
     fn a_models_use_is_its_demand_by_the_square_root_and_one_for_outside() {
-        assert_eq!(AutoShardManager::use_value(0.0, false), 0.0);
-        assert_eq!(AutoShardManager::use_value(4.0, false), 2.0);
-        assert_eq!(AutoShardManager::use_value(4.0, true), 3.0);
-        assert_eq!(AutoShardManager::use_value(f64::NAN, true), 1.0);
+        assert_eq!(AutoShardManager::use_value(0.0, None), 0.0);
+        assert_eq!(AutoShardManager::use_value(4.0, None), 2.0);
+        assert_eq!(AutoShardManager::use_value(4.0, Some(0.0)), 3.0);
+        assert_eq!(AutoShardManager::use_value(4.0, Some(0.5)), 3.5);
+        assert_eq!(AutoShardManager::use_value(f64::NAN, Some(0.0)), 1.0);
     }
 
     /// A room this pass cannot complete takes no copy, and the copies listed

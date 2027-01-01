@@ -1547,10 +1547,10 @@ nobody ran for a day is never planned again (`unused::kept_on_the_cards`); an un
 **The rule** (`auto_manage::outside_runs`): a computer with a card takes ONE such model a day
 (`choose_an_outside_run`, once a download pass, a full disk's too): people run it outside, the swarm's cards could,
 nobody asks for it now, no chain is planned for it, an origin has it, and part of it is on no card. First one no
-computer can run, then the least missing. It must yield a run of a quarter of the model or more. `why_on_cards`
+computer can run, then the one people run most (#836), then the least missing. It must yield a run of a quarter of the model or more. `why_on_cards`
 answers WHY a model is planned, and for this reason (`OnCardsFor::AnOutsideRun`) the plan is this card's alone, with no
-processor tail, into the free room plus what prune's last pass said it would give back for such a run
-(`PartsKeptReport::room_for_an_outside_run`; computed in prune, never in the planner: prune's keep rules ask the
+processor tail (but a mixture one computer can run is taken whole, #836), into the free room plus what prune's last
+pass said it would give back for a run of THAT model (`PartsKeptReport::rooms_for_outside_runs`; computed in prune, never in the planner: prune's keep rules ask the
 planner, so it would call itself). The parts come through the ordinary room ask, one a pass
 (`RoomFor::Placed`), with `RoomAsk::outside_run` set.
 
@@ -1574,6 +1574,51 @@ planner, so it would call itself). The parts come through the ordinary room ask,
 A/B `SWARMLLM_OUTSIDE_RUNS=0`. Tests: `outside_runs::tests`. **Not measured on the fleet yet**: the effect expected is
 that a popular model runs at all (an estimate of 14-16 tok/s on code over two cards), read from the big card's
 advertised holdings after its first day on a release carrying this.
+
+### How MUCH people run a model decides whose place it takes (2027-01-01, FUTURE_WORK #836)
+
+**Seen**: on v0.3.372, every peer on it, the two most run models of the day's reading were refused (503,
+`SwarmShortOfMemory`) from the live node at 12:03-12:11Z: Qwen4 35B-A3B (113 million downloads a month, "room for about
+20 of its 40 layers") and Qwen3.8 27B (42 million, 55-57 of 64). The swarm's largest card, which has the room to run the
+first alone, had its disk full of smaller models run far less. Three causes, each found in the code and, for the
+third, in the log:
+1. *Every model on the list was worth the same* (`use_value`: plus ONE where people run it outside), and a tie keeps
+   what is here. So the first popular models a card took kept their place against any other, and the day's choice among
+   the rest went to the fewest bytes missing, which is the smallest model.
+2. *A mixture of experts was held to the cards' memory added up*: Qwen4 35B needs 22.1 GB by that estimate against
+   20.1 GB of cards, so it was never tried, though one computer can run it with its experts in ordinary memory.
+3. *Quiet for a day on a full disk, a popular model went first of all.* On 2026-12-30 08:31-08:36Z that computer's free
+   disk shrank by 57 GB and it gave back the 27B's 22 parts (`Cooled`, rank 1) before models run far less, which it had
+   taken a run of (rank 2).
+
+**The rule**:
+- `use_value(demand, outside)` = √demand + 1 + share, the share being √(downloads / the most run base's)
+  (`PopularSnapshot::share_of`, 0 to 1). So two models change places only where one is worth a third more
+  (`ASKED_MORE_BY`): of that day's list Qwen4 (2.0) takes the room of any model under 1.5, the 27B (1.61) of those under
+  1.21, and nothing else moves. Each ask is made with ITS model's value, room included (`rooms_for_outside_runs`).
+- `worth_trying` takes a mixture also where ONE computer that runs models on a card could hold it
+  (`the_swarm_could_run`, `most_memory_beside_a_card_mb`, the highest reading of 6 hours). A mixture is told by its
+  manifest's tensor names (`_exps.`): a model nobody here holds has no header to ask.
+- Such a run is planned whole on that computer (`takes_a_mixture_whole`, #787) where its room takes all of it, else the
+  card's window as before.
+- Past the storage ceiling a model people run that the swarm could run goes no earlier than a copy on its trial, whether
+  or not a run of it was taken; then its value decides. So past its OWNER's limit a spare copy of such a model outlasts the
+  last copy of one nobody ran for a day and nobody runs outside (weighed in review and kept: that one an origin gives
+  back, while the spare copy is what the card runs; a copy on its trial already had this place). Past the disk's reserve
+  alone a last copy never goes, as before.
+- The rooms of all models asking are read in one go, the one worth most first, the next only of the copies that went for
+  it: what goes for a model goes for any worth more. At worst, 20 models and 300 parts that would all go, 1.07 s in a
+  test build (53 ms a model; `outside_runs::tests::how_long_the_rooms_take_to_read`, ignored), once a prune pass.
+
+**What a change must keep**: the margin and the tie (shares lie between 1 and 2, so at most two such swaps follow one
+another and none comes back); a copy goes only while another computer holds the part; a model off the list for a day
+loses its share, never its one; demand from the swarm's own people still outweighs the list from 1 upward.
+
+Prior art: TinyLFU admits by how often a thing is used (Caffeine, `BoundedLocalCache.admit`), a list of names is no
+frequency; Petals moves a span only past `balance_quality` 0.75; Fiddler (arXiv 2402.07033) and llama.cpp's `--n-cpu-moe`
+keep the experts in memory beside one card. A/B `SWARMLLM_OUTSIDE_SHARE=0` (the share and the ceiling's order),
+`SWARMLLM_WHOLE_MIXTURES=0` (the mixture's halves). Tests: `outside_runs::tests`,
+`unused::tests::a_mixture_is_tried_where_one_computer_with_a_card_could_run_it`. **Not measured on the fleet yet.**
 
 ### Room the disk lost is not filled again the same day (2026-12-22, FUTURE_WORK #666)
 
@@ -1982,7 +2027,7 @@ to be leaning much harder towards usable/popular/recent models".
   here) keeps the copy here and is never advertised (#389 (a)): a model the owner runs keeps the
   owner's copy, and other computers' unused copies go.
 - **What people run outside the swarm — TRY.** For a model this node holds none of: fetched when
-  the reading names it AND the swarm's online cards could hold it between them
+  the reading names it AND the swarm's online cards could hold it between them (or one computer a mixture, #836)
   (`AutoShardManager::worth_trying` → `unused::the_cards_could_run`: its estimate against
   `swarm_card_mb`, the download pass's once-a-cycle `global_pool_vram_mb`, 0 = unknown, anything
   goes — the 122B and 397B parts that took the 70B's room had been tried on cards that could not
@@ -2368,9 +2413,9 @@ against 30,000 on 12-02.
   computer advertises (its value is no model's, #389 (a)); never for a model nobody asks for or runs
   outside the swarm. The floor, the room's sum and the re-check before a copy goes read one `copy_floor`
   (the candidate carries `asked_less`).
-- **One value per model** (`AutoShardManager::model_value` = `use_value(demand_for, run_outside)`: the
-  demand by its square root, plus one where people run it outside the swarm and the swarm's cards could
-  run it, `worth_trying`). The room swap, a model held whole (#400), a placed copy (#534) and the
+- **One value per model** (`AutoShardManager::model_value` = `use_value(demand_for, outside_share)`: the
+  demand by its square root, plus one and its share where people run it outside the swarm and the swarm
+  could run it, `worth_trying`; the share since 2027-01-01, #836). The room swap, a model held whole (#400), a placed copy (#534) and the
   ceiling's order all weigh it; the download pass ranks by `1 + use_value` — never the holder count (a
   model held widely and run by nobody drew copies ahead of one people use). Outside popularity counts
   because the first build of this fix still refused Nemotron 3.5 Bolt's 99 MB on the Proxmox box (on

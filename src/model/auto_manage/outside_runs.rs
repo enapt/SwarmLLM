@@ -13,8 +13,8 @@
 //! use rule gives such a model's parts back.
 //!
 //! So a computer with a card takes ONE such model a day ([`TAKES_ONE_EVERY`]):
-//! the one no computer can run, or else the one with the least missing on
-//! cards. It plans its own run of it (`coverage::card_ranges`) into the room
+//! the one no computer can run, or else the one people run most, and of two
+//! run alike the one with the least missing on cards. It plans its own run of it (`coverage::card_ranges`) into the room
 //! prune would make by giving back models worth less
 //! (`coverage::model_value`), and keeps what it holds of it while people run
 //! the model outside ([`OutsideRuns::refresh`]) — past the use rule, but never
@@ -87,6 +87,10 @@ impl OutsideRuns {
     /// Is `model` the one taken last — the one that may still ask for room?
     fn is_the_newest(&self, model: &ModelId) -> bool {
         self.read(|runs| runs.last().is_some_and(|r| r.model == model.0))
+    }
+
+    fn newest(&self) -> Option<ModelId> {
+        self.read(|runs| runs.last().map(|r| ModelId(r.model.clone())))
     }
 
     /// Either way round in time: a clock set back must not end the day.
@@ -179,7 +183,7 @@ impl AutoShardManager {
 
     /// The bytes an outside run of `model` may fetch here: what is free, and
     /// for the newest run, or one not taken yet, what prune's last pass said
-    /// it would give back for one (`prune::room_for_an_outside_run`).
+    /// it would give back for it (`prune::rooms_for_outside_runs`).
     pub(super) fn room_an_outside_run_may_fill(&self, model: &ModelId) -> u64 {
         let state = &self.shared_state;
         let local = state.identity.node_id();
@@ -201,9 +205,24 @@ impl AutoShardManager {
                     .parts_kept_by
                     .load()
                     .as_ref()
-                    .map_or(0, |report| report.room_for_an_outside_run_now())
+                    .map_or(0, |report| report.room_for_an_outside_run_now(model))
             };
         free.saturating_add(given_back)
+    }
+
+    /// The models prune says each pass what it would give back for: the newest
+    /// run, and, on a day another may be taken, those it may be taken of.
+    pub(super) fn models_asking_outside_room(&self) -> Vec<ModelId> {
+        if !self.takes_outside_runs() {
+            return Vec::new();
+        }
+        let now = chrono::Utc::now().timestamp();
+        let mut models: Vec<ModelId> = self.outside_runs.newest().into_iter().collect();
+        if self.outside_runs.may_take_another(now) {
+            let more = self.models_an_outside_run_would_help();
+            models.extend(more.into_iter().map(|(manifest, _)| manifest.id));
+        }
+        models
     }
 
     /// The bytes of `manifest` no computer with a card holds.
@@ -246,8 +265,7 @@ impl AutoShardManager {
             .filter(|m| {
                 m.num_layers > 0
                     && !self.outside_runs.holds(&m.id)
-                    && self.worth_trying(&m.id, || Some(super::vram::card_weight_bytes(m)))
-                        == Some(true)
+                    && self.worth_trying(&m.id, || Some(super::unused::Need::of(m))) == Some(true)
                     && !self.asked_for(&m.id)
                     && self.may_adopt_unasked(m)
                     && state.can_fetch_shard_from_origin(&m.id)
@@ -281,6 +299,16 @@ impl AutoShardManager {
             return;
         }
         let mut wanted = self.models_an_outside_run_would_help();
+        // The model people run most first, then the least missing on cards. By
+        // the bytes missing alone, small models nobody had asked for took the
+        // days of the two most run ones (2027-01-01).
+        let share = |model: &ModelId| self.outside_share_where(true, model).unwrap_or(0.0);
+        wanted.sort_by(|(a, a_lacks), (b, b_lacks)| {
+            share(&b.id)
+                .total_cmp(&share(&a.id))
+                .then(a_lacks.cmp(b_lacks))
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
         let unread: Vec<ModelId> = wanted
             .iter()
             .filter(|(m, _)| {
@@ -307,12 +335,10 @@ impl AutoShardManager {
                 self.carry_curves.remove(&model);
             }
         }
-        // One nobody can run first, then the least missing on cards.
-        wanted.sort_by_key(|(m, missing)| {
-            let runs = self
-                .carried_layers(m, None)
-                .is_some_and(|carried| carried >= m.num_layers);
-            (runs, *missing, m.id.0.clone())
+        // Before all of them one nobody can run; the rest keep their order.
+        wanted.sort_by_cached_key(|(m, _)| {
+            self.carried_layers(m, None)
+                .is_some_and(|carried| carried >= m.num_layers)
         });
         for (manifest, missing) in &wanted {
             let Some((start, end)) = self.outside_run_here(manifest) else {
@@ -555,7 +581,7 @@ mod tests {
             popular,
         };
         scene.people_run(&[&scene.popular]);
-        scene.manager.swarm_card_mb.store(ceiling_for(80), Relaxed);
+        scene.manager.swarm_card_mb.note(ceiling_for(80));
         Some(scene)
     }
 
@@ -575,14 +601,20 @@ mod tests {
 
     impl Scene {
         fn people_run(&self, models: &[&ModelId]) {
+            let models: Vec<(&ModelId, u64)> = models.iter().map(|m| (*m, 0)).collect();
+            self.people_download(&models);
+        }
+
+        fn people_download(&self, models: &[(&ModelId, u64)]) {
             self.state
                 .models
                 .hf_popular
                 .store(Arc::new(PopularSnapshot {
                     bases: models
                         .iter()
-                        .map(|m| PopularBase {
+                        .map(|(m, downloads)| PopularBase {
                             model_id: m.0.clone(),
+                            downloads: *downloads,
                             ..Default::default()
                         })
                         .collect(),
@@ -598,8 +630,47 @@ mod tests {
                 .collect()
         }
 
+        /// A model held, sized and fetched as `popular` is.
+        fn another_like_the_popular(&self, name: &str) -> ModelId {
+            let registry = &self.state.model_registry;
+            let mut manifest = registry.get_manifest(&self.popular).unwrap();
+            let first = ShardId {
+                model_id: self.popular.clone(),
+                index: 0,
+            };
+            let keeper = registry.shard_holders(&first).remove(0);
+            manifest.id = ModelId(name.into());
+            let id = manifest.id.clone();
+            registry.register_manifest(manifest);
+            holds(&self.state, &id, &keeper, &[0, 1, 2, 3]);
+            let models = &self.state.models;
+            let copied = models.hf_sources.get(&self.popular).unwrap().clone();
+            models.hf_sources.insert(id.clone(), copied);
+            let copied = models.canonical_builds.get(&self.popular).unwrap().clone();
+            models.canonical_builds.insert(id.clone(), copied);
+            let copied = models.model_trust.get(&self.popular).unwrap().clone();
+            models.model_trust.insert(id.clone(), copied);
+            models
+                .header_fetch_retry_after
+                .insert(id.clone(), Instant::now() + Duration::from_secs(3600));
+            self.state
+                .model_process_pool
+                .test_cost_curve
+                .insert(id.clone(), CURVE);
+            id
+        }
+
         fn room(&self) -> u64 {
-            self.manager.room_for_an_outside_run(1.0, &[])
+            self.room_for(&self.popular)
+        }
+
+        fn room_for(&self, model: &ModelId) -> u64 {
+            let rooms = self.manager.rooms_for_outside_runs(1.0, &[]);
+            rooms
+                .iter()
+                .find(|(m, _)| m == model)
+                .expect("it may ask")
+                .1
         }
     }
 
@@ -748,6 +819,163 @@ mod tests {
             !s.manager.has_an_outside_run(&s.popular),
             "no room prune would make: no run taken, and the day stays open"
         );
+    }
+
+    /// #836: how MUCH people run a model decides between two they run. With one
+    /// worth for each on the list, the most run model of all took no room from
+    /// one run a ninth as much, and the first of them fetched kept its place.
+    #[tokio::test]
+    async fn an_outside_run_takes_the_room_of_a_model_people_run_far_less() {
+        let s = scene(true);
+        s.people_download(&[(&s.popular, 900), (&s.quiet, 100)]);
+        assert_eq!(s.room(), 8 * PART);
+        s.people_download(&[(&s.popular, 900), (&s.quiet, 500)]);
+        assert_eq!(s.room(), 0, "not by enough: two such would trade places");
+        s.people_download(&[(&s.popular, 100), (&s.quiet, 900)]);
+        assert_eq!(s.room(), 0, "run less");
+    }
+
+    /// Each model is told the room prune would make for IT, read in one go.
+    #[tokio::test]
+    async fn each_model_is_told_its_own_room() {
+        let s = scene(true);
+        let other = s.another_like_the_popular("other");
+        for (quiet, room_for_the_other) in [(1, 8 * PART), (100, 0)] {
+            s.people_download(&[(&s.popular, 900), (&other, 400), (&s.quiet, quiet)]);
+            assert_eq!(s.room(), 8 * PART);
+            assert_eq!(s.room_for(&other), room_for_the_other);
+        }
+    }
+
+    /// How long a pass reads the rooms of a full computer, 20 models asking
+    /// (`cargo dev-test how_long_the_rooms -- --ignored --nocapture`): 300
+    /// parts held, 900 tensors a manifest.
+    #[tokio::test]
+    #[ignore = "a timing, for a person to read"]
+    async fn how_long_the_rooms_take_to_read() {
+        let s = scene(true);
+        let local = s.state.identity.node_id().clone();
+        let registry = &s.state.model_registry;
+        let heavy = |id: &ModelId| {
+            let mut manifest = registry.get_manifest(id).unwrap();
+            for shard in &mut manifest.shards {
+                shard.tensors = (0..112)
+                    .map(|i| crate::types::ShardTensorEntry {
+                        name: format!("blk.{i}.ffn_gate.weight"),
+                        gguf_offset: 0,
+                        shard_offset: 0,
+                        size: 1,
+                    })
+                    .collect();
+            }
+            registry.register_manifest(manifest);
+        };
+        for n in 0..38 {
+            let id = s.another_like_the_popular(&format!("held{n}"));
+            holds(&s.state, &id, &local, &[0, 1, 2, 3, 4, 5, 6, 7]);
+            heavy(&id);
+        }
+        let asking: Vec<ModelId> = (0..20)
+            .map(|n| s.another_like_the_popular(&format!("asking{n}")))
+            .collect();
+        asking.iter().for_each(heavy);
+        let named: Vec<(&ModelId, u64)> = asking.iter().zip(1..).collect();
+        s.people_download(&named);
+        for _ in 0..3 {
+            let at = Instant::now();
+            let rooms = s.manager.rooms_for_outside_runs(1.0, &[]);
+            println!("{} models asked in {:?}", rooms.len(), at.elapsed());
+            let at = Instant::now();
+            s.manager.spare_for_any_room(1.0, &[]);
+            println!("the room told to others, once: {:?}", at.elapsed());
+        }
+    }
+
+    /// Of two such models nobody can run here, the one people run most takes
+    /// the day, though less of the other is missing.
+    #[tokio::test]
+    async fn the_model_people_run_most_takes_the_day() {
+        for (popular, other, first) in [(900, 400, "popular"), (400, 900, "other")] {
+            let s = scene(true);
+            let id = s.another_like_the_popular("other");
+            s.people_download(&[(&s.popular, popular), (&id, other)]);
+            s.manager.evaluate_and_prune().await;
+            s.manager.choose_an_outside_run().await;
+            let newest = s.manager.outside_runs.newest();
+            assert_eq!(newest, Some(ModelId(first.into())));
+        }
+    }
+
+    /// A mixture of experts one computer can run is taken whole there, where
+    /// prune makes the room; else the card's window, as of a dense model.
+    #[tokio::test]
+    async fn a_mixture_is_taken_whole_where_its_room_allows() {
+        for (experts, held, layers) in [(8, 8, 32), (0, 8, 16), (8, 6, 16)] {
+            let s = scene(true);
+            s.state.gguf_meta.insert(
+                s.popular.clone(),
+                crate::inference::split::GgufTensorMeta {
+                    expert_count: experts,
+                    ..super::super::test_support::header()
+                },
+            );
+            let local = s.state.identity.node_id().clone();
+            for index in held..8 {
+                let part = ShardId {
+                    model_id: s.quiet.clone(),
+                    index,
+                };
+                s.state.model_registry.remove_shard_holder(&part, &local);
+            }
+            assert_eq!(s.room(), u64::from(held) * PART, "fixture");
+            s.manager.evaluate_and_prune().await;
+            s.manager.choose_an_outside_run().await;
+            assert!(s.manager.has_an_outside_run(&s.popular));
+            let manifest = s.state.model_registry.get_manifest(&s.popular).unwrap();
+            let ((start, end), _) = s.manager.outside_run_planned_here(&manifest).unwrap();
+            assert_eq!(end - start, layers, "{experts} experts, {held} parts given");
+        }
+    }
+
+    /// Only a computer whose models run on its card counts as one a mixture
+    /// runs beside, however much memory another has.
+    #[tokio::test]
+    async fn the_most_memory_beside_a_card_is_a_card_computers() {
+        let s = scene(true);
+        peer_with_disk(&s.state, 3, Some(ceiling_for(500)), 0);
+        let most = s.manager.most_memory_beside_a_card_mb();
+        assert_eq!(most, ceiling_for(32));
+    }
+
+    /// A disk that shrank under its owner's files gives back the model people
+    /// run least first (#836): on 2026-12-30 the second most run model of all,
+    /// quiet here for a day, went before smaller ones run far less, which this
+    /// computer had taken a run of.
+    #[tokio::test]
+    async fn past_its_limit_a_computer_keeps_the_model_people_run_most() {
+        let s = loop {
+            let s = scene(true);
+            let local = s.state.identity.node_id().clone();
+            let part = ShardId {
+                model_id: s.popular.clone(),
+                index: 0,
+            };
+            holds(&s.state, &s.popular, &local, &[0]);
+            let holders = s.state.model_registry.shard_holders(&part);
+            if !s.manager.keeps_the_parts_last_copy(&part, &holders) {
+                break s;
+            }
+        };
+        write_sparse_shards(&s.state, &s.popular, [0], PART);
+        ran_here(&s.state, &s.popular, 4);
+        let days_ago = chrono::Utc::now().timestamp() - 2 * DAY_SECS;
+        s.manager.outside_runs.take(&s.popular, days_ago);
+        s.people_download(&[(&s.quiet, 900), (&s.popular, 100)]);
+        assert_eq!(s.manager.unused_verdict(&s.quiet, 1.0), Verdict::Cooled);
+        assert!(s.manager.ceiling_excess_bytes() > 0, "fixture");
+        s.manager.evaluate_and_prune().await;
+        assert_eq!(s.parts_here(&s.popular), Vec::<u32>::new());
+        assert_eq!(s.parts_here(&s.quiet).len(), 8);
     }
 
     /// #678: a run is let go once people stop running its model, on a computer

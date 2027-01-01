@@ -533,6 +533,57 @@ pub(crate) fn the_cards_could_run(card_bytes: u64, swarm_card_mb: u64) -> bool {
     swarm_card_mb == 0 || super::vram::estimate_card_vram_mb(card_bytes) <= swarm_card_mb
 }
 
+/// What a model needs of the swarm's computers, as [`AutoShardManager::worth_trying`]
+/// weighs it.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Need {
+    /// The bytes a card holds of it (`vram::card_weight_bytes`).
+    pub card_bytes: u64,
+    /// A mixture of experts, by its manifest's tensor names (a model nobody
+    /// here holds has no header here to ask).
+    pub experts: bool,
+}
+
+impl Need {
+    pub(super) fn of(manifest: &crate::types::ModelManifest) -> Self {
+        Self {
+            card_bytes: super::vram::card_weight_bytes(manifest),
+            experts: manifest
+                .shards
+                .iter()
+                .flat_map(|shard| shard.tensors.iter())
+                .any(|tensor| tensor.name.contains("_exps.")),
+        }
+    }
+}
+
+/// A figure read once a download pass and kept at its highest for
+/// [`CARD_POOL_HELD_FOR`] ([`card_pool_held`]): a computer restarting is not
+/// the swarm losing it. 0 until first read.
+#[derive(Default)]
+pub(super) struct HighestLately {
+    mb: std::sync::atomic::AtomicU64,
+    peak: std::sync::Mutex<Option<(u64, std::time::Instant)>>,
+}
+
+impl HighestLately {
+    pub(super) fn mb(&self) -> u64 {
+        self.mb.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Take this pass's reading; returns what is held.
+    pub(super) fn note(&self, reading: u64) -> u64 {
+        let mut peak = self
+            .peak
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let held = card_pool_held(*peak, reading, std::time::Instant::now());
+        *peak = Some(held);
+        self.mb.store(held.0, std::sync::atomic::Ordering::Relaxed);
+        held.0
+    }
+}
+
 /// How long the swarm's card pool keeps its highest reading (review
 /// 2026-12-17): a card computer restarting for a few minutes is not the swarm
 /// losing its card. Read live, a model only the cards together could run
@@ -811,28 +862,37 @@ pub(crate) fn held_before(
 impl AutoShardManager {
     /// Is `model_id` worth TRYING for what people run outside the swarm (#452)?
     /// The day's reading names it ([`crate::daemon::SharedState::popular_outside_the_swarm`],
-    /// `None` without a fresh one) AND the swarm's cards could run it
-    /// ([`the_cards_could_run`]; `card_bytes`, asked only for a model the
+    /// `None` without a fresh one) AND the swarm's computers could run it
+    /// ([`Self::the_swarm_could_run`]; `need`, asked only for a model the
     /// reading names, `None` where its manifest is unknown). The one answer the
     /// download pass's room (`scoring::is_scarce`'s `run_outside`) and
     /// [`Self::unused_verdict`] read — never the reading alone.
     pub(super) fn worth_trying(
         &self,
         model_id: &ModelId,
-        card_bytes: impl FnOnce() -> Option<u64>,
+        need: impl FnOnce() -> Option<Need>,
     ) -> Option<bool> {
         self.shared_state
             .popular_outside_the_swarm(model_id)
-            .map(|named| {
-                named
-                    && card_bytes().is_none_or(|bytes| {
-                        the_cards_could_run(
-                            bytes,
-                            self.swarm_card_mb
-                                .load(std::sync::atomic::Ordering::Relaxed),
-                        )
-                    })
-            })
+            .map(|named| named && need().is_none_or(|need| self.the_swarm_could_run(need)))
+    }
+
+    /// Could the swarm's online cards run a model between them, or, a mixture
+    /// of experts, one computer alone: its card, and the experts a token seldom
+    /// reads in its memory ([`Self::most_beside_a_card`])?
+    ///
+    /// Weighed by the cards alone, Qwen4 35B-A3B, the most downloaded model of
+    /// all, was 2 GB past two cards of 8 and 12 GB and never tried, on a swarm
+    /// whose larger card stood in a computer with room for it twice over; the
+    /// 8 GB one had written 18-36 tokens a second of it alone (2027-01-01).
+    /// Prior art: Fiddler (arXiv 2402.07033), llama.cpp's `--n-cpu-moe`.
+    fn the_swarm_could_run(&self, need: Need) -> bool {
+        let one_computer = self.most_beside_a_card.mb();
+        the_cards_could_run(need.card_bytes, self.swarm_card_mb.mb())
+            || (need.experts
+                && super::coverage::whole_mixtures_on()
+                && one_computer > 0
+                && the_cards_could_run(need.card_bytes, one_computer))
     }
 
     /// Fold what this node saw of each model's use into its records, saved
@@ -1055,14 +1115,7 @@ impl AutoShardManager {
         let window = quiet_window_secs(disk_pressure);
         let verdict = judge(
             record,
-            || {
-                self.worth_trying(model_id, || {
-                    state
-                        .model_registry
-                        .get_manifest(model_id)
-                        .map(|m| super::vram::card_weight_bytes(&m))
-                })
-            },
+            || self.worth_trying(model_id, || self.need_of(model_id)),
             || self.swarm_use(model_id, now, window),
             now,
             window,
@@ -2182,6 +2235,53 @@ mod tests {
         assert!(the_cards_could_run(16 * GIB, four_cards_mb), "a 27B");
         assert!(!the_cards_could_run(42 * GIB, four_cards_mb), "a 70B");
         assert!(!the_cards_could_run(70 * GIB, four_cards_mb), "a 122B");
+    }
+
+    /// Qwen4 35B-A3B on 2027-01-01: 2 GB past the swarm's two cards together,
+    /// and within what the computer of the larger one could give it, its
+    /// experts in memory. A dense model of its size is held to the cards.
+    #[test]
+    fn a_mixture_is_tried_where_one_computer_with_a_card_could_run_it() {
+        let could = |card_bytes: u64, experts, one_computer_mb: Option<u64>| {
+            let (_state, manager) = super::super::test_support::make_test_manager();
+            manager.swarm_card_mb.note(8_192 + 11_911);
+            if let Some(mb) = one_computer_mb {
+                manager.most_beside_a_card.note(mb);
+            }
+            manager.the_swarm_could_run(Need {
+                card_bytes,
+                experts,
+            })
+        };
+        const MIB: u64 = 1024 * 1024;
+        let qwen4 = 19_229 * MIB;
+        assert!(could(qwen4, true, Some(57_911)));
+        assert!(!could(qwen4, false, Some(57_911)), "a dense one");
+        assert!(!could(qwen4, true, Some(13_107)), "no computer so large");
+        assert!(!could(qwen4, true, None), "none heard of");
+        assert!(could(16_000 * MIB, false, None), "within the cards");
+    }
+
+    #[test]
+    fn a_mixture_is_told_by_its_tensors() {
+        let (state, _manager) = super::super::test_support::make_test_manager();
+        let mid =
+            super::super::test_support::register_manifest_with_shards(&state, "m", 2, &[(0, 2)]);
+        let mut manifest = state.model_registry.get_manifest(&mid).unwrap();
+        for (name, experts) in [
+            ("blk.0.ffn_gate.weight", false),
+            ("blk.0.ffn_gate_exps.weight", true),
+        ] {
+            manifest.shards[0]
+                .tensors
+                .push(crate::types::ShardTensorEntry {
+                    name: name.into(),
+                    gguf_offset: 0,
+                    shard_offset: 0,
+                    size: 1,
+                });
+            assert_eq!(Need::of(&manifest).experts, experts, "{name}");
+        }
     }
 
     /// A card computer restarting is not the swarm losing its card: the pool

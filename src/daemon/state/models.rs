@@ -30,10 +30,11 @@ pub struct PartsKeptReport {
     /// What it would not give back for that, by the kind of rule keeping it
     /// (`StorageRoom::kept`).
     pub kept: swarmllm_types::StorageKept,
-    /// Bytes this computer would free for a run of a model people run outside
-    /// the swarm (`prune::room_for_an_outside_run`, #669). Never told to
-    /// another computer: it reads this owner's own use (#389 (a)).
-    pub room_for_an_outside_run: u64,
+    /// Bytes this computer would free for a run of each model people run
+    /// outside the swarm it may take one of (`prune::rooms_for_outside_runs`,
+    /// #669). Never told to another computer: it reads this owner's own use
+    /// (#389 (a)).
+    pub rooms_for_outside_runs: Vec<(crate::types::ModelId, u64)>,
     pub at: std::time::Instant,
 }
 
@@ -49,10 +50,11 @@ impl PartsKeptReport {
         self.while_fresh(self.spare_bytes)
     }
 
-    /// What this computer would free for a run of a model people run outside
-    /// the swarm, read as [`Self::spare_bytes_now`] is.
-    pub fn room_for_an_outside_run_now(&self) -> u64 {
-        self.while_fresh(self.room_for_an_outside_run)
+    /// What this computer would free for a run of `model`, which people run
+    /// outside the swarm, read as [`Self::spare_bytes_now`] is.
+    pub fn room_for_an_outside_run_now(&self, model: &crate::types::ModelId) -> u64 {
+        let room = self.rooms_for_outside_runs.iter().find(|(m, _)| m == model);
+        self.while_fresh(room.map_or(0, |(_, bytes)| *bytes))
     }
 
     fn while_fresh(&self, bytes: u64) -> u64 {

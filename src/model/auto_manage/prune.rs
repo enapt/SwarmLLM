@@ -500,14 +500,14 @@ pub(super) struct RoomAsk<'a> {
     pub fills_a_hole: bool,
 }
 
-impl RoomAsk<'static> {
-    /// The room a run of a model people run outside the swarm would ask here
-    /// (#669): placed, and worth what outside popularity alone is worth.
-    fn for_an_outside_run(floor: usize) -> Self {
+impl<'a> RoomAsk<'a> {
+    /// The room a run of `model`, worth `value` and run outside the swarm,
+    /// would ask here (#669): placed.
+    fn for_an_outside_run(model: &'a ModelId, value: f64, floor: usize) -> Self {
         Self {
-            model: None,
+            model: Some(model),
             floor,
-            value: AutoShardManager::use_value(0.0, true),
+            value,
             advertised: false,
             placed: true,
             carries: false,
@@ -516,7 +516,9 @@ impl RoomAsk<'static> {
             fills_a_hole: false,
         }
     }
+}
 
+impl RoomAsk<'static> {
     /// The room this computer could make for a part of a model asked for more
     /// than any it holds — what it advertises (`NodeCapability::storage`).
     pub(super) fn advertised(floor: usize) -> Self {
@@ -1972,8 +1974,8 @@ impl AutoShardManager {
                     uses: uses.summary(),
                     spare_bytes: self.spare_for_any_room(disk_pressure, &shard_pins_cached),
                     kept: self.kept_from_any_room(disk_pressure, &shard_pins_cached),
-                    room_for_an_outside_run: self
-                        .room_for_an_outside_run(disk_pressure, &shard_pins_cached),
+                    rooms_for_outside_runs: self
+                        .rooms_for_outside_runs(disk_pressure, &shard_pins_cached),
                     at: std::time::Instant::now(),
                 },
             )));
@@ -2407,27 +2409,58 @@ impl AutoShardManager {
         })
     }
 
-    /// What this computer would free for a run of a model people run outside
-    /// the swarm (`outside_runs`, #669), in bytes: the copies prune would give
-    /// back for such a part ([`RoomAsk::for_an_outside_run`]), less what the
-    /// disk is short of its reserve. Planned by here only — it reads this
-    /// owner's own use.
-    pub(super) fn room_for_an_outside_run(
+    /// What this computer would free for a run of each model people run outside
+    /// the swarm that may ask here (`outside_runs`, #669), in bytes: the copies
+    /// prune would give back for such a part ([`RoomAsk::for_an_outside_run`]),
+    /// less what the disk is short of its reserve. Planned by here only — it
+    /// reads this owner's own use. A model each, for a model run more takes the
+    /// room of more others (`coverage::use_value`, #836).
+    ///
+    /// The model worth most asks first, and the next is asked only of the
+    /// copies that went for it: what goes for a model goes for any worth more.
+    /// So a full computer that would give nothing is read through once, not
+    /// once a model, every pass.
+    pub(super) fn rooms_for_outside_runs(
         &self,
         pressure: f64,
         shard_pins: &[crate::types::ShardPin],
-    ) -> u64 {
-        if !self.takes_outside_runs() {
-            return 0;
+    ) -> Vec<(ModelId, u64)> {
+        let mut asking: Vec<(ModelId, f64)> = self
+            .models_asking_outside_room()
+            .into_iter()
+            .map(|model| {
+                let value = self.model_value(&model);
+                (model, value)
+            })
+            .collect();
+        if asking.is_empty() {
+            return Vec::new();
         }
-        let ask =
-            RoomAsk::for_an_outside_run(self.floor_for_room(super::manager::RoomFor::Placed, 0));
-        let spare = self.held_bytes_where(|shard_id, holders| {
-            self.copy_kept_because(shard_id, holders, pressure, shard_pins, Some(&ask))
-                .is_none()
-        });
-        super::StorageReading::now(&self.shared_state)
-            .room_giving_back_makes(spare, super::FetchInto::RoomKept)
+        asking.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+        let floor = self.floor_for_room(super::manager::RoomFor::Placed, 0);
+        let reading = super::StorageReading::now(&self.shared_state);
+        let mut copies: Vec<((ShardId, Vec<NodeId>), u64)> =
+            self.held_bytes_by(|part, holders| Some((part.clone(), holders.to_vec())));
+        asking
+            .into_iter()
+            .map(|(model, value)| {
+                let ask = RoomAsk::for_an_outside_run(&model, value, floor);
+                copies.retain(|((part, holders), _)| {
+                    // Its own copies never go for it, but may for the next.
+                    part.model_id == model
+                        || self
+                            .copy_kept_because(part, holders, pressure, shard_pins, Some(&ask))
+                            .is_none()
+                });
+                let spare = copies
+                    .iter()
+                    .filter(|((part, _), _)| part.model_id != model)
+                    .map(|(_, bytes)| bytes)
+                    .sum();
+                let room = reading.room_giving_back_makes(spare, super::FetchInto::RoomKept);
+                (model, room)
+            })
+            .collect()
     }
 
     /// The bytes of the parts held here that `counts` says yes of, asked with
@@ -2802,6 +2835,16 @@ impl AutoShardManager {
         for manifest in state.model_registry.models() {
             let verdict = self.unused_verdict(&manifest.id, disk_pressure);
             let use_value = self.model_value(&manifest.id);
+            // A run taken for what people run outside the swarm (#669) goes as a
+            // copy on its trial does, and so does any model they run that the
+            // swarm could: a day unasked, the 27B, the second most run model of
+            // all, went from a full disk before smaller ones run far less, which
+            // had such a run (2026-12-30, #836).
+            let run_outside = self.has_an_outside_run(&manifest.id)
+                || (super::coverage::outside_use_is_weighed()
+                    && self
+                        .worth_trying(&manifest.id, || Some(super::unused::Need::of(&manifest)))
+                        == Some(true));
             let no_origin = !state.can_fetch_shard_from_origin(&manifest.id);
             let unrun = matches!(
                 verdict,
@@ -2868,9 +2911,7 @@ impl AutoShardManager {
                     asked_less: false,
                     run_short: None,
                     past_the_ceiling: Some(super::manager::CopyValue {
-                        // A run taken for what people run outside the swarm
-                        // (#669) goes as a copy on its trial does.
-                        use_rank: if self.has_an_outside_run(&manifest.id) {
+                        use_rank: if run_outside {
                             use_rank(verdict).max(use_rank(super::unused::Verdict::WorthTrying))
                         } else {
                             use_rank(verdict)

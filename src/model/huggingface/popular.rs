@@ -237,6 +237,16 @@ impl PopularSnapshot {
         self.bases.iter().any(|b| b.model_id == model_id)
     }
 
+    /// How much people run the base `model_id` is the swarm's copy of: the
+    /// square root of its downloads as a share of the most run base's, 0 to 1
+    /// (Cohen and Shenker's square-root rule, as the swarm's own demand is
+    /// weighed). `None` where the reading does not name it.
+    pub fn share_of(&self, model_id: &str) -> Option<f64> {
+        let base = self.bases.iter().find(|b| b.model_id == model_id)?;
+        let most = self.bases.iter().map(|b| b.downloads).max().unwrap_or(0);
+        Some((base.downloads as f64 / most.max(1) as f64).sqrt())
+    }
+
     /// Due for another read.
     pub fn due(&self, now: i64) -> bool {
         now.saturating_sub(self.fetched_at) >= REFRESH_EVERY_SECS
@@ -952,6 +962,23 @@ mod tests {
         assert_eq!(strip.fetched_at, 7);
         assert_eq!(strip.entries[0].offered_quant.as_deref(), Some("Q4_K_M"));
         assert_eq!(strip.entries[1].task_tags, ["code"]);
+    }
+
+    #[test]
+    fn a_base_is_weighed_by_how_much_people_run_it() {
+        let base = |model_id: &str, downloads| PopularBase {
+            model_id: model_id.into(),
+            downloads,
+            ..Default::default()
+        };
+        let s = PopularSnapshot {
+            bases: vec![base("most", 1_600), base("less", 400), base("none", 0)],
+            ..Default::default()
+        };
+        assert_eq!(s.share_of("most"), Some(1.0));
+        assert_eq!(s.share_of("less"), Some(0.5));
+        assert_eq!(s.share_of("none"), Some(0.0));
+        assert_eq!(s.share_of("not named"), None);
     }
 
     #[test]

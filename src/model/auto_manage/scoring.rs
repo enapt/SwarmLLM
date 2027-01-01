@@ -456,23 +456,26 @@ impl AutoShardManager {
             // People run it outside the swarm, and the swarm's cards could run
             // it (`unused::worth_trying`, #452): its part held by one computer
             // may ask a full node for room as if asked for (`is_scarce`).
-            let run_outside = self.worth_trying(&manifest.id, || {
-                Some(super::vram::card_weight_bytes(&manifest))
-            }) == Some(true);
+            let run_outside = self
+                .worth_trying(&manifest.id, || Some(super::unused::Need::of(&manifest)))
+                == Some(true);
             // How much the network USES the model, never how many computers
             // hold it (2026-12-17): counted by holders, a model held widely
             // and run by nobody drew further copies ahead of one people asked
             // for, and a new model nobody held yet scored 1 beside it. Its
             // demand (`coverage::demand_for`: the requests other computers
             // report serving, and those asked here) by its square root, plus
-            // one where people run it outside the swarm — a new model's trial.
+            // one and its share where people run it outside the swarm.
             // Prior art: Cohen and Shenker's square-root replication
             // (SIGCOMM 2002) gives an item copies by the square root of how
             // often it is asked; counting holders as demand makes a model
             // popular for being held (the trap their follow-ups name). The
             // same value a room ask weighs a copy by (`coverage::model_value`).
-            let model_popularity =
-                1.0 + Self::use_value(self.demand_for(&manifest.id), run_outside);
+            let model_popularity = 1.0
+                + Self::use_value(
+                    self.demand_for(&manifest.id),
+                    self.outside_share_where(run_outside, &manifest.id),
+                );
 
             // VRAM fitness: does the global pool have enough VRAM to actually run this model?
             // Don't block downloads, but deprioritize models the pool can't run yet.

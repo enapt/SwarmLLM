@@ -4127,6 +4127,17 @@ impl SharedState {
             .then(|| snapshot.names_model(&model_id.0))
     }
 
+    /// How much people outside the swarm run `model_id`, 0 to 1
+    /// (`popular::PopularSnapshot::share_of`); `None` where the day's reading
+    /// does not name it, or none is fresh.
+    pub fn outside_share(&self, model_id: &crate::types::ModelId) -> Option<f64> {
+        let snapshot = self.models.hf_popular.load();
+        snapshot
+            .fresh(chrono::Utc::now().timestamp())
+            .then(|| snapshot.share_of(&model_id.0))
+            .flatten()
+    }
+
     /// Is `model_id` a model with its safety training removed, or marked as
     /// adult content (`model::huggingface::is_uncensored_model`, by its id,
     /// its name or the repo it comes from), that this computer's owner has not

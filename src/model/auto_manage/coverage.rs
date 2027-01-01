@@ -51,6 +51,7 @@ use super::AutoShardManager;
 mod card_ranges;
 mod drafter;
 mod near_chain;
+pub(super) use card_ranges::whole_mixtures_on;
 pub(crate) use card_ranges::{card_ranges_by_use_on, card_ranges_on, processor_runs_on};
 pub(super) use card_ranges::{CardRangeBook, CardRangeCopy};
 pub(super) use drafter::DrafterBook;
@@ -129,6 +130,14 @@ pub(super) struct PassedOver {
     asked: bool,
 }
 
+/// Whether what people run outside the swarm is weighed by how much they run
+/// it ([`AutoShardManager::use_value`]). A/B `SWARMLLM_OUTSIDE_SHARE=0` (read
+/// once): every model on the list is worth the same, as before 2027-01-01.
+pub(super) fn outside_use_is_weighed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SWARMLLM_OUTSIDE_SHARE").as_deref() != Ok("0"))
+}
+
 impl AutoShardManager {
     /// How `holders` rank one another when a copy may be given back
     /// ([`RankBy::of_holders`]): this computer by its own switch
@@ -199,6 +208,21 @@ impl AutoShardManager {
     fn advertised_ceiling_mb(&self, node: &NodeId) -> Option<u64> {
         self.advertised(node, |c| c.model_memory_ceiling_mb)
             .flatten()
+    }
+
+    /// The most memory one computer in scope whose models run on a card could
+    /// ever give one model, its card and its machine together, MB; 0 where none
+    /// says.
+    pub(super) fn most_memory_beside_a_card_mb(&self) -> u64 {
+        self.machines_in_scope()
+            .iter()
+            .filter(|node| {
+                self.advertised(node, |c| c.models_run_on_card())
+                    .unwrap_or(false)
+            })
+            .filter_map(|node| self.advertised_ceiling_mb(node))
+            .max()
+            .unwrap_or(0)
     }
 
     /// Does `node` fetch parts for the swarm on its own — may a part be handed
@@ -704,22 +728,46 @@ impl AutoShardManager {
     /// off the list, the run was worth nothing and any part asking took it.
     pub(super) fn model_value(&self, model_id: &ModelId) -> f64 {
         let run_outside = self.has_an_outside_run(model_id)
-            || self.worth_trying(model_id, || {
-                self.shared_state
-                    .model_registry
-                    .get_manifest(model_id)
-                    .map(|manifest| super::vram::card_weight_bytes(&manifest))
-            }) == Some(true);
-        Self::use_value(self.demand_for(model_id), run_outside)
+            || self.worth_trying(model_id, || self.need_of(model_id)) == Some(true);
+        Self::use_value(
+            self.demand_for(model_id),
+            self.outside_share_where(run_outside, model_id),
+        )
     }
 
-    /// A model's use from its demand and whether people run it outside the
-    /// swarm: the demand by its square root, plus one where they do — a new
-    /// model's trial. Prior art: Cohen and Shenker's square-root replication
-    /// (SIGCOMM 2002); GDSF and LFU-DA rank every object by ONE value, so a
-    /// full cache always has a victim and scarcity is a weight, never a veto.
-    pub(super) fn use_value(demand: f64, run_outside: bool) -> f64 {
-        demand.max(0.0).sqrt() + f64::from(u8::from(run_outside))
+    /// How much people run `model_id` outside the swarm, where that counts for
+    /// it here (`counts`): [`Self::use_value`]'s second half. 0 for a model of
+    /// an outside run on a day the reading does not name it.
+    pub(super) fn outside_share_where(&self, counts: bool, model_id: &ModelId) -> Option<f64> {
+        counts.then(|| {
+            let share = outside_use_is_weighed().then(|| self.shared_state.outside_share(model_id));
+            share.flatten().unwrap_or(0.0)
+        })
+    }
+
+    /// A model's use from its demand and how much people run it outside the
+    /// swarm (`outside`, 0 to 1 of the most run model; `None`: they do not, or
+    /// the swarm could not): the demand by its square root, plus one where they
+    /// do — a new model's trial — and its share. Prior art: Cohen and Shenker's
+    /// square-root replication (SIGCOMM 2002); GDSF and LFU-DA rank every
+    /// object by ONE value, so a full cache always has a victim and scarcity is
+    /// a weight, never a veto.
+    ///
+    /// The share since 2027-01-01: TinyLFU admits by how OFTEN a thing is used
+    /// (Caffeine's `admit`), and with one for every model on the list the most
+    /// run model in the world, 113 million downloads a month, tied with the
+    /// tenth, 1.5 million. A tie keeps what is here, so the swarm's largest card
+    /// kept small models nobody had asked it for, and refused that one and the
+    /// second. Two models change places only past
+    /// [`super::prune::ASKED_MORE_BY`], so a day's change of the list moves none.
+    pub(super) fn use_value(demand: f64, outside: Option<f64>) -> f64 {
+        demand.max(0.0).sqrt() + outside.map_or(0.0, |share| 1.0 + share.clamp(0.0, 1.0))
+    }
+
+    /// What `model_id` needs of the swarm's computers, by its manifest.
+    pub(super) fn need_of(&self, model_id: &ModelId) -> Option<super::unused::Need> {
+        let manifest = self.shared_state.model_registry.get_manifest(model_id)?;
+        Some(super::unused::Need::of(&manifest))
     }
 
     /// This node and the connected machines in scope — in private mode, the

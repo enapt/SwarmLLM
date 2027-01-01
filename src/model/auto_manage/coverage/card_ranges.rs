@@ -760,7 +760,7 @@ fn planned_whole(card: &Card, planned: Option<Planned>, layers: u32) -> bool {
 
 /// Is a mixture of experts planned whole on one computer that can carry it
 /// ([`takes_a_mixture_whole`])? Read once.
-fn whole_mixtures_on() -> bool {
+pub(in crate::model::auto_manage) fn whole_mixtures_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("SWARMLLM_WHOLE_MIXTURES").as_deref() != Ok("0"))
 }
@@ -1123,7 +1123,7 @@ impl AutoShardManager {
         let by_its_use = super::super::unused::kept_on_the_cards(
             || {
                 self.worth_trying(&manifest.id, || {
-                    Some(super::super::vram::card_weight_bytes(manifest))
+                    Some(super::super::unused::Need::of(manifest))
                 })
             },
             || self.swarm_use(&manifest.id, now, super::super::unused::QUIET_WINDOW_SECS),
@@ -1416,11 +1416,13 @@ impl AutoShardManager {
             // none where its models may not run beside the card (review
             // 2026-12-21).
             let carries = !(processor
-                || outside_run
                 || !card_tails_on()
                 || !devices.processor_stated
                 || self.tail_passed_over(&manifest.id, &node));
-            let tail = if carries {
+            // A run for what people run outside the swarm is the card's window
+            // alone, but for a mixture of experts one computer can run: two
+            // computers an ocean apart are slower at it than that one (#836).
+            let tail = if carries && !outside_run {
                 tail_layers(ceiling, card_layers, devices.processor_us)
             } else {
                 0

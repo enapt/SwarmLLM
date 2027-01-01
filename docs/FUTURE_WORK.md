@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #836**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #837**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -56,7 +56,7 @@ entry closes on a confirming read; a closed one is reopened only if the read con
 - **Owed from v0.3.365**: #794 (what a Mac offers), #792 (its line on a slow peer), #791 (do requests
   gather on the upload that runs?).
 - **Owed from v0.3.363**: #772 on real links (gpt-oss-20b, Ornith 1.5 9B, Qwen3 8B in halves; `end_guesser` in the fleet report),
-  #786 (`whose_round`), #783 (`far_rested`), Llama 3.1 8B whole on an 8 GB card (`lends=true`), #390 (does a split of Muse 30B form?).
+  #786 (`whose_round`), #783 (`far_rested`), Llama 3.1 8B whole on an 8 GB card (`lends=true`).
 - **Owed from v0.3.360**: #751 (learned guesses from ITS end: any split with no helper here), #753 (Gemma, gpt-oss-20b in trees), #757
   (whole replies of a Gemma 4 split), #755 (a split's first reply after typing), #756/#758 (an asker without a card), #461 (3) (a far card that was full
   when a model loaded takes it back).
@@ -78,8 +78,8 @@ Left: a 9B at 1, 2, 4 and 8 chats on a 12 GB card.
    Left: the real link, the 26B.
 4. **#461**'s other half — a mixture model's experts on the processor beside a card (Australia ran 22 of 24 layers of the 26B that way): built,
    prose +50% here; its guess rounds sized by its slots since 12-31; left: see it there.
-5. **#669** — two of the most-run models between (Gemma 4 26B, gpt-oss-20b) are refused or run at 2-3 tok/s while the
-   largest card's disk keeps ~40 GB of models nobody asks for: read it on the fleet.
+5. **#836** (→ #669) — the two most run models of all (Qwen4 35B-A3B, Qwen3.8 27B) were refused while the largest card kept
+   smaller ones: built, left: read it on the fleet.
 6. **#637** — holdings fragment across far machines: the cluster count stays open.
 7. **#577** — the 70B's first plan leaves a slice loaded that every later plan needs: field check of (a), then (b).
 8. **#427** — re-read the tier table on this release; fix by the tier a fix makes usable (27-35B, then the 70B).
@@ -3093,6 +3093,9 @@ at 45.1 / 51.1 while Australia held it whole; Australia gave its parts, and gpt-
 Qwen3 14B 66.8 / 36.0 (0.26 s), gpt-oss-20b 70.0 / 68.4 (0.42 s), Qwen3.6 35B-A3B 60.9 / 65.8 (0.68 s; 27 s cold). Split: Gemma 4 26B 12.7 / 8.6 over two cards (1.87 s: #787, #808); Qwen3.8 27B 1.9 / 1.4 over six segments on
 five computers (5.7 s; Australia was fetching its half). The 70B was refused three times (`SwarmShortOfMemory`, #577).
 
+**Read 2027-01-01 12:03-12:11Z, v0.3.372 on every peer:** whole on Australia, Ornith 1.5 9B 101.7; split, Muse Glimmer 30B 1.3-1.8 over four segments that cross
+the ocean four times (AU, IT, AU, IT; first word 7.4-8.1 s, 57 s cold: #637); Qwen3.8 27B and Qwen4 35B-A3B refused (#836).
+
 **Read again 2026-12-26 from the live node, v0.3.360 and then main `f74b6596d` (warm / code / prose tok/s, first word; peers on v0.3.360, 40 min apart;
 `~/swarmllm-gate/n1226/tiers/`):** Qwen3-30B-A3B 1.9 / 6.0 / 3.2 (19 / 2.4 / **71.5 s**) -> 2.9 / 6.0 / 4.2 (67 / 9.7 / **2.4 s**); Gemma 4 26B
 1.9 / 3.8 / 4.1 -> 2.4 / 5.1 / 4.4; Qwen3.6 35B 0.95 / failed / failed -> 1.2 / failed / 1.9 (154 / — / 126 s), and with #768 0.87 / 2.45 / 2.2 (102 / 52 / 57 s), all three answered, 96 tokens in 27 rounds. None is near 20. What each failure was: a
@@ -3154,6 +3157,25 @@ into free room and the room of models worth less, and keeps it while people run 
   (13.8-16.2 / 7.8-9.0 at 126 ms). Availability, not yet the 20-30 bar; gpt-oss needs a second day and has no pinned drafter.
 - *Not built*: a second advertised figure (it reads what this owner runs, #389 (a)), giving a lower build of a model back
   because a better one stands complete elsewhere, whole-model restores, a global rebalancer.
+
+#### #836 — The two models people run most were refused while the largest card kept smaller ones
+`P1` · placement / the models between · **PARTIAL** (built 2027-01-01; residual: read it on the fleet) — 2027-01-01 · related: #669, #787, #788, #637
+
+**Seen** on v0.3.372 from the live node (12:03-12:11Z, `~/swarmllm-gate/n0101/f1.out`, `f2.out`): Qwen4 35B-A3B (113 million
+downloads a month) and Qwen3.8 27B (42 million) answered 503, `SwarmShortOfMemory`: room for 20 of 40 layers, and for 55-57 of 64.
+**Built**: how much people run a model decides whose place it takes, a mixture of experts counts one computer that can
+run it alone, and a shrinking disk gives back the least run first →
+`docs/invariants/memory.md` § "How MUCH people run a model decides whose place it takes".
+
+**Next:**
+- *Read it on the fleet*, once Australia (`aa3d1e66`) has been on a release carrying it for two days: in `/api/admin/peers` its
+  `planned_runs` and `part_moves` should name Qwen4 35B-A3B first (41 parts, 37.3 GB), then the 27B (layers 21-64), one a day; then ask both.
+- *Its disk may not have the room*: its owner chose 91 GB of what it holds, and a part goes only while another computer holds it.
+  Then the card's window alone is taken, and the 35B still lacks layers.
+- *One run a day* is a limit for a swarm of many cards; this one has a single large card, so the second model waits a day.
+
+**Keep:** two models trade places only where one is worth a third more; the 27B was given back on 12-30 by the order the storage
+limit uses, not by the use rule, so both had to change.
 
 #### #479 — A model refused as too big for the swarm a minute before it ran
 `P2` · inference-routing · **PARTIAL** (the advice fixed 2026-11-18; residual: wait for the room and plan again) — 2026-11-18 · history: #427 (measured), #447, #218
