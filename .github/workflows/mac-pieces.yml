@@ -1,0 +1,51 @@
+# In what pieces should an Apple chip's graphics read a prompt (FUTURE_WORK #1)? 128 tokens a forward today, the processor's size.
+# One process a model and length: the same prompt in pieces of 128 to 2,048, there and back, and by the processor alone; where
+# each second of it went. One build, three machines. On the bench branch only.
+name: Mac graphics pieces
+on:
+  push:
+    branches: [bench/mac-pieces]
+permissions:
+  contents: read
+  actions: read
+env:
+  # as macos.yml: `.cargo/config.toml` asks for the build machine's own processor, which ring refuses here
+  RUSTFLAGS: ""
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo build --locked --release --no-default-features --features dev --bin swarmllm
+      - run: mkdir out && cp target/release/swarmllm docs/ARCHITECTURE.md out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program
+          path: out
+          retention-days: 3
+  pieces:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: llama-short, url: bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf, chars: 3000, rounds: "g512 g128 g256 g512 g1024 g1024 g512 g256 g128 p128 p512 p512 p128"}
+          - {name: llama-middle, url: bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf, chars: 9000, rounds: "g512 g128 g256 g512 g1024 g1024 g512 g256 g128"}
+          - {name: llama-long, url: bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q4_K_M.gguf, chars: 16000, rounds: "g512 g128 g512 g2048 g2048 g512 g128"}
+          - {name: qwen3.5-middle, url: bartowski/Qwen_Qwen3.5-4B-GGUF/resolve/main/Qwen_Qwen3.5-4B-Q4_K_M.gguf, chars: 6000, rounds: "g512 g128 g256 g512 g512 g256 g128"}
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n program && chmod +x swarmllm
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: sysctl -n machdep.cpu.brand_string hw.physicalcpu hw.memsize
+      - run: curl -sfL --retry 3 -o m.gguf https://huggingface.co/${{ matrix.url }}
+      - name: Rounds
+        run: |
+          P=$(python3 -I -c "print('Summarise the following document in three short paragraphs.\n\n' + open('ARCHITECTURE.md').read()[:${{ matrix.chars }}])")
+          SWARMLLM_APPLE_GRAPHICS=any BENCH_PIECES="${{ matrix.rounds }}" ./swarmllm -d "$PWD/data" --gpu-layers 0 -m m.gguf test-split --prompt "$P" > out.txt 2> err.txt || { tail -20 out.txt err.txt | cut -c1-600; exit 1; }
+          grep -a '^ROUND' out.txt
+          grep -ahE 'did not answer right|stay on the processor' out.txt err.txt | cut -c1-300 | head -3 || true
+          sysctl -n vm.swapusage

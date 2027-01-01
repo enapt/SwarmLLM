@@ -92,6 +92,11 @@ pub async fn test_split_inference(
     };
     println!("Prompt tokens ({}): {:?}", token_ids.len(), token_ids);
 
+    #[cfg(target_os = "macos")]
+    if let Ok(rounds) = std::env::var("BENCH_PIECES") {
+        return read_in_pieces(&mut model, &token_ids, &rounds);
+    }
+
     // Prefill: run all tokens through
     let kv_store =
         swarmllm::inference::split::KvCacheStore::new(std::time::Duration::from_secs(600));
@@ -288,6 +293,70 @@ fn read_again_as_checks(
             took.len()
         );
         kv_store.clear_request(model.kv_model_key(), &request);
+    }
+    Ok(())
+}
+
+/// Measurement only: one prompt read again and again in one process, each round in pieces of its own size, by the
+/// processor alone (`p512`) or with the graphics allowed (`g512`), then 24 words.
+#[cfg(target_os = "macos")]
+fn read_in_pieces(
+    model: &mut swarmllm::inference::split::SplitModel,
+    token_ids: &[i64],
+    rounds: &str,
+) -> anyhow::Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use swarmllm::inference::apple_graphics::{LEFT_ASIDE, SPENT};
+    use swarmllm::inference::split::{sample_token, KvCacheStore};
+    let cpu = candle_core::Device::Cpu;
+    for (round, asked) in rounds.split_whitespace().enumerate() {
+        let (reader, piece) = asked.split_at(1);
+        let piece: usize = piece.parse()?;
+        LEFT_ASIDE.store(reader == "p", Relaxed);
+        SPENT.iter().for_each(|s| s.store(0, Relaxed));
+        let kv = KvCacheStore::new(std::time::Duration::from_secs(600));
+        let mut longest = 0f64;
+        let mut logits = None;
+        let began = std::time::Instant::now();
+        let mut at = 0;
+        while at < token_ids.len() {
+            let ids = &token_ids[at..(at + piece).min(token_ids.len())];
+            let input = candle_core::Tensor::from_vec(ids.to_vec(), &[1, ids.len()], &cpu)?;
+            let step = std::time::Instant::now();
+            logits = Some(
+                tokio::task::block_in_place(|| model.forward(&input, at, &kv, "round"))
+                    .map_err(|e| anyhow::anyhow!("{e}"))?,
+            );
+            longest = longest.max(step.elapsed().as_secs_f64());
+            at += ids.len();
+        }
+        let read = began.elapsed().as_secs_f64();
+        let s: Vec<u64> = SPENT.iter().map(|s| s.load(Relaxed)).collect();
+        let sec = |i: usize| s[i] as f64 / 1e9;
+        let logits = logits.ok_or_else(|| anyhow::anyhow!("no tokens"))?;
+        let mut word = sample_token(&logits, 0.0, 1.0).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut words = vec![word];
+        for n in 0..24 {
+            let input = candle_core::Tensor::from_vec(vec![word as i64], &[1, 1], &cpu)?;
+            let logits = tokio::task::block_in_place(|| {
+                model.reading_the_best(Some(1), |model| {
+                    model.forward(&input, token_ids.len() + n, &kv, "round")
+                })
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            word = sample_token(&logits, 0.0, 1.0).map_err(|e| anyhow::anyhow!("{e}"))?;
+            words.push(word);
+        }
+        // there: the chip's command waited for / its own clock / checked and copied out
+        println!(
+            "ROUND {round} {asked} tokens {} read_s {read:.2} tok_s {:.1} longest_forward_s {longest:.2} | products there {} wait {:.2} chip {:.2} check {:.2} here {:.2} | attention there {} whole {:.2} wait {:.2} chip {:.2} here {:.2} | rest {:.2} | words {:?}",
+            token_ids.len(),
+            token_ids.len() as f64 / read,
+            s[8], sec(0), sec(6), sec(1), sec(2),
+            s[9], sec(4), sec(3), sec(7), sec(5),
+            read - sec(0) - sec(1) - sec(2) - sec(4) - sec(5),
+            words,
+        );
     }
     Ok(())
 }

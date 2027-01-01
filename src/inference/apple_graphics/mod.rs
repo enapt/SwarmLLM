@@ -71,6 +71,14 @@ const SOURCES: u64 = {
     on(h, include_bytes!("attention.metal"))
 };
 
+/// Measurement only: the graphics left open and unasked; nanoseconds spent by part, and calls.
+pub static LEFT_ASIDE: AtomicBool = AtomicBool::new(false);
+pub static SPENT: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+pub(crate) fn spent(which: usize, took: Duration) {
+    SPENT[which].fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+}
+
 /// Why the graphics did not answer. Each is a reason to do the product on the
 /// processor, and to ask them no more.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -500,8 +508,13 @@ impl<M: Multiplier> Graphics<M> {
         ws: &[&QMatMul],
         here: impl FnOnce() -> CandleResult<Vec<Tensor>>,
     ) -> CandleResult<Vec<Tensor>> {
-        if self.off.load(Ordering::Relaxed) {
-            return here();
+        if self.off.load(Ordering::Relaxed) || LEFT_ASIDE.load(Ordering::Relaxed) {
+            let began = Instant::now();
+            let out = here();
+            if xs.elem_count() / xs.dims().last().copied().unwrap_or(1).max(1) >= FEWEST_ROWS {
+                spent(2, began.elapsed());
+            }
+            return out;
         }
         let Some((weights, kind, rows)) = self.asked(xs, ws) else {
             let inputs = xs.dims().last().copied().unwrap_or(1).max(1);
@@ -511,6 +524,7 @@ impl<M: Multiplier> Graphics<M> {
             // A prompt's, and of a kind the chip does not read.
             let began = Instant::now();
             let out = here()?;
+            spent(2, began.elapsed());
             self.reading.did(PROCESSOR, 1, 0, began.elapsed());
             return Ok(out);
         };
@@ -540,6 +554,7 @@ impl<M: Multiplier> Graphics<M> {
         if !turn {
             let began = Instant::now();
             let out = here()?;
+            spent(2, began.elapsed());
             note(PROCESSOR, began.elapsed());
             return Ok(out);
         }
@@ -654,6 +669,9 @@ impl<M: Multiplier> Graphics<M> {
         // Timed from here: a weight is made known once.
         let began = Instant::now();
         let answers = chip.multiply(&asked, lhs, limit(&asked))?;
+        spent(0, began.elapsed());
+        SPENT[8].fetch_add(1, Ordering::Relaxed);
+        let checking = Instant::now();
         self.seen.command(began.elapsed());
         let mut out = Vec::with_capacity(ws.len());
         for ((_, shape), (known, answer)) in asked.iter().zip(known.iter().zip(answers)) {
@@ -672,6 +690,7 @@ impl<M: Multiplier> Graphics<M> {
             }
             out.push(Tensor::from_vec(row, dims, &Device::Cpu)?);
         }
+        spent(1, checking.elapsed());
         Ok((out, began.elapsed()))
     }
 }
@@ -680,7 +699,7 @@ impl<M: Multiplier + attention::Attends> Graphics<M> {
     /// `asked`'s answer, where they are the faster at it and right; `None` leaves it to the processor.
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub(crate) fn attention(&self, asked: &attention::Asked<'_>) -> Option<Vec<f32>> {
-        if self.off.load(Ordering::Relaxed) {
+        if self.off.load(Ordering::Relaxed) || LEFT_ASIDE.load(Ordering::Relaxed) {
             return None;
         }
         let began = Instant::now();
@@ -688,6 +707,8 @@ impl<M: Multiplier + attention::Attends> Graphics<M> {
             Ok(there) => {
                 let (out, known) = there?;
                 self.reading.did(GRAPHICS, 0, 1, began.elapsed());
+                spent(4, began.elapsed());
+                SPENT[9].fetch_add(1, Ordering::Relaxed);
                 if known {
                     self.tell();
                 }
@@ -704,6 +725,7 @@ impl<M: Multiplier + attention::Attends> Graphics<M> {
     #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub(crate) fn attention_by_the_processor(&self, asked: &attention::Asked<'_>, took: Duration) {
         if asked.rows >= FEWEST_ROWS {
+            spent(5, took);
             self.reading.did(PROCESSOR, 0, 1, took);
         }
         if self.attention.note(asked, PROCESSOR, took) {

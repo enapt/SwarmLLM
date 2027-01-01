@@ -316,7 +316,7 @@ impl Multiplier for Metal {
                 );
             }
             encoder.endEncoding();
-            to_its_end(&commands, limit)
+            to_its_end(&commands, limit, 6)
         })?;
         Ok(asked
             .iter()
@@ -347,12 +347,23 @@ pub(super) fn system_version() -> (u16, String) {
 fn to_its_end(
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
     limit: Duration,
+    which: usize,
 ) -> Result<(), Fault> {
     let began = Instant::now();
     commands.commit();
     loop {
         match commands.status() {
-            MTLCommandBufferStatus::Completed => return Ok(()),
+            MTLCommandBufferStatus::Completed => {
+                // SAFETY: two readings without arguments, each a double.
+                let ran: [f64; 2] = unsafe {
+                    [
+                        objc2::msg_send![commands, GPUStartTime],
+                        objc2::msg_send![commands, GPUEndTime],
+                    ]
+                };
+                super::spent(which, Duration::from_secs_f64((ran[1] - ran[0]).max(0.0)));
+                return Ok(());
+            }
             MTLCommandBufferStatus::Error => {
                 let why = commands
                     .error()
@@ -484,7 +495,7 @@ impl Attends for Metal {
                 },
             );
             encoder.endEncoding();
-            to_its_end(&commands, limit)
+            to_its_end(&commands, limit, 7)
         })?;
         // SAFETY: the command ended, so nothing writes the buffer until the next answer, which the borrow of `self`
         // keeps off; it is at least that long, and any bytes are floats.

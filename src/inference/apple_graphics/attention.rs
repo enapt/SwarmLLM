@@ -202,6 +202,7 @@ impl Attention {
                 inside.over(answer.as_ref().err());
             }
             let answer = answer?;
+            super::spent(3, began.elapsed());
             self.seen.command(began.elapsed());
             // A kind's first answer is worked out again whole.
             let checked = if first { asked.rows } else { CHECKED };
