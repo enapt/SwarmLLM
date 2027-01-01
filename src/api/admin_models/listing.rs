@@ -566,10 +566,11 @@ pub async fn list_models(State(state): State<AppState>) -> Json<Vec<serde_json::
                 .map(|r| r.as_str()),
             // A model with its safety training removed that the owner has not
             // chosen: listed and pickable, never the picker's default — a
-            // fresh node pre-selected one (field report 2026-10-15).
+            // fresh node pre-selected one (field report 2026-10-15). Nor one
+            // of one to three bits a weight.
             "never_default": state
                 .shared_state
-                .unchosen_uncensored_model(&crate::types::ModelId(id.to_string())),
+                .never_preselected(&crate::types::ModelId(id.to_string())),
         })
     };
 

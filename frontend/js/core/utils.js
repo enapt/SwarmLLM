@@ -285,7 +285,7 @@
     var out = [];
     for (var i = 0; i < words.length; i++) {
       var s = words[i];
-      if (/^(q\d|iq\d|f16|f32|bf16|fp16|fp32)/i.test(s)) {
+      if (/^(q\d|iq\d|f16|f32|bf16|fp16|fp32|nvfp4|mxfp4)/i.test(s)) {
         // A quantisation is written as llama.cpp names it — Q4_K_M, Q8_0,
         // IQ4_XS — where the id spells it q4-k-m and word by word it read
         // "Q4 K M" (report #007).

@@ -1846,7 +1846,12 @@ computer, made it the default model, or gave it prompt privacy by hand.
   embedding model held whole could be `auto` (fd9b9394 missed that path);
 - by the chat picker's default (`never_default` on `/api/admin/models`): still
   listed, still pickable, never pre-selected; a remembered pick of one is not
-  honoured unless a conversation uses it or the reader picked it on this page;
+  honoured unless a conversation uses it or the reader picked it on this page.
+  Since 2027-01-01 the same for a model of one to three bits a weight the owner
+  did not choose (`SharedState::unchosen_last_resort`), except that `auto` names
+  one where nothing else can be asked: it ranks by size, and a 27B of two bits
+  is larger than a 9B of four (found by review before such files ever ran in a
+  release; test `auto_names_a_model_under_three_bits_only_where_nothing_else_can_be_asked`);
 - by the HuggingFace trending list, which feeds the wishlist and what a new
   user is shown. Search still finds such a model.
 

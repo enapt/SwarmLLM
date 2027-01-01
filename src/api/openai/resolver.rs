@@ -201,7 +201,9 @@ pub async fn resolve_model_for_inference(state: &AppState, model: &str, keep: Ke
 /// A request its caller keeps on this computer is offered only what is held
 /// whole here (steps 3-5). Steps 3-5 skip a model that cannot write replies (`refused_model`) and one
 /// with its safety training removed that the owner did not choose
-/// (`unchosen_uncensored_model`): nobody named either.
+/// (`unchosen_uncensored_model`): nobody named either. One of one to three bits
+/// a weight is taken only where nothing else can be asked
+/// (`unchosen_last_resort`).
 ///
 /// Ties go by model id, so the answer never depends on a map's iteration order.
 /// Until 2026-12-23 that was the whole of the choice: the first name in the
@@ -392,6 +394,12 @@ async fn auto_model_for(ss: &Arc<SharedState>, keep: KeepAsked) -> Option<String
         .filter(|id| may_answer(id))
         .collect();
     ids.sort_by(|a, b| a.0.cmp(&b.0));
+    if ids
+        .iter()
+        .any(|id| can_be_asked(id) && !ss.unchosen_last_resort(id))
+    {
+        ids.retain(|id| !ss.unchosen_last_resort(id));
+    }
     let in_reach: Vec<ModelId> = ids.iter().filter(|id| can_be_asked(id)).cloned().collect();
     // Off the runtime: a plan can read a model's header from disk.
     let shared = ss.clone();
@@ -1009,6 +1017,39 @@ mod tests {
             auto_model_for(&state, KeepAsked::Unasked).await.as_deref(),
             Some("aaa-coder-abliterated-q4"),
             "the owner pinned it: held whole, it is the answer like any other"
+        );
+    }
+
+    /// A model of one to three bits a weight is somebody's choice, never the one
+    /// picked for a person who named none: `auto` ranks by size, and a 27B of
+    /// two bits is larger than a 9B of four. Alone it still answers, and the
+    /// owner choosing it makes it a model like any other.
+    #[tokio::test]
+    async fn auto_names_a_model_under_three_bits_only_where_nothing_else_can_be_asked() {
+        let state = node_with(|_| {});
+        state
+            .connected_node_ids
+            .insert(crate::types::NodeId([9u8; 32]));
+        let asked = || async {
+            *state.models.auto_model.lock() = None;
+            auto_model_for(&state, KeepAsked::Unasked).await
+        };
+        let low = add_model_of(&state, "aaa-27b-ud-iq2-xxs", Held::WholeHere, 7_200_000_000);
+        assert!(state.unchosen_last_resort(&low) && state.never_preselected(&low));
+        assert_eq!(asked().await.as_deref(), Some("aaa-27b-ud-iq2-xxs"));
+
+        let usual = add_model_of(&state, "bbb-9b-q4-k-m", Held::OnPeer, 5_600_000_000);
+        assert!(!state.never_preselected(&usual));
+        assert_eq!(asked().await.as_deref(), Some("bbb-9b-q4-k-m"));
+
+        state
+            .models
+            .model_trust
+            .insert(low, crate::types::ModelTrustInfo::new_pinned());
+        assert_eq!(
+            asked().await.as_deref(),
+            Some("aaa-27b-ud-iq2-xxs"),
+            "the owner fetched it: held whole, it is the answer like any other"
         );
     }
 

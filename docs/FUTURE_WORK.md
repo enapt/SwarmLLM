@@ -2175,6 +2175,17 @@ reading leaves beside the worker's share: a long question there can still be ref
 **Next:** let the refit move layers to the processor for this, its machine memory admitted (`admit_to_cpu`, as `fit_whole_placement_to_the_load` does).
 **Keep:** no admission may refuse what is already spawned. Needs a 4 GB card, or this one with `max_gpu_vram_mb` and other programs' memory held.
 
+#### #835 — A family that runs only whole on one computer is shown as ready when its parts are spread
+`P3` · api, auto-manage · **OPEN** — 2027-01-01 · related: #390, #15
+
+**Now:** Gemma 4 E2B/E4B and, since 2027-01-01, Inkling 2 run only on ONE computer holding every part (`GgufTensorMeta::runs_only_whole`). The
+route planner and the loader know it; `every_shard_has_a_holder`, the search's "Chat" button (`admin_hf::search::swarm_model_id`) and
+auto-manage do not. With its parts spread and no computer holding them all, such a model looks ready and every request ends in
+`InsufficientCapacity`; auto-manage may also fetch single parts of it that nobody can use. Inkling-2-Mini is 11.9 GB at Q2_K, so few hold it whole.
+**Next:** one answer on the registry, "can this model be served as it is spread", reading the family from the header, asked by all four; a
+download of such a family by auto-manage is whole or not at all (`whole_runs` is the pattern).
+**Keep:** found by review, not by a report; no user has met it.
+
 #### #832 — A split's part of a finished conversation is not kept in place where no copy fits
 `P3` · memory, perf-split · **OPEN** — 2026-12-30 · related: #10, #321, #830
 

@@ -434,7 +434,7 @@ fn build_family(
     }
 }
 
-fn parse_quant_from_manifest(manifest: &ModelManifest) -> Quantization {
+pub(crate) fn parse_quant_from_manifest(manifest: &ModelManifest) -> Quantization {
     // Prefer the manifest's own quantization field. Today it's almost
     // always `Q4KM` (placeholder); when it's not, trust it. Otherwise
     // fall back to parsing the model identity.

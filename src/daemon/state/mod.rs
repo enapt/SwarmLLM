@@ -4148,6 +4148,28 @@ impl SharedState {
         !self.owner_chose(model_id)
     }
 
+    /// Is `model_id` stored in a format of one to three bits a weight
+    /// (`model::huggingface::is_a_last_resort`), and not chosen by this
+    /// computer's owner ([`Self::owner_chose`])? A person may take one; where
+    /// nobody named a model, it is picked only if nothing else can answer: a
+    /// 27B of two bits is larger than a 9B of four, and `auto` ranks by size.
+    pub fn unchosen_last_resort(&self, model_id: &crate::types::ModelId) -> bool {
+        self.model_registry
+            .get_manifest(model_id)
+            .is_some_and(|manifest| {
+                crate::model::huggingface::is_a_last_resort(
+                    crate::model::auto_manage::quant::parse_quant_from_manifest(&manifest).label(),
+                )
+            })
+            && !self.owner_chose(model_id)
+    }
+
+    /// A model the chat picker lists but never opens on: nobody here chose it,
+    /// and it is uncensored or stored in one to three bits a weight.
+    pub fn never_preselected(&self, model_id: &crate::types::ModelId) -> bool {
+        self.unchosen_uncensored_model(model_id) || self.unchosen_last_resort(model_id)
+    }
+
     /// Make a model's geometry available to the ROUTER, fetching the header
     /// if this node holds no part of the model. **Best effort, and silent.**
     ///
