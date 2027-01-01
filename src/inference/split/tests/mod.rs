@@ -26,6 +26,7 @@ mod image_spans;
 mod inkling2;
 mod kv_refresh;
 mod learned_probe;
+mod lfm2;
 mod llama4_glm4;
 mod moe_mla;
 mod per_layer_and_shared_kv;

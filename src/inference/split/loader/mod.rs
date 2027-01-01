@@ -5,6 +5,7 @@
 // ── Split model: loads only a range of layers from a GGUF ──
 
 mod inkling2;
+mod lfm2;
 mod shards;
 pub(crate) use shards::take_last_shard_load;
 
@@ -2952,9 +2953,13 @@ impl SplitModel {
                 &device,
             )?)
         } else if is_last {
+            let name = match model_arch {
+                ModelArch::Lfm2 => lfm2::OUTPUT_NORM,
+                _ => "output_norm.weight",
+            };
             let norm_tensor = ct
-                .tensor(&mut file, "output_norm.weight", &device)
-                .map_err(|e| SwarmError::Internal(format!("Failed to load output_norm: {e}")))?;
+                .tensor(&mut file, name, &device)
+                .map_err(|e| SwarmError::Internal(format!("Failed to load {name}: {e}")))?;
             Some(make_norm(norm_tensor, rms_norm_eps)?.into())
         } else {
             None
@@ -4005,6 +4010,15 @@ impl SplitModel {
                                 s.spawn(move || -> Result<LayerVariant, SwarmError> {
                                     let device_ref = &layer_device;
                                     let mut cursor = std::io::Cursor::new(mmap_ref);
+                                    if super::layer_is_recurrent(ct_ref, layer_idx) {
+                                        return lfm2::read_layer(
+                                            ct_ref,
+                                            &mut cursor,
+                                            placement,
+                                            layer_idx,
+                                            standard_ffn,
+                                        );
+                                    }
                                     let prefix = format!("blk.{layer_idx}");
                                     let kv_source =
                                         segment_kv_source(kv_sources, layer_idx, layer_start)?;
@@ -4275,6 +4289,12 @@ impl SplitModel {
                     // tensor load below picks up the right device with no
                     // per-call-site edit — see `hybrid::LayerPlacement`.
                     let device = placement.device_for(layer_idx);
+                    if super::layer_is_recurrent(ct, layer_idx) {
+                        let layer =
+                            lfm2::read_layer(ct, file, &placement, layer_idx, standard_ffn)?;
+                        layers.push(layer);
+                        continue;
+                    }
                     let (cos, sin) = placement.rope_for(layer_idx);
                     let shape = shape_of(layer_idx);
                     let prefix = format!("blk.{layer_idx}");

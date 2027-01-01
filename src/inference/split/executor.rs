@@ -515,7 +515,7 @@ impl SplitModel {
                     }
                 }
                 LayerVariant::DeepSeek { .. } => return Some("its attention is MLA"),
-                LayerVariant::Inkling2(_) => {
+                LayerVariant::Inkling2(_) | LayerVariant::ShortConv(_) => {
                     return Some("its layers read the words just before each one")
                 }
                 LayerVariant::Qwen35Ssm { words: Some(_), .. } => {
@@ -1587,7 +1587,9 @@ impl SplitModel {
                 LayerVariant::Qwen35Ssm { weights, .. } => {
                     flows && weights.flowing_level_may_be_captured()
                 }
-                LayerVariant::DeepSeek { .. } | LayerVariant::Inkling2(_) => false,
+                LayerVariant::DeepSeek { .. }
+                | LayerVariant::Inkling2(_)
+                | LayerVariant::ShortConv(_) => false,
             })
     }
 
@@ -1627,7 +1629,9 @@ impl SplitModel {
                 LayerVariant::Qwen35Attn { ffn, .. } | LayerVariant::Qwen35Ssm { ffn, .. } => {
                     matches!(ffn, FfnVariant::Dense(_))
                 }
-                LayerVariant::DeepSeek { .. } | LayerVariant::Inkling2(_) => false,
+                LayerVariant::DeepSeek { .. }
+                | LayerVariant::Inkling2(_)
+                | LayerVariant::ShortConv(_) => false,
             })
     }
 
@@ -1712,6 +1716,7 @@ impl SplitModel {
                 LayerVariant::Inkling2(_) => {
                     return Some("a layer that mixes several residual streams (#390)")
                 }
+                LayerVariant::ShortConv(w) => &w.ffn,
             };
             if let Some(why) = ffn_capture_ineligibility(ffn) {
                 return Some(why);
@@ -2999,6 +3004,20 @@ impl SplitModel {
                             .map_err(|e| SwarmError::Internal(format!("ds_ffn: {e}")))?;
                         hidden = Residual::pending(ffn_out, residual);
                     }
+                    LayerVariant::ShortConv(w) => {
+                        let out = (|| {
+                            let (residual, x) = hidden.add_norm(&w.attention_norm)?;
+                            let mixed =
+                                w.forward(&x, &mut layer_ssm_states[layer_idx], index_pos)?;
+                            let (residual, x) =
+                                Residual::pending(mixed, residual).add_norm(&w.ffn_norm)?;
+                            let out = w.ffn.forward(&x, &residual, None)?;
+                            Ok::<_, candle_core::Error>(Residual::pending(out, residual))
+                        })();
+                        hidden = out.map_err(|e| {
+                            SwarmError::Internal(format!("short convolution {abs_layer}: {e}"))
+                        })?;
+                    }
                     LayerVariant::Qwen35Attn { .. } | LayerVariant::Qwen35Ssm { .. } => {
                         let step = Qwen35Step {
                             index_pos,
@@ -3618,7 +3637,12 @@ impl SplitModel {
         // One request has nothing to share. It goes via `forward`, so it picks
         // up the phase pool at the usual choke point — and its own run again
         // after the card's saved prompts go.
-        let by_itself = |layer: &LayerVariant| matches!(layer, LayerVariant::Inkling2(_));
+        let by_itself = |layer: &LayerVariant| {
+            matches!(
+                layer,
+                LayerVariant::Inkling2(_) | LayerVariant::ShortConv(_)
+            )
+        };
         if items.len() < 2 || every_request_by_itself() || self.layers.iter().any(by_itself) {
             return items
                 .iter()
@@ -4125,9 +4149,9 @@ impl SplitModel {
                             .map_err(|e| SwarmError::Internal(format!("q35b_ssm_ffn: {e}")))?;
                         hidden = joins.with(ffn_out).map_err(SwarmError::internal)?;
                     }
-                    LayerVariant::Inkling2(_) => {
+                    LayerVariant::Inkling2(_) | LayerVariant::ShortConv(_) => {
                         return Err(SwarmError::Internal(
-                            "several conversations in one pass of an Inkling layer".into(),
+                            "several conversations in one pass of a layer that takes one".into(),
                         ))
                     }
                 }
@@ -4307,6 +4331,13 @@ impl SplitModel {
     pub fn pre_split_for_tp(&mut self, tp_rank: usize, tp_size: usize) -> Result<(), SwarmError> {
         if tp_size <= 1 {
             return Ok(());
+        }
+        if self.carries_recurrent_state() {
+            return Err(SwarmError::Internal(
+                "a model that keeps more than its attention caches is not cut for tensor \
+                 parallelism"
+                    .into(),
+            ));
         }
         let device = self.device.clone();
         for (i, layer) in self.layers.iter_mut().enumerate() {

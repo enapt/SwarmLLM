@@ -906,6 +906,7 @@ fn calls_in(text: &str, cut: CutShort, tools: &RequestTools) -> Option<Vec<Parse
     // the call.
     let read = |text: &str| {
         try_gemma4(text)
+            .or_else(|| try_python_calls(text))
             .or_else(|| try_qwen_xml(text, tools))
             .or_else(|| try_function_element(text, tools))
             .or_else(|| try_generic(text, cut))
@@ -943,7 +944,7 @@ fn calls_in(text: &str, cut: CutShort, tools: &RequestTools) -> Option<Vec<Parse
 /// needs an object, so the brace is reached first or the text cannot parse as
 /// a call at all. Leaving it out lets prose that merely mentions tool calls
 /// keep streaming.
-const CALL_MARKERS: [&str; 9] = [
+const CALL_MARKERS: [&str; 10] = [
     FRAMED_CALL_MARKERS[0],
     FRAMED_CALL_MARKERS[1],
     FRAMED_CALL_MARKERS[2],
@@ -952,6 +953,7 @@ const CALL_MARKERS: [&str; 9] = [
     FRAMED_CALL_MARKERS[5],
     FRAMED_CALL_MARKERS[6],
     FRAMED_CALL_MARKERS[7],
+    FRAMED_CALL_MARKERS[8],
     "{",
 ];
 
@@ -960,7 +962,7 @@ const CALL_MARKERS: [&str; 9] = [
 /// (`StreamingToolText::take_reasoning`): a brace is everywhere in a model
 /// thinking about code, and stopping at it would silence exactly the
 /// scratchpads that run longest.
-const FRAMED_CALL_MARKERS: [&str; 8] = [
+const FRAMED_CALL_MARKERS: [&str; 9] = [
     "<tool_call>",
     "[TOOL_CALLS]",
     "<|python_tag|>",
@@ -976,6 +978,8 @@ const FRAMED_CALL_MARKERS: [&str; 8] = [
     QWEN_XML_FUNCTION,
     // Qwen2.5-Coder's made-up element ([`try_function_element`]).
     FUNCTION_ELEMENT,
+    // LFM2's ([`try_python_calls`]), which holds no brace at all.
+    PYTHON_CALLS,
 ];
 
 /// How many bytes at the END of `text` could be the beginning of `marker`.
@@ -2610,6 +2614,86 @@ impl Gemma4Args<'_> {
     }
 }
 
+/// What opens LFM2's list of calls ([`try_python_calls`]).
+const PYTHON_CALLS: &str = "<|tool_call_start|>";
+
+/// LFM2 — `<|tool_call_start|>[NAME(key=value, …), …]<|tool_call_end|>`: a list of
+/// Python calls, each argument by its name and its value as Python writes it (its chat
+/// template's `render_tool_calls`; llama.cpp `common_chat_dialect_lfm2`). A list with no
+/// closing marker was cut off and is skipped, as [`try_gemma4`] skips one.
+fn try_python_calls(text: &str) -> Option<Vec<ParsedToolCall>> {
+    let lists = text.split(PYTHON_CALLS).skip(1);
+    let calls = lists.filter_map(python_calls_in).flatten().enumerate();
+    let calls: Vec<ParsedToolCall> = calls
+        .map(|(i, (name, arguments))| ParsedToolCall {
+            id: synth_id(i),
+            name,
+            arguments: Value::Object(arguments).to_string(),
+        })
+        .collect();
+    (!calls.is_empty()).then_some(calls)
+}
+
+/// The calls of one list of [`try_python_calls`], read from its bracket to its closing
+/// marker; `None` where the text is not such a list to its end.
+fn python_calls_in(list: &str) -> Option<Vec<(String, serde_json::Map<String, Value>)>> {
+    const CLOSE: &str = "<|tool_call_end|>";
+    let past_comma = |rest: &str| rest.strip_prefix(',').unwrap_or(rest).trim_start().len();
+    let mut rest = list.trim_start().strip_prefix('[')?.trim_start();
+    let mut calls = Vec::new();
+    while !rest.starts_with(']') {
+        let (name, after) = rest.split_once('(')?;
+        let name = name.trim_end();
+        let of_a_name = |c: char| c.is_alphanumeric() || "_-.".contains(c);
+        if name.is_empty() || !name.chars().all(of_a_name) {
+            return None;
+        }
+        let mut arguments = serde_json::Map::new();
+        rest = after.trim_start();
+        while !rest.starts_with(')') {
+            let (key, after) = rest.split_once('=')?;
+            let (value, after) = after.split_at(python_value_ends(after)?);
+            arguments.insert(key.trim().to_string(), python_value(value.trim())?);
+            rest = &after[after.len() - past_comma(after)..];
+        }
+        calls.push((name.to_string(), arguments));
+        let after = rest[1..].trim_start();
+        rest = &after[after.len() - past_comma(after)..];
+    }
+    let closed = rest[1..].trim_start().starts_with(CLOSE);
+    closed.then_some(calls)
+}
+
+/// Where the value at the start of `text` ends: the comma or the bracket behind it, past
+/// whatever its own quotes and brackets hold.
+fn python_value_ends(text: &str) -> Option<usize> {
+    let (mut depth, mut quote, mut escaped) = (0usize, None, false);
+    for (at, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(_), _) if escaped => escaped = false,
+            (Some(_), '\\') => escaped = true,
+            (Some(open), _) if c == open => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ',' | ')') if depth == 0 => return Some(at),
+            (None, ')' | ']' | '}') => depth = depth.checked_sub(1)?,
+            (None, _) => {}
+        }
+    }
+    None
+}
+
+/// A Python value as JSON's; a bare word is the string it spells, as [`Gemma4Args`] reads
+/// one.
+fn python_value(text: &str) -> Option<Value> {
+    let of_a_word = |c: char| c.is_alphanumeric() || "_-.:/".contains(c);
+    let word = || !text.is_empty() && text.chars().all(of_a_word);
+    serde_json::from_str(&pythons_json(text)?)
+        .ok()
+        .or_else(|| word().then(|| Value::String(text.to_string())))
+}
+
 /// Parse one `{"name", "arguments"|"parameters"}` object from a JSON string.
 fn single_object_call(body: &str, index: usize) -> Option<ParsedToolCall> {
     let v: Value = serde_json::from_str(body).ok()?;
@@ -3042,6 +3126,8 @@ fn pythons_json(text: &str) -> Option<String> {
                             '\'' => json.push('\''),
                             escaped => json.extend(['\\', escaped]),
                         },
+                        // A line break as it is, which JSON writes escaped.
+                        c if c.is_control() => json.push_str(&format!("\\u{:04x}", c as u32)),
                         other => json.push(other),
                     }
                 }
@@ -3422,6 +3508,56 @@ mod tests {
         )
         .expect("parses");
         assert_eq!(calls[0].arguments, r#"{"city":"Paris","unit":"celsius"}"#);
+    }
+
+    /// LFM2's calls, a list of Python's, as its chat template writes them back.
+    const LFM2_CALLS: &str = "<|tool_call_start|>[search_flights(destination='Tokyo', dates=['2026-11-03', \"it's (late), [ok]\"], filters={'max_price': 900, 'nonstop': True}, passengers=2, note=None), noop()]<|tool_call_end|>";
+
+    #[test]
+    fn lfm2s_list_of_python_calls_is_read_as_calls() {
+        let calls = super::parse_untyped(LFM2_CALLS).expect("LFM2's calls parse");
+        let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["search_flights", "noop"]);
+        let args: serde_json::Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(
+            args,
+            serde_json::json!({
+                "destination": "Tokyo",
+                "dates": ["2026-11-03", "it's (late), [ok]"],
+                "filters": {"max_price": 900, "nonstop": true},
+                "passengers": 2,
+                "note": null,
+            })
+        );
+        assert_eq!(calls[1].arguments, "{}");
+        // Text of several lines, a bare word and a trailing comma.
+        let reply =
+            "<|tool_call_start|>[write(text=\"a = 1\nb = (2, 3)\", mode=append,)]<|tool_call_end|>";
+        let calls = super::parse_untyped(reply).expect("parses");
+        let args: serde_json::Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        let meant = serde_json::json!({"text": "a = 1\nb = (2, 3)", "mode": "append"});
+        assert_eq!(args, meant);
+        // Cut off, or no list of calls: nothing is guessed.
+        for none in [
+            "<|tool_call_start|>[write(text='a'",
+            "<|tool_call_start|>[write(text='a')]",
+            "<|tool_call_start|>write it down<|tool_call_end|>",
+            "<|tool_call_start|>[write('a')]<|tool_call_end|>",
+        ] {
+            assert!(super::parse_untyped(none).is_none(), "{none}");
+        }
+    }
+
+    #[test]
+    fn lfm2s_call_marker_holds_a_streamed_reply_back() {
+        let reply = format!("Searching now.\n{LFM2_CALLS}");
+        for token_len in [1, 3, 7] {
+            let (deltas, mut buf) = deltas_for(&reply, token_len);
+            let streamed = deltas.concat() + &buf.pending_content().unwrap_or_default();
+            assert_eq!(streamed, "Searching now.\n", "token length {token_len}");
+            let calls = super::parse_untyped(buf.reply_text()).expect("still parses");
+            assert_eq!(calls[0].name, "search_flights");
+        }
     }
 
     /// Streamed, the marker holds the reply back: before #282 the brace was

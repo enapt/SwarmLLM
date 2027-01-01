@@ -656,6 +656,10 @@ pub(crate) fn arch_supports_hybrid(arch: &crate::inference::model_arch::ModelArc
         // state crosses with it (`layers::inkling2::Carried::follow`), and a
         // looped layer's passes all run where it lies (`file_layer`).
         A::Inkling2 => true,
+        // The standard loops; its layers without attention load through the
+        // placement's device (`loader::lfm2`), and the state each keeps follows
+        // its layer (`SsmState::follow`).
+        A::Lfm2 => true,
         // gpt-oss, read 2026-11-02 (#390 item 2, step 7): the standard loops
         // (the parallel whole-file one too), its own tensors loaded through
         // the shadowed `device` (attention sinks, the output bias, the router

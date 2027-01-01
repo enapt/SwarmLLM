@@ -65,6 +65,15 @@ pub fn compute_layer_shard_layouts(
     let mut suffix_tensors: Vec<(String, u64, u64)> = Vec::new();
     let mut suffix_size: u64 = 0;
 
+    // LFM2's files call the norm behind the LAST layer `token_embd_norm`
+    // (`split::loader::lfm2`), and have no `output_norm`: it goes with the end
+    // that reads it. Inkling 2 has both, and reads this one first.
+    let ends_on_the_tables_norm = !meta.tensors.contains_key("output_norm.weight");
+    let of_the_end = |name: &str| {
+        name.starts_with("output")
+            || (ends_on_the_tables_norm && name.starts_with("token_embd_norm"))
+    };
+
     // Per-layer byte totals
     let mut per_layer_bytes: HashMap<u32, u64> = HashMap::new();
 
@@ -82,12 +91,12 @@ pub fn compute_layer_shard_layouts(
                     ));
                 }
             }
+        } else if of_the_end(name) {
+            suffix_tensors.push((name.clone(), abs_offset, loc.size));
+            suffix_size += loc.size;
         } else if name.starts_with("token_embd") {
             prefix_tensors.push((name.clone(), abs_offset, loc.size));
             prefix_size += loc.size;
-        } else if name.starts_with("output") {
-            suffix_tensors.push((name.clone(), abs_offset, loc.size));
-            suffix_size += loc.size;
         } else {
             // Other tensors (rope_freqs, etc.) go to prefix
             prefix_tensors.push((name.clone(), abs_offset, loc.size));

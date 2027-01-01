@@ -15781,3 +15781,28 @@ after another by multiplying by 3, so unpacking gives the first value of 32 byte
 the weights' order spent more on that than on the product. The input is laid out once in the order the unpacking gives
 (2.6 us for a row of 4,096), and the weights are never put back. Nanoseconds a block of 128 weights, one thread, AVX2 (a Ryzen 7 5800H, 4,096
 columns, before and after): one row 7.7 and 4.8, two 12.6 and 6.0, four 22 and 9.5. At 28 bytes a block that is 3.6 and 5.8 GB/s a thread.
+
+## LFM2: three layers in four read the last words through a convolution (2027-01-02, FUTURE_WORK #390)
+
+**What it is.** Liquid AI's `lfm2` (LFM2, LFM2.5: 350M to 2.6B) and `lfm2moe` (24B-A2B): about one layer in four attends, with normed queries
+and keys; the others are `out(c · conv(b · x))`, `[b, c, x]` one product of the row, `conv` three taps a channel over the last rows. The
+24B's layers from the third on have routed experts behind a sigmoid and a bias that chooses and does not weigh. The header says a layer does not
+attend by `head_count_kv` 0 there.
+
+**How it runs here** (`layers::short_conv`, `split::loader::lfm2`; prior art: llama.cpp `lfm-base.cpp`, `lfm2.cpp`):
+- What a conversation keeps of such a layer is the last two rows of `b · x`. It is held as a recurrent layer's state (`SsmState`, its
+  delta rule's half empty), so the rewind into a check, the saved prompts, the recorded steps and a move between devices are those every
+  recurrent layer has, and none was written twice. A tree of guesses is refused, as its rows do not come in the words' order.
+- Such a layer is charged no attention cache, here or in a plan (`GgufTensorMeta::layers_keeping_kv`), and the model is not cut in
+  width.
+- The norm behind the LAST layer is called `token_embd_norm`, a name other families use for the first: it goes with the end that reads
+  it (`shard_layout`), so a split's last computer has it.
+- Its calls are a list of Python calls between markers, read by `tool_parse::try_python_calls`.
+- What `lfm2.cpp` reads and this does not is refused by name (`gguf_meta::unbuilt_lfm2_part`): a sliding window, rows that read
+  both ways, a head that ranks or embeds. The taps' own shape is checked again where the layer is read, because a file of any family may
+  name such a tensor.
+
+**A rotary layout is read off the reference, never remembered.** The family was first put among those whose pairs lie side by side; llama.cpp has it
+among those whose halves do (`llama_model_rope_type`). Every score after the first word was off by a cosine of 0.9998, close enough to write sensible text. The
+tiny file with llama.cpp's own scores beside it found it (`tests/fixtures/lfm2moe_tiny.*`, made by `examples/make_tiny_lfm2_gguf.py`;
+`split::tests::lfm2`: read at once, a word at a time, in uneven pieces, cut in parts, with guesses taken back, on a card).

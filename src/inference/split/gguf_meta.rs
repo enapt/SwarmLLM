@@ -508,8 +508,8 @@ pub fn gguf_arch_str(ct: &gguf_file::Content) -> String {
 }
 
 /// Is layer `layer_idx` a RECURRENT layer — Qwen 3.5's or Qwen3-Next's Gated
-/// DeltaNet, which carries a fixed-size state instead of a KV cache that grows
-/// per position?
+/// DeltaNet, or LFM2's short convolution — which carries a fixed-size state
+/// instead of a KV cache that grows per position?
 ///
 /// Read off the tensor table: the loader builds a DeltaNet layer exactly where
 /// `blk.N.ssm_conv1d.weight` exists — every DeltaNet layer has its
@@ -519,8 +519,9 @@ pub fn gguf_arch_str(ct: &gguf_file::Content) -> String {
 /// derives the same layers from `full_attention_interval`
 /// (`(il + 1) % interval != 0`); the file is the stronger witness.
 pub(crate) fn layer_is_recurrent(ct: &gguf_file::Content, layer_idx: usize) -> bool {
-    ct.tensor_infos
-        .contains_key(&recurrent_layer_marker(layer_idx))
+    recurrent_layer_markers(layer_idx)
+        .iter()
+        .any(|name| ct.tensor_infos.contains_key(name))
 }
 
 /// One Gated DeltaNet layer's state and one row of a flowing tree's inputs, in
@@ -943,11 +944,56 @@ fn unbuilt_granite_part(ct: &gguf_file::Content) -> Option<&'static str> {
         .then_some("biases")
 }
 
-/// The tensor whose presence marks layer `layer_idx` as recurrent — the ONE
-/// spelling, for the header ([`layer_is_recurrent`]) and the manifest's
-/// tensor table ([`GgufTensorMeta::layers_keeping_kv`]) alike.
-fn recurrent_layer_marker(layer_idx: usize) -> String {
-    format!("blk.{layer_idx}.ssm_conv1d.weight")
+/// The tensors whose presence marks layer `layer_idx` as one that keeps a state
+/// of a fixed size and attends nothing — the ONE spelling, for the header
+/// ([`layer_is_recurrent`]) and the manifest's tensor table
+/// ([`GgufTensorMeta::layers_keeping_kv`]) alike: the convolution of a DeltaNet
+/// layer, or the one that IS the layer (LFM2's, `layers::short_conv`).
+fn recurrent_layer_markers(layer_idx: usize) -> [String; 2] {
+    ["ssm_conv1d", "shortconv.conv"].map(|what| format!("blk.{layer_idx}.{what}.weight"))
+}
+
+/// The part of an LFM2 file this build does not run, or `None`: llama.cpp's
+/// `lfm2.cpp` reads each of these, and its `lfm2` also carries models that
+/// rank or embed (a head of their own, every row reading both ways).
+fn unbuilt_lfm2_part(ct: &gguf_file::Content) -> Option<&'static str> {
+    let arch = gguf_arch_str(ct);
+    if !matches!(arch.as_str(), "lfm2" | "lfm2moe") {
+        return None;
+    }
+    let value = |key: &str| ct.metadata.get(&format!("{arch}.{key}"));
+    if value("attention.sliding_window")
+        .and_then(count)
+        .unwrap_or(0)
+        > 0
+    {
+        return Some("a sliding window");
+    }
+    if value("attention.causal").and_then(|v| v.to_bool().ok()) == Some(false) {
+        return Some("rows that read both ways");
+    }
+    if ct
+        .tensor_infos
+        .keys()
+        .any(|name| name.starts_with("dense_2") || name.starts_with("cls"))
+    {
+        return Some("a head that ranks or embeds");
+    }
+    let taps = value("shortconv.l_cache").and_then(count).unwrap_or(0);
+    let layers = value("block_count").and_then(count).unwrap_or(0);
+    let keeps_kv = attention_shapes(ct).ok()?;
+    let as_said = |layer: usize| {
+        let read_by_taps = ct.tensor_infos.get(&recurrent_layer_markers(layer)[1]);
+        match read_by_taps {
+            Some(w) => {
+                keeps_kv.get(layer).is_some_and(|s| s.n_kv_head == 0)
+                    && w.shape.dims().last() == Some(&taps)
+            }
+            None => keeps_kv.get(layer).is_some_and(|s| s.n_kv_head > 0),
+        }
+    };
+    let whole = (2..=64).contains(&taps) && (0..layers).all(as_said);
+    (!whole).then_some("convolutions this build cannot follow")
 }
 
 /// Gemma 4 E2B/E4B's per-layer token embeddings: `[n_layer × n_embd_per_layer,
@@ -1505,7 +1551,10 @@ impl GgufTensorMeta {
     pub(crate) fn layers_keeping_kv(&self, start: usize, end: usize) -> usize {
         let first_shared = self.block_count.saturating_sub(self.shared_kv_layers);
         (start..end.min(first_shared))
-            .filter(|&layer| !self.tensors.contains_key(&recurrent_layer_marker(layer)))
+            .filter(|&layer| {
+                let markers = recurrent_layer_markers(layer);
+                !markers.iter().any(|name| self.tensors.contains_key(name))
+            })
             .count()
     }
 
@@ -1843,6 +1892,7 @@ impl GgufTensorMeta {
             unbuilt_part: unbuilt_granite_part(ct)
                 .or_else(|| unbuilt_qwen4_part(ct))
                 .or_else(|| unbuilt_inkling_part(ct))
+                .or_else(|| unbuilt_lfm2_part(ct))
                 .map(str::to_string),
             turned: candle_core::quantized::turn::is_said_in(&ct.metadata),
         };

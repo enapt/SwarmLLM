@@ -89,6 +89,12 @@ pub enum ModelArch {
     /// short convolutions behind the keys, the values and both halves' outputs
     /// (`layers::inkling2`, #390). Runs whole on one computer.
     Inkling2,
+    /// Liquid AI's LFM2 and LFM2.5 (`lfm2`, and `lfm2moe`: the 24B-A2B, routed experts
+    /// from its third layer on; llama.cpp `lfm2.cpp`, `lfm-base.cpp`, one graph for both):
+    /// three layers in four are a gated convolution over the last words
+    /// (`layers::short_conv`) and attend nothing, the others plain attention with normed
+    /// queries and keys.
+    Lfm2,
     /// Architecture not recognized — falls back to Llama-like behavior
     Unknown(String),
 }
@@ -134,6 +140,7 @@ impl ModelArch {
             "qwen3next" => ModelArch::Qwen3Next,
             "qwen4exp" => ModelArch::Qwen4,
             "inkling2" | "inkling2_loop" => ModelArch::Inkling2,
+            "lfm2" | "lfm2moe" => ModelArch::Lfm2,
             "gpt-oss" => ModelArch::GptOss,
             "muse-glimmer" => ModelArch::MuseGlimmer,
             other => ModelArch::Unknown(other.to_string()),
@@ -311,13 +318,16 @@ impl ModelArch {
     /// A family whose loader matched llama.cpp on test files only — see
     /// [`Self::is_supported`].
     fn awaits_a_real_check(&self) -> bool {
-        matches!(self, ModelArch::Qwen3Next | ModelArch::Glm4Moe)
+        matches!(
+            self,
+            ModelArch::Qwen3Next | ModelArch::Glm4Moe | ModelArch::Lfm2
+        )
     }
 
     /// Every architecture this build knows by name, `Unknown` aside — what
     /// [`Self::manifest_architecture_is_refused`] reads a manifest's coarse
     /// variant against.
-    const NAMED: [ModelArch; 20] = [
+    const NAMED: [ModelArch; 21] = [
         ModelArch::Llama,
         ModelArch::Qwen2,
         ModelArch::Gemma,
@@ -338,6 +348,7 @@ impl ModelArch {
         ModelArch::MuseGlimmer,
         ModelArch::Qwen4,
         ModelArch::Inkling2,
+        ModelArch::Lfm2,
     ];
 
     /// Does a manifest that says `arch` describe a model this build refuses?
@@ -409,10 +420,10 @@ impl ModelArch {
 
     /// Whether a conversation keeps more than its attention caches: a recurrent
     /// layer's state ([`Self::is_hybrid_ssm`]), or the last words' inputs of
-    /// Inkling 2's convolutions. Taken back only into the last check
+    /// Inkling 2's and LFM2's convolutions. Taken back only into the last check
     /// (`layers::SsmState::rewind_to`).
     pub fn keeps_state_beside_its_caches(&self) -> bool {
-        self.is_hybrid_ssm() || matches!(self, ModelArch::Inkling2)
+        self.is_hybrid_ssm() || matches!(self, ModelArch::Inkling2 | ModelArch::Lfm2)
     }
 
     /// Whether a split of this family is sent trees of guesses (#134): plain
@@ -474,9 +485,10 @@ impl ModelArch {
     /// Whether this family reads chains of guesses only, though its recurrent
     /// layers could take a tree: Qwen4's first layers read the words before a
     /// row, and its attention chooses positions by a row's place in the text
-    /// (`layers::KeyIndex`). Asked before a recurrent model's tree flows.
+    /// (`layers::KeyIndex`), and LFM2's convolutions read the words before a row.
+    /// Asked before a recurrent model's tree flows.
     pub fn reads_chains_only(&self) -> bool {
-        matches!(self, ModelArch::Qwen4)
+        matches!(self, ModelArch::Qwen4 | ModelArch::Lfm2)
     }
 
     /// What every PEER segment of a split must advertise to be sent a BLOCK
@@ -543,6 +555,7 @@ impl ModelArch {
             | Self::GptOss
             | Self::MuseGlimmer
             | Self::Inkling2
+            | Self::Lfm2
             | Self::Unknown(_) => ModelArchitecture::Llama,
         }
     }
@@ -571,6 +584,7 @@ impl std::fmt::Display for ModelArch {
             ModelArch::MuseGlimmer => write!(f, "muse-glimmer"),
             ModelArch::Qwen4 => write!(f, "qwen4exp"),
             ModelArch::Inkling2 => write!(f, "inkling2"),
+            ModelArch::Lfm2 => write!(f, "lfm2"),
             ModelArch::Unknown(s) => write!(f, "{s}"),
         }
     }
@@ -692,6 +706,7 @@ mod tests {
                 ModelArch::MuseGlimmer => Some(17),
                 ModelArch::Qwen4 => Some(18),
                 ModelArch::Inkling2 => Some(19),
+                ModelArch::Lfm2 => Some(20),
                 ModelArch::Unknown(_) => None,
             }
         }

@@ -367,7 +367,7 @@ impl DrafterUse {
 /// Can a drafter of `arch` be used as `using` asks ([`DrafterUse`])?
 fn usable_for(arch: &crate::inference::model_arch::ModelArch, using: DrafterUse) -> bool {
     match using {
-        DrafterUse::Anywhere => !arch.is_hybrid_ssm(),
+        DrafterUse::Anywhere => !arch.keeps_state_beside_its_caches(),
         DrafterUse::ForARecurrentTarget => arch.is_hybrid_ssm() || arch.reads_draft_trees(),
     }
 }

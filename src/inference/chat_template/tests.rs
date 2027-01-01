@@ -3390,6 +3390,50 @@ fn muse_glimmer_renders_as_jinja2_renders_it() {
     assert!(!extract_stop_strings(Some(template)).contains(&"<|eom|>".to_string()));
 }
 
+/// LFM2.5's own template (LiquidAI's `LFM2.5-24B-A2B-Q4_K_M.gguf`, 2027-01-01) against
+/// jinja2's render of the same conversations, byte for byte (`fixtures/lfm25_renders.json`):
+/// bare, with a system turn, and with tools, a call written as Python's and its answer.
+/// It opens the scratchpad itself, and its turns end as ChatML's.
+#[test]
+fn lfm_2_5_renders_as_jinja2_renders_it() {
+    let template = include_str!("fixtures/lfm25_gguf_shipped.jinja");
+    let expected: std::collections::HashMap<String, String> =
+        serde_json::from_str(include_str!("fixtures/lfm25_renders.json")).unwrap();
+    let render = |messages: &[ChatMessage], tools: Option<&[serde_json::Value]>| {
+        super::build_prompt_with_model(
+            messages,
+            Some(template),
+            "<|startoftext|>",
+            "<|im_end|>",
+            None,
+            tools,
+            None,
+        )
+    };
+    assert_eq!(render(&bare_user(), None), expected["plain"]);
+    let mut with_system = bare_user();
+    with_system.insert(
+        0,
+        ChatMessage {
+            role: Role::System,
+            content: "You are helpful.".into(),
+            images: vec![],
+            tool: Default::default(),
+        },
+    );
+    assert_eq!(render(&with_system, None), expected["system"]);
+    let (messages, tools) = weather_tool_conversation();
+    assert_eq!(render(&messages, Some(&tools)), expected["tools"]);
+    for name in ["plain", "tools"] {
+        assert_ne!(
+            crate::inference::PromptOpened::of(&expected[name]),
+            crate::inference::PromptOpened::Nothing,
+            "{name}"
+        );
+    }
+    assert!(extract_stop_strings(Some(template)).contains(&"<|im_end|>".to_string()));
+}
+
 /// Inkling 2's own template (bartowski's `Inkling-2-Mini-Q2_K.gguf`, 2027-01-01)
 /// against jinja2's render of the same conversations, byte for byte
 /// (`fixtures/inkling2_renders.json`): bare, with a system turn, with tools, a

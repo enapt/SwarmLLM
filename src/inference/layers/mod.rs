@@ -2749,7 +2749,7 @@ impl LayerVariant {
     pub(crate) fn card_for_a_prompt(&self, tokens: usize, adapter: bool) -> Option<&Device> {
         let (first, ffn, plain) = match self {
             Self::Dense(w) => return LayerOnTheCard::card_for(w, tokens, adapter),
-            Self::DeepSeek { .. } | Self::Inkling2(_) => return None,
+            Self::DeepSeek { .. } | Self::Inkling2(_) | Self::ShortConv(_) => return None,
             Self::Qwen35Attn { weights, ffn, .. } => {
                 (&weights.wq_gate, ffn, weights.index.is_none())
             }
@@ -4566,6 +4566,8 @@ impl LayerVariant {
         match self {
             LayerVariant::Dense(lw) => lw.attn_sinks.is_none(),
             LayerVariant::Qwen35Attn { .. } | LayerVariant::Qwen35Ssm { .. } => true,
+            // Attends nothing, so it reads no mask.
+            LayerVariant::ShortConv(_) => true,
             _ => false,
         }
     }
@@ -4605,6 +4607,9 @@ pub(crate) enum LayerVariant {
     /// One pass of one Inkling 2 layer: a layer the model runs three times over
     /// stands here three times ([`inkling2::schedule`]), sharing its weights.
     Inkling2(Box<inkling2::Run>),
+    /// An LFM2 layer that reads the last words through a short convolution in
+    /// place of attention.
+    ShortConv(Box<short_conv::ShortConv>),
 }
 
 impl LayerVariant {
@@ -4612,6 +4617,7 @@ impl LayerVariant {
     pub(crate) fn ffn(&self) -> &FfnVariant {
         match self {
             LayerVariant::Inkling2(run) => &run.ffn,
+            LayerVariant::ShortConv(w) => &w.ffn,
             LayerVariant::Dense(w) => &w.ffn,
             LayerVariant::DeepSeek { ffn, .. }
             | LayerVariant::Qwen35Attn { ffn, .. }
@@ -4625,9 +4631,10 @@ impl LayerVariant {
             LayerVariant::Qwen35Attn { attention_norm, .. }
             | LayerVariant::Qwen35Ssm { attention_norm, .. } => attention_norm.as_norm().is_none(),
             // Its streams are the forward's own, never a row between layers.
-            LayerVariant::Dense(_) | LayerVariant::DeepSeek { .. } | LayerVariant::Inkling2(_) => {
-                false
-            }
+            LayerVariant::Dense(_)
+            | LayerVariant::DeepSeek { .. }
+            | LayerVariant::Inkling2(_)
+            | LayerVariant::ShortConv(_) => false,
         }
     }
 
@@ -4637,7 +4644,7 @@ impl LayerVariant {
     pub(crate) fn keeps_state_beside_its_cache(&self) -> bool {
         matches!(
             self,
-            LayerVariant::Qwen35Ssm { .. } | LayerVariant::Inkling2(_)
+            LayerVariant::Qwen35Ssm { .. } | LayerVariant::Inkling2(_) | LayerVariant::ShortConv(_)
         )
     }
 
@@ -4659,6 +4666,7 @@ impl LayerVariant {
     pub(crate) fn ffn_mut(&mut self) -> &mut FfnVariant {
         match self {
             LayerVariant::Inkling2(run) => &mut run.ffn,
+            LayerVariant::ShortConv(w) => &mut w.ffn,
             LayerVariant::Dense(w) => &mut w.ffn,
             LayerVariant::DeepSeek { ffn, .. }
             | LayerVariant::Qwen35Attn { ffn, .. }
@@ -4711,6 +4719,7 @@ impl LayerVariant {
             // Shared by every pass of a looped layer, so never handed out to
             // be changed: such a model runs on one device.
             LayerVariant::Inkling2(run) => (Vec::new(), &mut run.ffn),
+            LayerVariant::ShortConv(w) => (vec![&mut w.in_proj, &mut w.out_proj], &mut w.ffn),
             LayerVariant::Qwen35Ssm {
                 weights: w,
                 words,
@@ -4776,6 +4785,7 @@ impl LayerVariant {
             LayerVariant::Qwen35Attn { weights, .. } => &weights.wq_gate,
             LayerVariant::Qwen35Ssm { weights, .. } => &weights.wqkv,
             LayerVariant::Inkling2(run) => &run.weights.q,
+            LayerVariant::ShortConv(w) => &w.in_proj,
         }
     }
 
@@ -9666,6 +9676,7 @@ pub(crate) mod moe_bank;
 pub(crate) mod moe_card;
 pub(crate) mod prompt_card_hold;
 mod qwen35;
+pub(crate) mod short_conv;
 pub(crate) use key_index::{IndexShape, KeyIndex};
 #[cfg(all(test, feature = "candle-cuda"))]
 pub(crate) use qwen35::DELTA_RULE_PTX;

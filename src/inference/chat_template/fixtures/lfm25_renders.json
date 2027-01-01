@@ -1,0 +1,5 @@
+{
+ "plain": "<|startoftext|><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>",
+ "system": "<|startoftext|><|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>",
+ "tools": "<|startoftext|><|im_start|>system\nList of tools: [{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get the current weather for a city.\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"unit\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}]<|im_end|>\n<|im_start|>user\nWhat's the weather in Paris, in celsius?<|im_end|>\n<|im_start|>assistant\n<|tool_call_start|>[get_weather(city='Paris', unit='celsius')]<|tool_call_end|><|im_end|>\n<|im_start|>tool\n{\"temperature\": 14, \"conditions\": \"light rain\"}<|im_end|>\n<|im_start|>assistant\nIt is 14 °C with light rain.<|im_end|>\n<|im_start|>user\nAnd in Rome?<|im_end|>\n<|im_start|>assistant\n<think>"
+}

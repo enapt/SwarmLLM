@@ -6382,12 +6382,18 @@ impl PipelineScheduler {
         // anything but a large model on a very fast LAN.
         // Skip TP when encrypted pipeline is active — no remote node should process
         // tensor data in encrypted mode (defeats the purpose of local-only embedding/sampling).
-        let tp_groups =
-            if encrypted || whole_only || !self.shared_state.cfg().inference.tensor_parallel {
-                vec![]
-            } else {
-                self.detect_tp_groups(&segments, &candidates)
-            };
+        // Nor for a model that keeps a state beside its attention caches: its
+        // layers are not cut (`SplitModel::pre_split_for_tp`).
+        let cut_in_width = self.shared_state.cfg().inference.tensor_parallel
+            && !self.shared_state.gguf_meta_for(model_id).is_some_and(|m| {
+                crate::inference::split::ModelArch::from_gguf_arch(&m.architecture)
+                    .keeps_state_beside_its_caches()
+            });
+        let tp_groups = if encrypted || whole_only || !cut_in_width {
+            vec![]
+        } else {
+            self.detect_tp_groups(&segments, &candidates)
+        };
 
         let uncovered = segments_without_standby(&segments, &standbys);
         route_info!(purpose,
