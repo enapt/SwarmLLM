@@ -14209,14 +14209,15 @@ fn admit_this_prompt(
 }
 
 /// Tell the daemon how much room a reply's prompt wanted when this worker
-/// refused it as too long for the room its placement leaves conversations
-/// (`WorkerMsg::PromptRoomWanted`, #454): `positions` is what the admission
+/// refused it for want of room its placement could leave conversations
+/// ([`PromptRefusal::a_placement_may_hold_it`];
+/// `WorkerMsg::PromptRoomWanted`, #454): `positions` is what the admission
 /// asked for, the prompt plus the reply's reserve. The daemon may then load
 /// the model again with fewer layers on the card and room for it — Ollama
 /// reloads a runner whose context is smaller than a request needs
 /// (`server/sched.go` `needsReload`), llama.cpp's `--fit` sizes the layers
 /// for the context first (`common/fit.cpp`). Nothing for a refusal another
-/// conversation or program causes (a reload would not help), and nothing to
+/// conversation causes (it fits once that one is over), and nothing to
 /// a daemon that does not read it (gotcha #765). Sent before the request's
 /// `Error`, so the daemon has it when that arrives.
 async fn tell_the_room_a_prompt_wanted(
@@ -14225,7 +14226,7 @@ async fn tell_the_room_a_prompt_wanted(
     refused: &PromptRefusal,
     positions: usize,
 ) {
-    if refused.shortfall != Shortfall::TooLong || !daemon_reads_prompt_room() {
+    if !refused.a_placement_may_hold_it() || !daemon_reads_prompt_room() {
         return;
     }
     let msg = WorkerMsg::PromptRoomWanted {
@@ -14304,9 +14305,28 @@ struct PromptRefusal {
     /// only there (`SplitModel::room_a_guesser_lends_in`, #541 (i) — beside
     /// a card/processor split it lends the machine's, never the card's).
     home: KvHome,
-    /// Why — only [`Shortfall::TooLong`] is helped by a placement with more
-    /// room for conversations (#454, [`tell_the_room_a_prompt_wanted`]).
+    /// Why ([`PromptRefusal::a_placement_may_hold_it`]).
     shortfall: Shortfall,
+}
+
+impl PromptRefusal {
+    /// Could a placement with fewer layers on the card hold the prompt (#454,
+    /// [`tell_the_room_a_prompt_wanted`])? The daemon knows whether one would
+    /// keep more (`ModelProcessPool::make_room_for_a_longer_prompt`).
+    ///
+    /// **A card with less free than at load too** (2027-01-01), whoever took it:
+    /// the load set 497 MB aside for a 27B's conversations, 227 were there at its
+    /// first long question, and what was gone was the worker's own and what
+    /// Windows keeps. Read as another program's, every question past ~3,500
+    /// tokens was refused for as long as the model stayed loaded. Not where the
+    /// MACHINE is short: fewer layers on the card ask more of it.
+    fn a_placement_may_hold_it(&self) -> bool {
+        match self.shortfall {
+            Shortfall::TooLong => true,
+            Shortfall::TakenSinceLoad => self.home == KvHome::Card,
+            Shortfall::OtherConversations => false,
+        }
+    }
 }
 
 /// How many of `layers` a prompt's cache fits in, when the room holds
@@ -15202,6 +15222,30 @@ mod reply_reserve_tests {
             shortfall(500 * mib, 1_000 * mib, at_load, 400 * mib),
             Shortfall::OtherConversations
         );
+    }
+
+    /// A card that has less free than at load asks for a placement with more room
+    /// (2027-01-01: a 27B's own worker had taken it, and nothing reloaded it);
+    /// a machine short of memory does not, nor one busy with other chats.
+    #[test]
+    fn a_card_short_since_the_load_asks_for_a_placement_with_more_room() {
+        let asks = |shortfall, home| {
+            PromptRefusal {
+                error: SwarmError::LocalMemoryUnavailable(String::new()),
+                needed: 240 << 20,
+                short_by: 13 << 20,
+                home,
+                shortfall,
+            }
+            .a_placement_may_hold_it()
+        };
+        // The figures of that question: 227 of the 497 MB set aside, 240 needed.
+        let why = shortfall(0, 227 << 20, 497 << 20, 240 << 20);
+        assert_eq!(why, Shortfall::TakenSinceLoad);
+        assert!(asks(why, KvHome::Card));
+        assert!(!asks(why, KvHome::Host));
+        assert!(asks(Shortfall::TooLong, KvHome::Host));
+        assert!(!asks(Shortfall::OtherConversations, KvHome::Card));
     }
 
     /// Field report #035's figures: an 860 MB budget, a Qwen3-14B's 160 KiB a

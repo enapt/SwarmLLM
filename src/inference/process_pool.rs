@@ -240,7 +240,9 @@ impl CardRead {
     /// a run keeps 1 GiB (`kv_budget::CardHolds::EveryLayer`), and Windows keeps
     /// up to 750 MB of an 8 GB card that only the driver's figure leaves out:
     /// placed by the other, a 27B loaded whole and refused every question
-    /// (2027-01-01). A part keeps 15%, which covered that difference.
+    /// (2027-01-01). A part keeps 15%, which covers that difference until its
+    /// worker has taken its own: one that must keep its conversation goes by the
+    /// driver's as well (`SplitCard::as_the_driver_gives`).
     fn for_a_whole_run(self) -> u64 {
         self.by_the_driver_bytes
             .map_or(self.free_bytes, |by_it| by_it.min(self.free_bytes))
@@ -5618,14 +5620,22 @@ fn split_for_card(
     let room = crate::inference::split::hybrid::split_room_bytes(card).saturating_sub(up_front);
     let kv = card_kv_bytes_of_split(inputs);
     let short = crate::inference::split::hybrid::short_of_the_planned_conversation(card);
-    let n = card_layers_beside_both_rooms(layers, short, inputs.kv.flow_room, |short, flows| {
+    let plan = |short: u64, flows: u64| {
         crate::inference::split::hybrid::plan_gpu_layers(
             room.saturating_sub(short),
             layer_weights,
             kv.saturating_add(flows),
             place,
         )
-    });
+    };
+    let n = card_layers_beside_both_rooms(layers, short, inputs.kv.flow_room, plan);
+    // Weighed against the layers it moves no longer: a prompt was refused. But
+    // never the last of them: a card with hardly any room keeps what it had, and
+    // the short questions between its speed.
+    let n = match plan(short, 0) {
+        kept if card.keeps_its_conversation && kept > 0 => n.min(kept),
+        _ => n,
+    };
     (n > 0).then_some((n, layers))
 }
 
@@ -6594,35 +6604,18 @@ fn whole_placement_reads_the_card(
         && std::env::var("SWARMLLM_WHOLE_READS_CARD").as_deref() != Ok("0")
 }
 
-/// [`card_split`] in `room_mb` of the card and, for a spawn, the free memory
-/// its load reads (`SplitCard::read_by_the_load`; a plan has only the room) —
-/// the sizing every split admitted short of the card shares with a whole
-/// placement the load would leave too little (#322). `one_long_prompt`: the
-/// placement is fitted to one prompt a worker refused, and keeps its forward's
-/// buffers off the load's line (`SplitCard::for_one_long_prompt`, #454).
+/// [`card_split`] on `card` — the sizing every split admitted short of the
+/// card shares with a whole placement the load would leave too little (#322).
 fn split_in_room(
     inputs: &crate::model::auto_manage::vram::VramFootprintInputs,
     mut layers: LayerBytes,
-    room_mb: u64,
-    load_reads_free_bytes: Option<u64>,
-    one_long_prompt: bool,
+    card: crate::inference::split::hybrid::SplitCard,
 ) -> Option<CardSplit> {
-    use crate::inference::split::hybrid::SplitCard;
     // A/B inside one binary: `0` places a mixture-of-experts model by whole
     // layers, as before #138 (3).
     if std::env::var("SWARMLLM_EXPERTS_IN_RAM").as_deref() == Ok("0") {
         layers.experts.clear();
     }
-    let room = room_mb.saturating_mul(1024 * 1024);
-    let card = match load_reads_free_bytes {
-        Some(free) => SplitCard::read_by_the_load(room, free),
-        None => SplitCard::room(room),
-    };
-    let card = if one_long_prompt {
-        card.for_one_long_prompt()
-    } else {
-        card
-    };
     card_split(inputs, &layers, card)
 }
 
@@ -8417,7 +8410,7 @@ impl ModelProcessPool {
         segment: (u32, u32),
         estimated_mb: u64,
         budget: u64,
-        load_reads_free_bytes: u64,
+        reads: CardRead,
         kept_by: ExpertsKeptBy,
     ) -> Option<CardSplit> {
         self.split_against(
@@ -8425,22 +8418,29 @@ impl ModelProcessPool {
             Some(segment),
             estimated_mb,
             budget,
-            Some(load_reads_free_bytes),
+            Some(reads),
             kept_by,
         )
     }
 
     /// The body of [`Self::partial_gpu_layers`] and
-    /// [`Self::split_fitted_to_the_load`].
+    /// [`Self::split_fitted_to_the_load`]. While the model is remembered refusing
+    /// a prompt, the split keeps its planned conversation
+    /// (`SplitCard::keeping_its_conversation`) by what the driver gives: until
+    /// then one with few layers on its processor gives it up for their speed.
+    /// Qwen3.8-27B on 8 GB writes 20 tokens a second with 61 of 64 layers on
+    /// the card, has room for ~3,500 tokens there, and refused every longer
+    /// question (2027-01-01).
     fn split_against(
         &self,
         model_id: &ModelId,
         segment: Option<(u32, u32)>,
         estimated_mb: u64,
         budget: u64,
-        load_reads_free_bytes: Option<u64>,
+        reads: Option<CardRead>,
         kept_by: ExpertsKeptBy,
     ) -> Option<CardSplit> {
+        use crate::inference::split::hybrid::SplitCard;
         if !hybrid_offload_on() {
             return None;
         }
@@ -8450,7 +8450,20 @@ impl ModelProcessPool {
             return None;
         }
         let (inputs, layers) = self.split_geometry(model_id, segment, kept_by)?;
-        split_in_room(&inputs, layers, available_mb, load_reads_free_bytes, false)
+        let room = available_mb.saturating_mul(1024 * 1024);
+        let card = match reads {
+            Some(read) => SplitCard::read_by_the_load(room, read.free_bytes),
+            None => SplitCard::room(room),
+        };
+        let card = if self.long_prompt_room_now(model_id).is_some() {
+            let gives = reads.and_then(|read| read.by_the_driver_bytes);
+            gives
+                .map_or(card, |gives| card.as_the_driver_gives(gives))
+                .keeping_its_conversation()
+        } else {
+            card
+        };
+        split_in_room(&inputs, layers, card)
     }
 
     /// [`Self::segment_geometry`] as a card split reads it — the ONE way a
@@ -12004,7 +12017,10 @@ impl ModelProcessPool {
                 segment,
                 refit.estimated_mb,
                 budget_mb,
-                reads_free_bytes,
+                CardRead {
+                    free_bytes: reads_free_bytes,
+                    by_the_driver_bytes: Some(a_whole_run_reads_bytes),
+                },
                 // A refit keeps to the machine memory its spawn was charged,
                 // as it keeps to the card budget (#366 (5), 2026-12-11).
                 // Weighed against the live budget with that charge counted,
@@ -12146,6 +12162,7 @@ impl ModelProcessPool {
         refit: WholeRefit,
         charged: (u64, u64),
     ) -> (u64, u64) {
+        use crate::inference::split::hybrid::SplitCard;
         if handle.card_split.is_some() || !handle.holds_gpu_memory() {
             return charged;
         }
@@ -12226,14 +12243,18 @@ impl ModelProcessPool {
                 // lower under Windows, a 27B that all but fitted an 8 GB card
                 // was given 58 of its 64 layers where a node with 300 MB LESS
                 // to give placed 61 (15 words a second against 17).
+                // And never past what the driver gives: by the load's reading
+                // alone the same 27B got 63 at "Maximum", and no room for a
+                // second question.
                 let by = |reads: u64| {
-                    split_in_room(
-                        &inputs,
-                        layers.clone(),
-                        room_mb,
-                        Some(reads),
-                        one_long_prompt,
-                    )
+                    let card = SplitCard::read_by_the_load(room_mb.saturating_mul(MIB), reads)
+                        .as_the_driver_gives(load_reads_free_bytes);
+                    let card = if one_long_prompt {
+                        card.for_one_long_prompt()
+                    } else {
+                        card
+                    };
+                    split_in_room(&inputs, layers.clone(), card)
                 };
                 by(a_part_reads_free_bytes)
                     .filter(|split| split.is_short_of_the_card())
@@ -12373,15 +12394,25 @@ impl ModelProcessPool {
         };
         let room = long_prompt_room(positions);
         // A split's layers were weighed for its planned context where that is
-        // longer than the charge it records (`split_geometry`, #608): a reload
-        // asking no more than that would place it the same way again. One its
-        // load made of a whole placement, and one with every layer on the card,
+        // longer than the charge it records (`split_geometry`, #608) — but the
+        // plan's room is kept only for a model that refused a prompt
+        // ([`Self::split_against`]). So the first refusal reloads a split by
+        // layers whatever was planned, and one sized to a refused prompt is held
+        // to the plan: asking no more than that would place it the same way
+        // again. One its load made of a whole placement, and one with every layer on the card,
         // were weighed for the charge alone
         // ([`Self::fit_whole_placement_to_the_load`],
         // [`Self::every_layer_beside_its_table_at_home`]).
         let every_layer = |split: CardSplit| matches!(split, CardSplit::Layers { on_card, total } if on_card == total);
         let planned = |split: CardSplit| !every_layer(split) && handle.split_by_the_load.is_none();
-        let had = if handle.card_split.is_some_and(planned) {
+        let gave_room_up = |split: CardSplit| {
+            planned(split)
+                && matches!(split, CardSplit::Layers { .. })
+                && !matches!(sized_for, KvCharge::LongPrompt(_))
+        };
+        let had = if handle.card_split.is_some_and(gave_room_up) {
+            0
+        } else if handle.card_split.is_some_and(planned) {
             sized_for.positions(&inputs).max(inputs.planned_context)
         } else {
             sized_for.positions(&inputs)
@@ -14133,7 +14164,10 @@ impl ModelProcessPool {
                         room_mb: machine_room_mb,
                     },
                 )?;
-                match split_in_room(&inputs, weights, card_mb, None, false) {
+                let card = crate::inference::split::hybrid::SplitCard::room(
+                    card_mb.saturating_mul(1024 * 1024),
+                );
+                match split_in_room(&inputs, weights, card) {
                     Some(split) => (Some(split), u32::try_from(split.card_share().0).ok()?),
                     // The card takes none of it: the whole run on the processor.
                     None => {
@@ -29945,6 +29979,86 @@ mod tests {
         );
     }
 
+    /// **A split that refused a prompt keeps the room it plans, by what the
+    /// driver gives** (2027-01-01): Qwen3.8-27B at two bits on an 8 GB card under
+    /// Windows, 64 layers of 96 MB. With 61 on the card its three processor
+    /// layers are too few to give one up for the room
+    /// ([`card_layers_beside_both_rooms`]), and a question of 3,683 tokens found
+    /// 227 MB of the 480 planned. The worker takes ~322 MB of its own by then.
+    #[test]
+    fn a_split_that_refused_a_prompt_keeps_the_room_it_plans() {
+        use crate::inference::split::hybrid::RunPlace;
+        const MIB: u64 = 1024 * 1024;
+        let _layout = crate::inference::layers::cache_kept_as_without_flash();
+        let (ends, layer) = (320 * MIB, 96 * MIB);
+        let weights = vec![layer; 64];
+        // 7.5 MiB a layer at the 8,192 tokens planned.
+        let inputs = crate::model::auto_manage::vram::VramFootprintInputs {
+            quantized_weight_bytes: 64 * layer + ends,
+            head_bytes: ends,
+            segment_layers: 64,
+            kv: crate::inference::split::kv_budget::KvPrice::uniform(
+                64,
+                2,
+                60,
+                60,
+                crate::inference::layers::KvAttention::Standard,
+            ),
+            ..seventy_b_inputs()
+        };
+        let a_layers_cache = card_kv_bytes_of_split(&inputs) / 64;
+        assert!(
+            (7 * MIB..8 * MIB).contains(&a_layers_cache),
+            "fixture: {a_layers_cache}"
+        );
+        let placed = |card| {
+            split_for_card(&inputs, &weights, card, RunPlace::Tail)
+                .expect("it splits")
+                .0 as u64
+        };
+        let (load_reads, driver_gives) = (7_836 * MIB, 7_102 * MIB);
+        // What a question finds: what the driver gives, less the weights, what
+        // the worker took and the margin of the card's 8,192 MB.
+        let at_a_question =
+            |layers: u64| driver_gives.saturating_sub(ends + layers * layer + (322 + 409) * MIB);
+        let keeps_it = |layers: u64| at_a_question(layers) >= layers * a_layers_cache;
+        for room_mb in [7_166, 7_473] {
+            let card = SplitCard::read_by_the_load(room_mb * MIB, load_reads);
+            let fast = placed(card);
+            assert!(fast >= 60, "nothing refused: the layers come first, {fast}");
+            assert!(!keeps_it(fast), "the fault");
+            let kept = placed(
+                card.as_the_driver_gives(driver_gives)
+                    .keeping_its_conversation(),
+            );
+            assert!(keeps_it(kept), "{kept} of 64 layers");
+            assert!(fast - kept <= 5, "and no more layers than that: {kept}");
+            // The plan before the load read the card is no larger: the refit
+            // only adds.
+            assert!(placed(SplitCard::room(room_mb * MIB).keeping_its_conversation()) <= kept);
+        }
+        // A card others have nearly filled: what it held of the model it still holds.
+        let on_card = |card| split_for_card(&inputs, &weights, card, RunPlace::Tail).map(|n| n.0);
+        let (mut few, mut none) = (0, 0);
+        for room_mb in (400..3_000).step_by(20) {
+            let card = SplitCard::room(room_mb * MIB);
+            match (on_card(card), on_card(card.keeping_its_conversation())) {
+                (None, kept) => {
+                    none += 1;
+                    assert_eq!(kept, None);
+                }
+                (Some(n), kept) => {
+                    few += usize::from(n < 8);
+                    assert!(
+                        kept.is_some_and(|k| k > 0 && k <= n),
+                        "{room_mb} MB: {n}, {kept:?}"
+                    );
+                }
+            }
+        }
+        assert!(few > 0 && none > 0, "fixture: {few} {none}");
+    }
+
     /// **A part of a recurrent model leaves its flows' room on the card**
     /// (#530): its price carries what the flows it serves hold on its
     /// recurrent layers (`KvPrice::flow_room`), so the plan puts fewer layers
@@ -33347,11 +33461,11 @@ mod admission_tests {
     async fn the_split_of_a_whole_placement_is_sized_by_a_parts_reading() {
         let segment = (0, 48);
         let mut on_the_card = Vec::new();
-        for (name, part_mb) in [("part-by-its-own", 10_300), ("part-by-the-wholes", 9_600)] {
+        for (name, part_mb) in [("part-by-its-own", 10_300), ("part-by-the-wholes", 9_300)] {
             let (p, m, mut h, _worker_end, charged) = fourteen_b_spawned_whole(name, 100_000).await;
             let refit = WholeRefit {
                 a_part_reads_free_bytes: part_mb * MIB,
-                ..whole_refit(9_600)
+                ..whole_refit(9_300)
             };
             let _ = p
                 .fit_whole_placement_to_the_load(&m, segment, &mut h, refit, charged)
@@ -33364,8 +33478,20 @@ mod admission_tests {
             let (mut inputs, layers) = p.segment_geometry(&m, Some(segment)).unwrap();
             inputs.effective_context = inputs.effective_context.min(4_096);
             inputs.planned_context = inputs.effective_context;
-            let as_a_part = split_in_room(&inputs, layers, 10_500, Some(part_mb * MIB), false);
+            // But for what the driver gives, the whole's reading.
+            let card = SplitCard::read_by_the_load(10_500 * MIB, part_mb * MIB);
+            let by_the_line = split_in_room(&inputs, layers.clone(), card);
+            let as_a_part = split_in_room(&inputs, layers, card.as_the_driver_gives(9_300 * MIB));
             assert_eq!(h.card_split, as_a_part, "{name}");
+            let to_the_line = by_the_line.unwrap().card_share().0;
+            assert!(
+                if part_mb == 10_300 {
+                    on_card < to_the_line
+                } else {
+                    on_card == to_the_line
+                },
+                "{name}: {on_card} layers, {to_the_line} by the line alone"
+            );
             on_the_card.push(on_card);
         }
         assert!(
@@ -33451,7 +33577,11 @@ mod admission_tests {
         let Some(CardSplit::Layers {
             on_card: at_full_context,
             ..
-        }) = split_in_room(&inputs, layers, 10_500, Some(10_000 * MIB), false)
+        }) = split_in_room(
+            &inputs,
+            layers,
+            SplitCard::read_by_the_load(10_500 * MIB, 10_000 * MIB),
+        )
         else {
             panic!("a split at the full context");
         };
@@ -33760,7 +33890,11 @@ mod admission_tests {
         let Some(CardSplit::Layers {
             on_card: to_the_line,
             ..
-        }) = split_in_room(&at_prompt, layers_again, 10_500, Some(read_mb * MIB), false)
+        }) = split_in_room(
+            &at_prompt,
+            layers_again,
+            SplitCard::read_by_the_load(10_500 * MIB, read_mb * MIB),
+        )
         else {
             panic!("a split filled to the line");
         };
@@ -33865,7 +33999,7 @@ mod admission_tests {
             .map(|(inputs, _)| inputs.planned_context)
         };
         assert_eq!(planned(&p), Some(8_192), "nothing refused yet");
-        let split_worker = || async {
+        let split_worker = |sized_for: KvCharge| async move {
             let (h, end) = super::tests::fake_worker_handle_split_with_its_end(
                 false,
                 None,
@@ -33880,21 +34014,31 @@ mod admission_tests {
             let Ok(mut handle) = Arc::try_unwrap(h) else {
                 panic!("a fresh handle has one owner");
             };
-            handle.room_sized_for = Some(KvCharge::Typical);
+            handle.room_sized_for = Some(sized_for);
             (Arc::new(handle), end)
         };
         let rid = Uuid::new_v4();
-        // Within the plan: kept.
-        let (h, _end) = split_worker().await;
+        // Within the plan, and refused all the same: the plan's room was given
+        // up for layers, so it is loaded again with it kept...
+        let (h, _end) = split_worker(KvCharge::Typical).await;
         p.workers.insert(m.clone(), h.clone());
         assert!(
-            !p.make_room_for_a_longer_prompt(&m, h, rid, segment, 8_000)
+            p.make_room_for_a_longer_prompt(&m, h, rid, segment, 3_785)
+                .await
+        );
+        assert!(p.workers.get(&m).is_none(), "retired");
+        assert_eq!(planned(&p), Some(8_192), "the plan's room holds it");
+        // ...once: refused again there, no reload gives more.
+        let (h, _end) = split_worker(KvCharge::LongPrompt(4_096)).await;
+        p.workers.insert(m.clone(), h.clone());
+        assert!(
+            !p.make_room_for_a_longer_prompt(&m, h, rid, segment, 3_785)
                 .await
         );
         assert!(p.workers.get(&m).is_some(), "kept");
         p.workers.remove(&m);
         // Longer than the plan: retired, and its next placement keeps room.
-        let (h, _end) = split_worker().await;
+        let (h, _end) = split_worker(KvCharge::LongPrompt(4_096)).await;
         p.workers.insert(m.clone(), h.clone());
         assert!(
             p.make_room_for_a_longer_prompt(&m, h, rid, segment, 20_000)

@@ -76,7 +76,7 @@ Idle starts at a reply's END (`ResponseGuard::used_until_now`). **`WorkerHandle:
 
 ## A long prompt asks for the room back (#454)
 
-**`ModelProcessPool::make_room_for_a_longer_prompt`** reloads a fitted whole placement that refused a prompt as too long (`Shortfall::TooLong`), only where that keeps MORE and no other request uses it. A/B `SWARMLLM_LONG_PROMPT_RELOAD=0`.
+**`ModelProcessPool::make_room_for_a_longer_prompt`** reloads a placement that refused a prompt it could hold (`a_placement_may_hold_it`), where that keeps MORE and no other request uses it; a planned split once. A/B `SWARMLLM_LONG_PROMPT_RELOAD=0`.
 
 → `docs/invariants/memory.md` § "A long prompt asks for the room back"
 

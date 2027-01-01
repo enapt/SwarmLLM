@@ -15073,6 +15073,10 @@ was a split from the start, sized by 7,836 MB, and got 61 and 17.1-17.3 (2026-12
 was found by chance, timing threads at both levels: the thread count was not the cause, and the calibration's own pick was right.
 Test `the_split_of_a_whole_placement_is_sized_by_a_parts_reading`.
 
+**But never past what the driver gives (2027-01-01).** Sized by the part's reading alone, the 27B at Maximum got 63 of 64 layers and no room for a
+conversation: its first answer came, and every question after it was refused. `SplitCard::as_the_driver_gives` takes the lower of the two, less the
+margin a worker keeps free and a forward's working memory. What had passed review had been timed on first answers only.
+
 ## A split's next guesses are made where it ends (2026-12-24, FUTURE_WORK #745, #751)
 
 A round of a split is a trip: the coordinator sends the last word and its guesses through the segments, the last one walks them and answers the

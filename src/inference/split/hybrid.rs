@@ -84,6 +84,13 @@ pub(crate) struct SplitCard {
     /// What a guesser beside the layers takes of the card
     /// ([`SplitCard::beside_a_guesser`]); 0 where none is left room.
     pub(crate) a_guesser_takes: u64,
+    /// The card's free memory as the DRIVER gives it, which the running worker
+    /// admits a prompt by ([`SplitCard::as_the_driver_gives`]); `None` where the
+    /// placement goes by the load's reading alone.
+    pub(crate) driver_gives_bytes: Option<u64>,
+    /// The placement keeps the room its planned conversation needs, whatever
+    /// layers that moves ([`SplitCard::keeping_its_conversation`]).
+    pub(crate) keeps_its_conversation: bool,
 }
 
 impl SplitCard {
@@ -95,6 +102,8 @@ impl SplitCard {
             load_reads_free_bytes: None,
             sized_to_one_prompt: false,
             a_guesser_takes: 0,
+            driver_gives_bytes: None,
+            keeps_its_conversation: false,
         }
     }
 
@@ -105,6 +114,32 @@ impl SplitCard {
             load_reads_free_bytes: Some(free_bytes),
             sized_to_one_prompt: false,
             a_guesser_takes: 0,
+            driver_gives_bytes: None,
+            keeps_its_conversation: false,
+        }
+    }
+
+    /// The same card, never filled past what the worker will admit a
+    /// conversation by: the driver's own free figure, less the margin it keeps
+    /// ([`super::kv_budget::device_free_margin_bytes`]) and a prompt's forward.
+    /// Windows keeps back up to 750 MB of an 8 GB card that the load's reading
+    /// counts as free, more than the 15% its line leaves covers once the worker
+    /// has taken its own (2027-01-01: [`split_room_bytes`]).
+    pub(crate) fn as_the_driver_gives(self, free_bytes: u64) -> Self {
+        Self {
+            driver_gives_bytes: Some(free_bytes),
+            ..self
+        }
+    }
+
+    /// The same card, for a model whose worker refused a prompt: the room the
+    /// plan names is kept ([`short_of_the_planned_conversation`]), where a split
+    /// with few layers on its processor otherwise gives it up rather than move
+    /// more there.
+    pub(crate) fn keeping_its_conversation(self) -> Self {
+        Self {
+            keeps_its_conversation: true,
+            ..self
         }
     }
 
@@ -168,6 +203,13 @@ impl SplitCard {
 /// needed 1,860. The prompt was refused again after the reload. llama.cpp's
 /// fitting counts the compute buffers it measures and keeps 1 GiB free on top
 /// (`common/fit.cpp`, `fit_params_target`).
+///
+/// **Nor past what the driver gives, where that was asked**
+/// ([`SplitCard::as_the_driver_gives`]). Measured 2027-01-01, an 8 GB card under
+/// Windows, Qwen3.8-27B at two bits (layers of 96 MB, so the line is filled to
+/// the last of them): the load read 7,836 MB, the driver gave 7,102. With 61 of
+/// 64 layers there the load counted 497 MB for conversations; at a question of
+/// 3,683 tokens 227 were left and it was refused. With 63, none was.
 pub(crate) fn split_room_bytes(card: SplitCard) -> u64 {
     let load_reads = card.load_reads_free_bytes.unwrap_or(card.room_bytes);
     let line =
@@ -177,6 +219,13 @@ pub(crate) fn split_room_bytes(card: SplitCard) -> u64 {
     } else {
         line
     };
+    let line = card.driver_gives_bytes.map_or(line, |gives| {
+        line.min(
+            gives
+                .saturating_sub(super::kv_budget::device_free_margin_bytes(load_reads))
+                .saturating_sub(FORWARD_BUFFER_RESERVE_BYTES),
+        )
+    });
     card.room_bytes
         .saturating_sub(FORWARD_BUFFER_RESERVE_BYTES)
         .min(line)
@@ -202,7 +251,10 @@ const COPY_RING_BYTES: u64 = 256 * 1024 * 1024;
 /// 7,500 tokens, refused. A card whose line leaves enough gives up nothing
 /// (12 GB). 0 where no load read the card: the pool's room, which stands in for
 /// its reading, is short of it by more than this on a card with ~5 GB free or
-/// more; under that the first plan's layers may stand (the refit only adds).
+/// more; under that the first plan's layers may stand (the refit only adds) —
+/// but of the room itself for a split that keeps its conversation
+/// ([`SplitCard::keeping_its_conversation`]), whose first plan has to be the
+/// smaller one for that reason.
 /// `SWARMLLM_SPLIT_LEAVES_WORKER_ROOM=0`, the A/B.
 ///
 /// Prior art: llama.cpp's fitting counts the compute buffers it measured, and
@@ -211,7 +263,8 @@ pub(crate) fn short_of_the_planned_conversation(card: SplitCard) -> u64 {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON
         .get_or_init(|| std::env::var("SWARMLLM_SPLIT_LEAVES_WORKER_ROOM").as_deref() != Ok("0"));
-    let Some(load_reads) = card.load_reads_free_bytes.filter(|_| on) else {
+    let of_the_room = card.keeps_its_conversation.then_some(card.room_bytes);
+    let Some(load_reads) = card.load_reads_free_bytes.or(of_the_room).filter(|_| on) else {
         return 0;
     };
     // What a guesser takes is its own, no room left over.

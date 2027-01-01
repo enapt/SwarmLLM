@@ -1848,10 +1848,14 @@ computer, made it the default model, or gave it prompt privacy by hand.
   listed, still pickable, never pre-selected; a remembered pick of one is not
   honoured unless a conversation uses it or the reader picked it on this page.
   Since 2027-01-01 the same for a model of one to three bits a weight the owner
-  did not choose (`SharedState::unchosen_last_resort`), except that `auto` names
-  one where nothing else can be asked: it ranks by size, and a 27B of two bits
-  is larger than a 9B of four (found by review before such files ever ran in a
-  release; test `auto_names_a_model_under_three_bits_only_where_nothing_else_can_be_asked`);
+  did not choose (`SharedState::unchosen_last_resort`), except that `auto`, and
+  with it the page, names one where no other could ANSWER: it ranks by size, and a
+  27B of two bits is larger than a 9B of four (found by review before such files
+  ever ran in a release). The others are planned first and these after them: as
+  first written they were dropped wherever another model had all its parts in
+  reach, so a 70B nobody had room for took the place of the 27B held here (found
+  by review the same morning; test
+  `auto_names_a_model_under_three_bits_only_where_no_other_could_answer`);
 - by the HuggingFace trending list, which feeds the wishlist and what a new
   user is shown. Search still finds such a model.
 
@@ -8533,11 +8537,13 @@ longer request is to reload the runner with the context it asks for, its card la
 (`server/sched.go` `needsReload`, `llm/memory.go` `EstimateGPULayers`).
 
 **The rule.** Only the two generate admissions send `WorkerMsg::PromptRoomWanted` (the prompt plus its reply's
-reserve). Each sends it just before the request's `Error`, and only for `Shortfall::TooLong`, never for room that
-other conversations or another program hold. It is sent only where the daemon set `SWARMLLM_DAEMON_READS_PROMPT_ROOM`
+reserve). Each sends it just before the request's `Error`, and only where a placement could hold the prompt
+(`PromptRefusal::a_placement_may_hold_it`): one too long for the room, or a card with less free than at load, never
+for room that other conversations hold or a machine is short of. It is sent only where the daemon set `SWARMLLM_DAEMON_READS_PROMPT_ROOM`
 (gotcha #765). The pool routes it to that request's generate. `ModelProcessPool::make_room_for_a_longer_prompt`
 retires the worker only where three things hold:
-- its placement was fitted by its load (`WorkerHandle::room_sized_for`, set only where `fit_whole_placement_to_the_load` runs);
+- its placement was fitted by its load (`WorkerHandle::room_sized_for`, set only where `fit_whole_placement_to_the_load` runs),
+  or it was PLANNED as a split by layers, once (below);
 - a load fitted to `long_prompt_room(positions)` keeps MORE positions than that one was fitted to (no loop);
 - no other request uses it (`WorkerHandle::in_use_beside`).
 
@@ -8548,6 +8554,15 @@ kept). `generate` then asks once more before any token, and the new load is fitt
 Admission is NOT asked with the longer charge. A model admitted whole is still admitted, and where the machine
 cannot take the moved layers it loads whole as before. So remembering a long prompt can never stop a model loading.
 A/B `SWARMLLM_LONG_PROMPT_RELOAD=0`.
+
+**A split from the start asks for it too (2027-01-01).** A 27B on an 8 GB card was planned as a split that leaves the card 497 MB for conversations
+by the load's reading, and 204 to 227 MB were there at a question: every one past about 3,500 tokens was refused at the DEFAULT setting, for as long as
+the model stayed loaded. Two things were in the way. The pool reloaded only a placement its load had fitted; and the worker sent nothing, since a card
+with less free than at load was taken for another program's doing (`Shortfall::TakenSinceLoad`), when what was gone was its own working memory and what
+Windows keeps. The first fix alone changed nothing: the same refusals, and no reload in the log. Now a planned split is loaded again once, with its
+conversation's room kept (`SplitCard::keeping_its_conversation`) and bounded by what the DRIVER gives (`as_the_driver_gives`); its next refusal is
+judged like any other placement fitted to a long prompt, so it cannot loop. Tests `a_split_that_refused_a_prompt_keeps_the_room_it_plans`,
+`a_card_short_since_the_load_asks_for_a_placement_with_more_room`.
 
 **Tests.** `a_whole_placement_fitted_to_a_long_prompt_keeps_room_for_it`: the reading that keeps the 14B whole
 for 4,096 splits it for 8,192.
