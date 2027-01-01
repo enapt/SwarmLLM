@@ -3497,6 +3497,13 @@ predicted kind of reply. Left: (1) capture the tree check on the card (would let
 (3) grow it by what held, as the end's is (17-26% more words a check): the ask carries the words since the last (`IpcBlockDraft::words`),
 `BlockGuesses::grown` and `BlockTree::taught_by` are there; `trunk` in `ngram_only_spec.rs` must become the tree's own line.
 
+**A block drafter set aside is asked again too rarely** (read in the code 2027-01-02, speed only, not measured):
+- On a processor a reply starts from the last one's record (`BlockDrafter::last_record`). Where that record is slower than plain steps and nothing else times a check, `priced` stays false, no probe is counted
+  (`model_worker.rs`, the block's declines), and the drafter stays off until a copied run is checked or the model loads again. On any device a first check that stalled does the same for one reply: its
+  probes are shadows, which time no check (the guess head's own case of this was fixed the same night: "a probe is checked whatever the price says").
+- A probe is judged as one line of the whole block, a real round checks the few rows that pay. Fix both at once: a probe is a real check of the size `TreePrice` picks. Measure on the processor first.
+- The 9B's smaller drafter is not fetched on a disk at its reserve, though the swap frees 618 MB in the end (`huggingface/block_drafter.rs`, the room asked for).
+
 #### #559 — A processor decodes a mixture-of-experts model ~5-7 % slower than ik_llama.cpp, and reads a Q8_0 prompt ~15 % slower (was: prompts ~35 %, MoE decode ~15 %)
 `P2` · perf-local · **PARTIAL** — Q4_K and Q6_K shipped v0.3.334 (2026-12-07); Q2_K, Q3_K, Q8_0, Q5_K built 2026-12-09; the one-row decode cost OPEN — 2026-12-06 · history: `docs/FUTURE_WORK_ARCHIVE.md` § "Entry bodies to 2026-12-21" #559 · evidence: `docs/plans/processor_moe_ring.md` § 4.1, `docs/invariants/inference.md` § "A processor weight repacked"
 

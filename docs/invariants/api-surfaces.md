@@ -1208,9 +1208,18 @@ wrote the page chose the call.
 - **`is_inside_a_call`** is the other half: another family's call (Qwen's JSON, Mistral's list) may hold the marker too. Behind another format's marker, in an object that has begun
   to name a call, or behind an object that is one, whose quotes the model may have got wrong, the reader stands aside. An object that is no call, a file's contents shown before the call
   (`{"name":"app","version":1}`), does not stop it: the first form refused any JSON with a `"name"` and left LFM2's real call in the reply as raw markers (review, 2027-01-02).
+  Nor do words that only name a marker ("Qwen opens calls with <tool_call>"): a marker counts where a call goes on behind it (`begins_a_call`).
+- **`opens_with_a_marked_call`**: a reply whose first call is Gemma 4's or LFM2's is read by that reader alone. Where it read nothing, a call cut off at the reply's limit or one wrong quote,
+  the next readers found what the call was quoting and made that.
+- **The other readers had the same fault.** Qwen's XML, tried first, took `<function=run>` out of a valid JSON call's text (`is_in_a_json_call` asks before a call is accepted); Hermes cut at every
+  `<tool_call>` and now reads each object past its own strings, and stops where one does not read and holds another; Mistral's lost a real call that quoted `[TOOL_CALLS]`.
+- **Nesting has a limit, 128, as `serde_json`'s** (`MOST_NESTED`). Gemma's reader calls itself for every bracket, and a reply of some ten thousand `[` behind its marker overflowed the stack, which
+  ends the whole program, not the request. The reply may come from another computer. Test `a_reply_of_open_brackets_is_read_to_a_limit`, on a thread with a server's 2 MiB.
+- A backslash Python does not know stays in the text (`\d` of a pattern), as Python leaves it: LFM2's whole list was lost to one.
 
 Prior art: llama.cpp picks one grammar a template (`common/chat`) and reads the reply through it from the first marker, quotes honoured. Tests
-`a_gemma_call_quoted_in_an_argument_is_not_made`, `lfm2s_list_of_python_calls_is_read_as_calls`.
+`a_gemma_call_quoted_in_an_argument_is_not_made`, `lfm2s_list_of_python_calls_is_read_as_calls`, `no_reader_makes_a_call_quoted_in_another` (every pair of formats). Not read: a `"""` string, a
+tuple, a comma behind a nested list's last entry.
 
 ## A tool-carrying reply streams the part that cannot be a tool call
 
