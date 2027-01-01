@@ -227,8 +227,9 @@ impl Turn {
 }
 
 /// The Walsh-Hadamard transform of `xs` (a power of two of them) in place, in
-/// Sylvester's order, not normalized. The card's (`candle-kernels/src/turn.cuh`) takes
-/// its stages in another order, so the two may differ in the last place.
+/// Sylvester's order, not normalized: the bits of the card's `swarm_turn_rows`
+/// (`candle-kernels/src/turn.cuh`). What a card's product reads (`swarm_turn_planar`) takes
+/// the stages in another order and may differ in the last place.
 fn hadamard(xs: &mut [f32]) {
     let n = xs.len();
     // The three stages inside eight values, which a loop over pairs does not vectorize.

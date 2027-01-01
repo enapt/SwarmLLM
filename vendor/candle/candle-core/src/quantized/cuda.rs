@@ -1047,8 +1047,8 @@ impl CardTurn {
     }
 
     /// The products of `ws`, each `(weight, its rows)`, by the rows at `layout` of `xs`, with the
-    /// kernel PTQ1_0 has of its own (`swarm_ptq1_0_rows*`, `candle-kernels/src/turn.cuh`), which
-    /// reads an input turned and made eight-bit in ONE launch. `None` where it is not for them:
+    /// kernel PTQ1_0 has of its own (`swarm_ptq1_0_rows*`, `candle-kernels/src/turn.cuh` and
+    /// `ternary_rows.cuh`), which reads an input turned and made eight-bit in ONE launch. `None` where it is not for them:
     /// another format, or more rows than a check of guesses has (MMQ's). A/B
     /// `SWARMLLM_PTQ_PLANAR=0`.
     pub(crate) fn planar_products(
@@ -1063,14 +1063,16 @@ impl CardTurn {
         let theirs = ws.iter().all(|(w, _)| w.dtype == GgmlDType::Ptq1_0)
             && self.block >= 64
             && self.width.is_multiple_of(GgmlDType::Ptq1_0.block_size());
-        if !*ON || !theirs || !(1..=8).contains(&rows) || xs.dtype() != crate::DType::F32 {
+        if !*ON || !theirs || !(1..=PTQ_MOST_ROWS).contains(&rows) || xs.dtype() != crate::DType::F32 {
             return Ok(None);
         }
         let blocks = self.width / GgmlDType::Ptq1_0.block_size();
         let rows_a_block = ptq_rows_a_block(rows, blocks);
         let sums = rows * rows_a_block * blocks * std::mem::size_of::<f32>();
-        if sums > 48 << 10 {
-            return Ok(None); // wider than a block of threads has shared memory for
+        // Past eight rows the tensor cores' alone; up to eight, wider than a block of threads
+        // has shared memory for.
+        if rows > 8 && !ternary_rows_tc_takes(rows, 0, blocks) || rows <= 8 && sums > 48 << 10 {
+            return Ok(None);
         }
         for (w, nrows) in ws {
             if *nrows == 0 || w.data.len < nrows * blocks * GgmlDType::Ptq1_0.type_size() {
@@ -1098,23 +1100,36 @@ impl CardTurn {
         };
         unsafe { builder.launch(cfg) }.w()?;
 
-        let func = self.dev.get_or_load_func(
-            &format!("swarm_ptq1_0_rows{rows}"),
-            &candle_kernels::QUANTIZED,
-        )?;
         let product = |&(w, nrows): &(&QCudaStorage, usize)| {
             let dst = self.dev.alloc_fully_overwritten::<f32>(rows * nrows)?;
-            let cfg = cudarc::driver::LaunchConfig {
-                grid_dim: (nrows.div_ceil(rows_a_block) as u32, 1, 1),
-                block_dim: (PTQ_THREADS as u32, 1, 1),
-                shared_mem_bytes: sums as u32,
+            let on_the_tensor_cores = ternary_rows_tc_takes(rows, nrows, blocks);
+            let (name, last, cfg) = if on_the_tensor_cores {
+                let eights = rows.div_ceil(8) as u32;
+                let warps: u32 = if rows > 8 && nrows >= 4096 { 8 } else { 4 };
+                let cfg = cudarc::driver::LaunchConfig {
+                    grid_dim: ((nrows as u32).div_ceil(16 * warps), 1, 1),
+                    block_dim: (WARP_SIZE as u32, warps, 1),
+                    shared_mem_bytes: 2 * (16 * warps * 112 + eights * 4 * 9 * 8 * 16),
+                };
+                (format!("swarm_ptq1_0_rows_tc{}", 8 * eights), rows, cfg)
+            } else {
+                let cfg = cudarc::driver::LaunchConfig {
+                    grid_dim: (nrows.div_ceil(rows_a_block) as u32, 1, 1),
+                    block_dim: (PTQ_THREADS as u32, 1, 1),
+                    shared_mem_bytes: sums as u32,
+                };
+                (format!("swarm_ptq1_0_rows{rows}"), rows_a_block, cfg)
             };
+            let func = self.dev.get_or_load_func(&name, &candle_kernels::QUANTIZED)?;
             let mut builder = func.builder();
             builder.arg(&w.data.inner);
             builder.arg(&planar);
             builder.arg(&dst);
-            barg!(builder, blocks as i32, nrows as i32, rows_a_block as i32);
+            barg!(builder, blocks as i32, nrows as i32, last as i32);
             unsafe { builder.launch(cfg) }.w()?;
+            if on_the_tensor_cores {
+                ROWS_TC_PRODUCTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             Ok(CudaStorage::wrap_cuda_slice(dst, self.dev.clone()))
         };
         ws.iter().map(product).collect::<Result<Vec<_>>>().map(Some)
@@ -1158,6 +1173,24 @@ fn ptq_rows_a_block(rows: usize, blocks: usize) -> usize {
     } else {
         4
     }
+}
+
+/// The most rows a PTQ1_0 weight multiplies with a kernel of its own; more are MMQ's.
+const PTQ_MOST_ROWS: usize = 16;
+
+/// Does a PTQ1_0 weight of `nrows` rows, `blocks` of 128 values each, multiply `rows` rows of
+/// the input on the tensor cores (`candle-kernels/src/ternary_rows.cuh`)? From four, and at
+/// three where the weight is tall. Timed beside the vector kernel (RTX 3070 Laptop,
+/// 2027-01-02, microseconds, vector / tensor cores): three rows 8,192 x 4,096 42.6 / 37.8,
+/// 4,096 x 5,120 24.3 / 25.4, 4,096 x 12,288 50.5 / 58.4; four rows 1,024 x 4,096 12.8 / 12.6,
+/// 4,096 x 12,288 72.9 / 59.9. Pure, as [`rows_tc_takes`]. A/B `SWARMLLM_PTQ_ROWS_TC=0`.
+fn ternary_rows_tc_takes(rows: usize, nrows: usize, blocks: usize) -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("SWARMLLM_PTQ_ROWS_TC").map_or(true, |v| v != "0")
+            && quantized_ptx_target().is_some_and(|sm| sm >= 80)
+    });
+    let enough = rows >= 4 || (rows == 3 && nrows >= 5120);
+    *ON && rows <= PTQ_MOST_ROWS && enough && blocks.is_multiple_of(4)
 }
 
 /// SwarmLLM patch: an activation's Q8_1 rows as candle's vector kernels read

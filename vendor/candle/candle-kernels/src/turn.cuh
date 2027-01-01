@@ -1,8 +1,9 @@
 // SwarmLLM patch: a turned weight's input (`candle-core/src/quantized/turn.rs`): each
 // run of `block` columns times its signs, then its Walsh-Hadamard transform; or, `back`,
 // a stored row's transform and then the signs. One CUDA block a run, the run in shared
-// memory. The sums are the processor's, pair for pair in the same order, and the one
-// multiply is never fused with a sum: both give the same bits.
+// memory. `swarm_turn_rows`'s sums are the processor's, pair for pair in the same order,
+// and its one multiply is never fused with a sum: both give the same bits.
+// `swarm_turn_planar`, which a product reads, takes the stages in another order.
 #pragma once
 
 // Where value `i` of the order the weight was turned in stands in the input:

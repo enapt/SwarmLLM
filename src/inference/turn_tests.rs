@@ -318,9 +318,10 @@ fn a_word_for_turned_weights_this_build_does_not_know_is_refused() {
 }
 
 /// **The card turns an input to the processor's bits, and multiplies as it does**: the
-/// kernel PTQ1_0 has of its own (1 to 8 rows) and the ones every format shares, more
+/// kernels PTQ1_0 has of its own (1 to 16 rows) and the ones every format shares, more
 /// rows than a check of guesses has, a width of several blocks of threads, and a group.
-/// A row's product is the same bits whatever rows are beside it.
+/// A row's product is the same bits whatever rows are beside it, on the vector kernel and
+/// from four rows on the tensor cores.
 #[cfg(feature = "candle-cuda")]
 #[test]
 fn cuda_turned_weights_multiply_as_on_the_processor() {
@@ -364,8 +365,11 @@ fn cuda_turned_weights_multiply_as_on_the_processor() {
             GgmlDType::Q2_0,
             GgmlDType::Q4_0,
         ] {
-            // 67 rows leave a last block short of its own.
-            for n in [67usize, 256] {
+            // 67 rows leave a last block short of its own. A tall weight goes to the tensor
+            // cores at three rows, and in wider blocks from nine.
+            let tall =
+                (width == 1536 && block == 512 && dtype == GgmlDType::Ptq1_0).then_some(5187);
+            for n in [67usize, 256].into_iter().chain(tall) {
                 let w = Tensor::from_vec(noise(n as u32, n * width), (n, width), &cpu).unwrap();
                 let here = QTensor::quantize(&w, dtype)
                     .unwrap()
@@ -379,15 +383,21 @@ fn cuda_turned_weights_multiply_as_on_the_processor() {
                     .map(|q| QMatMul::from_qtensor(q).unwrap())
                     .into();
                 let all = here.forward(&x).unwrap();
-                let mut alone: Option<Vec<f32>> = None;
-                for rows in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 40] {
+                // The vector kernel's rows and the tensor cores' (`ternary_rows_tc_takes`).
+                let mut alone: [Option<Vec<f32>>; 2] = [None, None];
+                for rows in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 40] {
                     let what = format!("{dtype:?}, {n} x {width}, {rows} rows");
                     let some = there_rows(&x, rows, &card);
+                    let before = rows_tc_products();
                     let got = flat(&there.forward(&some).unwrap());
                     let want = flat(&all.narrow(0, 0, rows).unwrap());
                     assert_near(&got, &want, 0.012, &what);
-                    if rows <= 8 && dtype == GgmlDType::Ptq1_0 {
-                        let first = alone.get_or_insert_with(|| got.clone());
+                    let few = (4..=16).contains(&rows) || (rows == 3 && n >= 5120);
+                    let tc = few && width % 512 == 0;
+                    if (rows <= 8 || tc) && dtype == GgmlDType::Ptq1_0 {
+                        let ran = rows_tc_products() - before;
+                        assert_eq!(ran, usize::from(tc), "{what}: on the tensor cores");
+                        let first = alone[usize::from(tc)].get_or_insert_with(|| got.clone());
                         assert_eq!(&got[..n], &first[..], "{what}: the first row");
                     }
                     let pair = QMatMul::forward_shared(&some, &[&there, &there]).unwrap();

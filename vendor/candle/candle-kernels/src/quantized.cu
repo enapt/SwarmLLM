@@ -5293,6 +5293,8 @@ SWARM_ROWS_TC_Q8_0_KERNEL(mul_mat_q8_0_rows_tc, 16)
 SWARM_ROWS_TC_Q8_0_KERNEL(mul_mat_q8_0_rows_tc_a8, 8)
 SWARM_ROWS_TC_Q8_0_KERNEL(mul_mat_q8_0_rows_tc_a4, 4)
 
+#include "ternary_rows.cuh"
+
 // SwarmLLM patch: a product of 4-24 activation rows against a Q4_K or Q5_K weight of 4,096+ rows
 // on the int8 tensor cores (`quantized/cuda.rs` `mul_mat_via_rows_tc`; A/B
 // SWARMLLM_QMATMUL_ROWS_TC_K=0).
