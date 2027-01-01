@@ -534,8 +534,8 @@ struct VramReclaimCandidate {
     /// (`WorkerHandle::guesses_only_for`) — the one drafter a WHOLE placement
     /// may take ([`split_reclaim_eligible`], #442).
     guesses_only_for_the_placed: bool,
-    /// Only the peer asking for the room used it within the idle floor
-    /// ([`WorkerHandle::used_lately_only_by`], #553).
+    /// Nobody whose use the asker must respect used it within the idle floor
+    /// but the asker ([`WorkerHandle::used_lately_only_by`], #553).
     used_only_by_the_asker: bool,
 }
 
@@ -562,8 +562,8 @@ const WAIVER_VICTIM_RATIO: u64 = 2;
 const RECENT_USERS_KEPT: usize = 4;
 
 /// `SWARMLLM_FLOOR_FOR_THE_SAME_ASKER=keep` keeps the idle floor even for the
-/// peer that was a model's only recent user — the behaviour before #553, for
-/// an A/B inside one binary. Read once.
+/// one who was a model's only recent user — the behaviour before #553 (a peer)
+/// and before 2027-01-01 (the owner), for an A/B inside one binary. Read once.
 fn floor_waived_for_the_same_asker() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -3825,10 +3825,23 @@ impl WorkerHandle {
     /// everyone, so a small request after a peer's conversation cannot make its
     /// sender the model's last user and take the card at once. `false` where
     /// nobody used it within the floor: the idle time already decides that.
+    ///
+    /// **The owner's own switch counts too** (2027-01-01), a peer's use beside
+    /// theirs or not: to the owner no peer's use holds the card
+    /// ([`Self::idle_secs_for`], #483). Asked for Mistral 7B 0.1 s after Llama
+    /// 3.1 8B's reply, an 8 GB card gave it 5 of its 32 layers: the first
+    /// answer came at 8-10 words a second, the next, after a reload, at 70. A
+    /// model the owner has not asked yet, one still loading among them, is its
+    /// idle time's to decide.
     fn used_lately_only_by(&self, asking: Requester) -> bool {
-        let Requester::Swarm(Some(_)) = asking else {
-            return false;
-        };
+        match asking {
+            Requester::Owner => {
+                return self.owner_last_used.load(Ordering::Relaxed) != NEVER_USED
+                    && self.idle_secs_for(asking) < vram_make_room_min_idle_secs();
+            }
+            Requester::Swarm(None) => return false,
+            Requester::Swarm(Some(_)) => {}
+        }
         let floor = std::time::Duration::from_secs(vram_make_room_min_idle_secs());
         let users = self
             .recent_users
@@ -21562,6 +21575,63 @@ mod tests {
         );
     }
 
+    /// **The owner who asks another model takes the card from the one that just
+    /// answered them** (2027-01-01), as a peer does (#553): inside the floor it
+    /// was placed beside it, mostly on the processor, and moved at the NEXT
+    /// question.
+    #[tokio::test]
+    async fn the_owners_next_model_takes_the_card_of_the_one_that_just_answered() {
+        let p = ModelProcessPool::new(std::path::PathBuf::from("/tmp/swarmllm-owner-switch"));
+        p.set_gpu_layers(-1);
+        p.set_vram_budget_mb(6_000);
+        let peer = Requester::Swarm(Some(Asker([0xa; 32])));
+        let last = ModelId("answered-just-now".into());
+        let next = ModelId("asked-next".into());
+        let helper = ModelId("small-beside-it".into());
+        p.test_footprint_inputs
+            .insert(next.clone(), inputs_weighing(4_500, 32));
+        p.test_footprint_inputs
+            .insert(helper.clone(), inputs_weighing(300, 16));
+        let h =
+            admit_and_insert_gpu_worker(&p, &last, 3_138, std::time::Duration::from_secs(0)).await;
+        let for_owner = |model: &ModelId| p.idle_vram_reclaimable_mb(model, Requester::Owner);
+
+        // Just loaded and not asked anything yet: another question may be on
+        // its way to it.
+        assert!(h.idle_secs_for(Requester::Owner) < vram_make_room_min_idle_secs());
+        assert_eq!(for_owner(&next), 0, "still loading");
+
+        drop(h.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Owner));
+        assert!(h.idle_secs_for(Requester::Owner) < vram_make_room_min_idle_secs());
+        assert_eq!(for_owner(&next), 3_138, "the owner's own last model");
+        assert_eq!(
+            p.fits_in_budget(&next, 4_000, 6_000, Requester::Owner),
+            Some(true)
+        );
+        assert_eq!(for_owner(&helper), 0, "a small model keeps the floor");
+        assert_eq!(
+            p.idle_vram_reclaimable_mb(&next, peer),
+            0,
+            "a peer never takes what the owner just used"
+        );
+
+        // A peer's use beside the owner's does not hold the card from them...
+        drop(h.register_response(Uuid::new_v4(), dummy_tx(), false, peer));
+        assert_eq!(for_owner(&next), 3_138);
+        // ...and a reply in the middle does, whoever asks.
+        let busy = Uuid::new_v4();
+        h.note_conversation(busy, HoldStamp::OpensAPass);
+        assert_eq!(for_owner(&next), 0, "mid-reply");
+        h.forget_conversation(busy, EndedHow::Released);
+
+        assert_eq!(
+            p.free_vram_for_admission(&next, 4_000, Requester::Owner)
+                .await,
+            3_138
+        );
+        assert!(!p.workers.contains_key(&last), "gave its card to the next");
+    }
+
     /// **The owner's switch of models is not refused for a card that an idle
     /// model holds** (#827): inside the floor the admission leaves the last
     /// model alone, and the last step before a refusal takes its card — for
@@ -21576,11 +21646,13 @@ mod tests {
         let last = ModelId("answered-just-now".into());
         let wanted = ModelId("asked-next".into());
         let too_big = ModelId("too-big-for-both".into());
+        // A small model asked after a large one: its switch keeps the floor.
         p.test_footprint_inputs
-            .insert(wanted.clone(), inputs_weighing(3_500, 32));
+            .insert(wanted.clone(), inputs_weighing(1_000, 16));
+        assert!(p.estimated_gpu_mb(&wanted).is_some_and(|mb| mb * 2 < 5_800));
         p.test_footprint_inputs
             .insert(too_big.clone(), inputs_weighing(40_000, 32));
-        let h = admit_and_insert_gpu_worker(&p, &last, 3_138, std::time::Duration::from_secs(3600))
+        let h = admit_and_insert_gpu_worker(&p, &last, 5_800, std::time::Duration::from_secs(3600))
             .await;
         drop(h.register_response(Uuid::new_v4(), dummy_tx(), false, Requester::Owner));
         assert!(h.idle_secs() < vram_make_room_min_idle_secs());
@@ -21595,23 +21667,23 @@ mod tests {
 
         // The floor holds where the other answer is only slower.
         assert_eq!(
-            p.free_vram_for_admission(&wanted, 4_000, Requester::Owner)
+            p.free_vram_for_admission(&wanted, 1_500, Requester::Owner)
                 .await,
             0
         );
         // Another computer's request takes nothing used here a moment ago.
-        assert_eq!(ask(wanted.clone(), 4_000, Requester::Swarm(None)).await, 0);
+        assert_eq!(ask(wanted.clone(), 1_500, Requester::Swarm(None)).await, 0);
         // Mid-reply, nobody takes it.
         let busy = Uuid::new_v4();
         h.note_conversation(busy, HoldStamp::OpensAPass);
-        assert_eq!(ask(wanted.clone(), 4_000, Requester::Owner).await, 0);
+        assert_eq!(ask(wanted.clone(), 1_500, Requester::Owner).await, 0);
         h.forget_conversation(busy, EndedHow::Released);
         // Refused with that card too: nothing is unloaded for it.
         p.set_ram_budget_mb(1_000);
         assert_eq!(ask(too_big, 41_000, Requester::Owner).await, 0);
         assert!(p.workers.contains_key(&last), "still loaded");
 
-        assert_eq!(ask(wanted, 4_000, Requester::Owner).await, 3_138);
+        assert_eq!(ask(wanted, 1_500, Requester::Owner).await, 5_800);
         assert!(!p.workers.contains_key(&last), "gave its card to the next");
     }
 
@@ -21651,7 +21723,7 @@ mod tests {
         assert!(!h.used_lately_only_by(b));
         assert!(
             !h.used_lately_only_by(Requester::Owner),
-            "never the owner's question"
+            "the owner has not asked it: the idle time decides"
         );
         assert!(!h.used_lately_only_by(Requester::Swarm(None)));
         h.mark_used_now(Requester::Swarm(None));
@@ -21663,6 +21735,10 @@ mod tests {
         h.mark_used_now(a);
         h.mark_used_now(Requester::Owner);
         assert!(!h.used_lately_only_by(a), "nor does the owner's");
+        assert!(
+            h.used_lately_only_by(Requester::Owner),
+            "no peer's use holds it from the owner"
+        );
         // Many users inside the window: the record stays bounded, and still
         // names more than one.
         for n in 0..10u8 {

@@ -484,6 +484,20 @@ single-tenant; the floor stays for a node several peers share. A/B `SWARMLLM_FLO
 `a_peer_that_switches_models_takes_its_own_last_models_card` (red with the waiver kept, and red with the size rule
 off), `only_a_worker_used_by_the_asker_alone_waives_the_floor`.
 
+**And for the owner's own switch** (2027-01-01). The waiver was written for peers and answered `false` for the owner, so
+the person at the computer met the floor against their own last model: Mistral 7B asked 0.1 s after Llama 3.1 8B's
+reply, 8 GB card, was placed 5 of 32 layers beside the idle 8B (69 MB left of the budget) and wrote its first answer
+at 8-10 tok/s in 18 s; the NEXT question freed the 8B, loaded it again and wrote at 70 (`~/swarmllm-gate/n0101/tablehome-b/`).
+`used_lately_only_by(Owner)` is now true wherever the owner used the model inside the floor, a peer's use beside it or
+not, since no peer's use holds the card from the owner (#483); the size rule (`reloads_cheaply_beside`) is the same, so
+an agent's small helper still runs on the processor beside its large model. A model the owner has NOT asked yet keeps
+the floor: it may be loading for a question on its way. Prior art: llama.cpp's own router unloads the least recently
+used model at once and spares the same two, one mid-reply and one still coming up (`server-models.cpp` `pick_victim`).
+Measured the same day, one binary, two arms each (`~/swarmllm-gate/n0101/swap.sh`, 8 GB card, the 8B and Mistral 7B asked in turn, three
+times each, 0.1 s apart): 22 and 23 s for the six answers against 45 and 47; Mistral at 65-70 tok/s against 10-12. The
+cost is the way back: the 8B's first word after 1.6-1.7 s, a reload, where it had kept the card and answered in 0.2.
+Same A/B; test `the_owners_next_model_takes_the_card_of_the_one_that_just_answered`.
+
 **Before the owner's request is refused, the floor falls** (#827, 2026-12-30). The floor weighs a slower answer
 against a reload; where the machine's memory has no room for the rest of the model either, the other answer is none.
 Windows 11, 8 GB card, ~6 GB of memory free: Qwen2.5 14B asked 15 ms after Mistral 7B's reply was placed 4 of 48
@@ -495,7 +509,8 @@ must keep: the OWNER's request only (a peer asks its next holder; it never takes
 never a busy worker, never a drafter a split must keep; and nothing is unloaded unless the model then loads — whole,
 or split with a processor share the machine has the memory for. Prior art as above: Ollama and llama-swap have no
 floor at all. A/B `SWARMLLM_FLOOR_BEFORE_REFUSING=keep`; test
-`the_owners_switch_takes_an_idle_card_before_it_is_refused`.
+`the_owners_switch_takes_an_idle_card_before_it_is_refused`. Since the owner's own switch waives the floor (above),
+what is left for this step is a small model asked after a much larger one.
 
 ### A split takes idle models' card memory too (2026-10-26, #355)
 

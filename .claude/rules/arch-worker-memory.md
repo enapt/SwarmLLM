@@ -40,7 +40,7 @@ What is taken before an `.await` returns by a guard on DROP; `cancel::unless_can
 
 ## The contribution level caps the SWARM's work, not the owner's prompt or memory (#266)
 
-**`process_pool::Requester`** is REQUIRED by `ModelProcessPool::generate` and `forward_for_request`, as are `ram_budget_now(requester)` and `WorkerHandle::idle_secs_for(asking)`. An `Asker` is only the authenticated sender (`Requester::from_peer`); the card's idle floor yields to a sole recent user (`used_lately_only_by`, #553). The owner's model budget: `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter's: `process_pool::drafter_requester`.
+**`process_pool::Requester`** is REQUIRED by `ModelProcessPool::generate` and `forward_for_request`, as are `ram_budget_now(requester)` and `WorkerHandle::idle_secs_for(asking)`. An `Asker` is the authenticated sender (`Requester::from_peer`); the card's idle floor yields to a sole recent user and the owner (`used_lately_only_by`). The owner's model budget: `vram::owners_model_budget_mb`, never `node_model_budget_mb`; a drafter's: `process_pool::drafter_requester`.
 
 → `docs/invariants/memory.md` § "The contribution level caps the swarm's work, not the owner's prompt"
 
