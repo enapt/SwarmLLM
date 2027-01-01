@@ -103,7 +103,7 @@ impl TokenEmbedding {
     }
 
     /// Where the table is kept — the segment's device, or the machine's
-    /// memory for a split's first segment (`token_table_in_system_memory`).
+    /// memory (`token_table_in_system_memory`).
     pub(crate) fn device(&self) -> Device {
         match self {
             Self::Dense(e) => e.embeddings().device().clone(),

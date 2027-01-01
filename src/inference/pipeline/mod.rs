@@ -19,7 +19,7 @@ pub(crate) use engine_drafter::note_split_wanting_a_drafter;
 pub(crate) use engine_drafter::{
     beside_a_whole_model, draft_confidence_floor, drafter_to_acquire, drafter_to_leave_room_for,
     sibling_to_acquire, sibling_to_load_ahead, DrafterSpec, DrafterToAcquire, DrafterUse,
-    DRAFTER_WANTED_FOR,
+    DRAFTER_WANTED_FOR, MOST_DRAFTER_BYTES_TO_FETCH,
 };
 #[cfg(test)]
 pub(crate) use engine_drafter::{plant_vocabulary_match, DrafterStep};

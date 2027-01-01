@@ -83,7 +83,7 @@ pub(crate) use self::gguf_meta::tensor_byte_size;
 pub(crate) use self::gguf_meta::{
     bank_shape, banked_expert_bytes, host_resident, kv_layers, kv_sources, layer_is_recurrent,
     query_scale, routed_expert_bytes, segment_tensor, token_table_in_system_memory, BankShape,
-    SegmentTensor, SlidingWindow, PER_LAYER_TOKEN_TABLE,
+    SegmentTensor, SlidingWindow, TableFacts, PER_LAYER_TOKEN_TABLE,
 };
 pub use self::gguf_meta::{
     ensure_gguf_header, explain_gguf_parse_error, gguf_arch_str, read_gguf_header,

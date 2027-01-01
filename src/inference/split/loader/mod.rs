@@ -162,7 +162,6 @@ fn segment_weight_bytes(
     layer_end: usize,
     is_first: bool,
     is_last: bool,
-    on_both_devices: bool,
     rows_on_demand: bool,
 ) -> u64 {
     let tensor_bytes = |info: &gguf_file::TensorInfo| -> u64 {
@@ -196,11 +195,9 @@ fn segment_weight_bytes(
     // takes and on whether the model ties its LM head to it. Mirrors the
     // allocation in `load_split_model` exactly; see the truth table there.
     if let Some(info) = ct.tensor_infos.get("token_embd.weight") {
-        let tied = !ct.tensor_infos.contains_key("output.weight");
+        let model = super::TableFacts::read(ct);
         // Kept in the machine's memory, off the device (#507).
-        if is_first
-            && !super::token_table_in_system_memory(is_first, is_last, tied, on_both_devices)
-        {
+        if is_first && !super::token_table_in_system_memory(is_first, is_last, model) {
             total = total.saturating_add(if rows_on_demand {
                 // Held quantized, rows dequantized as looked up.
                 tensor_bytes(info)
@@ -212,7 +209,7 @@ fn segment_weight_bytes(
         // segment holds the embedding in quantized form the head SHARES that
         // tensor and costs nothing extra; otherwise it is a second, quantized
         // copy alongside the dequantized one.
-        if is_last && tied && !(is_first && rows_on_demand) {
+        if is_last && model.tied && !(is_first && rows_on_demand) {
             total = total.saturating_add(tensor_bytes(info));
         }
     }
@@ -2310,11 +2307,6 @@ impl SplitModel {
             device.is_cuda(),
             segment_layer_count,
         );
-        // Placed in part for want of room, and the pool charged the token table
-        // to the machine (`CardSplit::Layers`): with the table there, every
-        // layer may fit. A count past the segment's is a user's "all of them".
-        let on_both_devices =
-            hybrid_ok && device.is_cuda() && gpu_layers.is_some_and(|n| n <= segment_layer_count);
         // Which of them the processor holds: one run of offsets into the
         // segment (`hybrid::processor_run`, the pool's own answer for the same
         // count) — where `hybrid::run_place` puts it: the first layers of a
@@ -2457,7 +2449,6 @@ impl SplitModel {
                 layer_start + segment_layer_count,
                 is_first,
                 is_last,
-                on_both_devices,
                 rows_on_demand,
             )
             .saturating_sub(layers_own_bytes(
@@ -2815,15 +2806,15 @@ impl SplitModel {
         // time. That second load is why the tied models save more than the
         // dequantized-vs-quantized difference alone.
         //
-        // A split's first segment that does not finish the model keeps it in
-        // the machine's memory (`token_table_in_system_memory`, #507), and so
-        // does a whole model the card has no room for: the lookup reads a few
-        // rows a forward and `SplitModel::embed_tokens` copies them up.
+        // A model with an output head of its own keeps it in the machine's
+        // memory, but for a small whole one or a whole mixture
+        // (`token_table_in_system_memory`,
+        // #507): the lookup reads a few rows a forward and
+        // `SplitModel::embed_tokens` copies them up.
         let table_device = if super::token_table_in_system_memory(
             is_first,
             is_last,
-            !ct.tensor_infos.contains_key("output.weight"),
-            on_both_devices,
+            super::TableFacts::read(ct),
         ) {
             Device::Cpu
         } else {
@@ -2892,7 +2883,7 @@ impl SplitModel {
             tracing::info!(
                 rows_read_on_demand = matches!(emb, TokenEmbedding::Quantized(_)),
                 resident_mb = emb.resident_bytes() / (1024 * 1024),
-                // A split's first segment keeps it off the card (#507).
+                // Kept off the card where it may be (#507).
                 in_system_memory = !table_device.same_device(&device),
                 "Loaded token embedding table"
             );

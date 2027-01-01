@@ -14992,10 +14992,10 @@ card at [18, 64) had 441 MB of cache room for a flow claiming ~483.
 
 **Prior art.** llama.cpp keeps its input layer on the processor always: "there is very little benefit
 to offloading the input layer, so always keep it on the CPU" (`llama_model::load_tensors`,
-`pimpl->dev_input = { cpu_dev, … }`). We take it only for a split's first segment that does not finish
-the model: a whole model's drafter feeds its card-side picks back in (#233), and reading each back to
-look it up on the host would wait every step. A tied table is the output head (and a block drafter's
-guess head beside a tied first segment), so it stays on the card.
+`pimpl->dev_input = { cpu_dev, … }`). Taken first only for a split's first segment that does not finish
+the model, and since 2027-01-01 for every model with an output head of its own but a small whole one
+(below). A tied table is the output head (and a block drafter's guess head beside a tied first segment),
+so it stays on the card.
 
 **What a change must keep.**
 - ONE rule (`split::token_table_in_system_memory`) for the loader, the loader's card count
@@ -15023,17 +15023,47 @@ experts in RAM (`CardSplit::ExpertsInRam`) names no layer count, so its table st
 Measured on Qwen3.8-27B UD-IQ2_XXS (a 313 MB table, layers of 94 MB) on an 8 GB card, one binary, `=whole` against the default
 (`~/swarmllm-gate/n0101/write27.sh`): 58 layers of 64 on the card became 61; six questions wrote at 13.5, 14.7, 14.5, 15.4, 14.3 and 31.5
 tok/s before and 17.1, 18.7, 18.5, 17.5, 18.3 and 56.9 after; 1,828 tokens were read in 3.61 s before and 3.35 after.
-A/B `SWARMLLM_TOKEN_TABLE=whole`. Test `a_whole_model_on_both_devices_keeps_its_token_table_off_the_card`.
+A/B `SWARMLLM_TOKEN_TABLE=whole`. The rule by placement (`on_both_devices`, `table_off_a_split`) was replaced the same day by the one below.
+
+### Every model with an output head of its own, but one small enough to guess (2027-01-01)
+
+The reason to keep a WHOLE model's table on the card was its guesses: a model that guesses for another picks each word on the card and feeds
+it straight back (`argmax_guesses_on_card`), and with the table away every pick is read back first. That is the guesser's case, not the large
+model's, which reads a row for a word it has already sent out. Measured on an 8 GB card, one binary, the card cooled before each arm
+(`~/swarmllm-gate/n0101/tablehome.sh`, rounds mirrored): Llama 3.1 8B 66.3, 66.2 and 67.1 tok/s with the table on the card, 65.9, 66.3 and 66.7
+without; Qwen2.5-Coder 7B beside its 0.5B, both tables away, 50 and 44 against 88 and 62. What the room buys: Ornith 1.5 9B's table is 500 MB
+of such a card, and its helper (939 MB) found 838 free, so the 9B wrote alone at 76-79 tok/s; beside it, 106-108. As built, nothing switched
+by hand: 107 and 103 beside it, 76 without; the Coder 7B beside its 0.5B 85.9 and 89.2 against 85.3 and 89.2 with `=whole`; the 27B at two bits
+the same 57 of 64 layers and the same speed as before.
+
+So the rule goes by SIZE, not by placement: a whole model of at most `MOST_DRAFTER_BYTES_TO_FETCH` (2 GiB, the most a drafter is fetched at)
+keeps its table on the card, and so does a whole mixture of experts (below); every other untied first segment keeps it at home. A guesser the owner holds above that size loses about half a
+millisecond a guess, on guesses that take ten times that. A model of under 2 GiB split over both devices keeps its table on the card again: 70-300 MB
+on a card too small for 2 GiB, given up for one rule.
+
+What a change must keep:
+- **The machine is charged for the table only beside a split** (`keeps_only_its_word_table_here`). A whole model wholly on the card charged for it
+  would be REFUSED on a computer with a card and hardly any memory free, where it ran before; and it would become a model to unload when another
+  needs memory (`free_ram_for_admission`), which once cost the card's model and gave next to nothing back. The budget's live reading sees those bytes.
+- **A whole mixture keeps its table on the card** (`TableFacts::experts`). One too large for the card has its experts in the machine's memory, and that is then
+  the scarce one: the first build of this rule put Inkling 2 Mini's 470 MB table beside them, and this computer, with 10,150 MB to give, REFUSED the 10,211 the
+  model came to, twice in four runs, where it had run it before. Where it fitted, the room became 6 slots more a layer (50 against 44 of 128) and nothing faster
+  (16.9-22.5 tok/s against 14.6-24.6). Found by asking four models the same questions both ways, not by a unit test.
+- Every layer on the card with the table at home is now an ordinary whole placement (`fit_whole_placement_to_the_load` has no answer of its own
+  for it); `every_layer_beside_its_table_at_home` is still asked for a model ADMITTED as a split, as one is whose estimate just misses: it counts the rope
+  tables of the whole context (134 MB at 262,144 positions), its load does not.
+
+Tests `a_whole_model_keeps_its_token_table_off_the_card`, `a_first_segments_token_table_is_counted_in_the_machines_memory` (the rule, its switch handed in),
+`a_whole_placement_gives_up_layers_only_where_its_table_at_home_is_not_enough`.
 
 ### The table goes before a layer does, and a whole run goes by the driver's reading (2027-01-01)
 
 A model admitted as a split was sized again by the load's reading with a PART's line (15% kept free) and for the whole planned conversation
 (8,192 tokens), so a card that held every layer once the table had left it was still given a few less. One layer on the processor costs more
 than its own time: no step is captured, and the processor launches some 1,080 kernels a word again.
-`ModelProcessPool::every_layer_beside_its_table_at_home` is asked first by both refits (`refit_split_to_the_load`,
-`fit_whole_placement_to_the_load`): every layer, the table at home, the cache the spawn charges for, the line `CardHolds::EveryLayer`, and the
-card budget with a forward's buffers off it once. It answers `CardSplit::Layers { on_card: total, total }`, told to the loader as a count
-(never `-1`, which keeps the table on the card).
+`ModelProcessPool::every_layer_beside_its_table_at_home` is asked first by both refits (`refit_split_to_the_load`; until the
+table left every large model's card, `fit_whole_placement_to_the_load` too): every layer, the table at home, the cache the spawn charges for, the line `CardHolds::EveryLayer`, and the
+card budget with a forward's buffers off it once. It answers `CardSplit::Layers { on_card: total, total }`, told to the loader as a count.
 
 **What the first run of it showed.** Qwen3.8-27B UD-IQ2_XXS on an 8 GB card (6,549 MB of layers and output head) was given all 64 layers on
 7,863 MB read free, loaded, and refused every question: "0 MB is left for conversations". The load's reading is the card's size less what is in
@@ -15055,7 +15085,7 @@ What a change must keep:
 - The dashboard and `status` name no layer count where every layer is on the card; an owner who named fewer layers keeps them.
 
 A/B `SWARMLLM_TABLE_BEFORE_LAYERS=0`. Tests `a_split_whose_load_reads_room_for_every_layer_moves_only_the_table`,
-`a_whole_placement_short_by_less_than_its_word_table_moves_the_table`, `a_split_spawn_reads_the_card_its_worker_will_load_on`.
+`a_split_spawn_reads_the_card_its_worker_will_load_on`.
 
 **Two edges of it, found by review the same morning.** A model with its output head tied to its word table keeps the table on the
 card, so it can still be split by the lower reading, short by as little as 148 MB. The rule that such a split waits until the card

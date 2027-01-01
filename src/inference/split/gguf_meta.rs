@@ -977,65 +977,94 @@ pub struct KeptOffTheCard {
     pub on_disk: u64,
 }
 
-/// Does a segment keep `token_embd.weight` in the machine's memory rather than
-/// on its device? Yes for a split's FIRST segment that does not finish the
-/// model, of a model shipping its own `output.weight` (#507): there nothing
-/// reads the table but the lookup — a few rows a forward, copied up — so on a
-/// card it was hundreds of megabytes doing almost nothing (the 27B's 682 MB:
-/// two of its layers, or the guessing model beside them). A tied table IS a
-/// last segment's output head, and a block drafter beside a tied first segment
-/// reads its guesses through it (`TokenEmbedding::quantized_table`), so a tied
-/// table stays where the segment runs.
+/// Does the segment that starts a model keep `token_embd.weight` in the
+/// machine's memory rather than on its device? Yes, of a model shipping its
+/// own `output.weight`: nothing reads the table but the lookup — a few rows a
+/// forward, copied up — so on a card it is hundreds of megabytes doing almost
+/// nothing: two layers of a split 27B (#507), or the room a 9B's helper needs
+/// on an 8 GB card, beside which it writes 1.4 times as fast (2027-01-01). A
+/// tied table IS a last segment's output head, and a block drafter beside a
+/// tied first segment reads its guesses through it
+/// (`TokenEmbedding::quantized_table`), so a tied table stays where the
+/// segment runs.
+///
+/// **A whole model small enough to guess for a larger one keeps its table on
+/// the card** ([`TableFacts::bytes`], up to the most a drafter is fetched at):
+/// its guesses are picked there and fed straight back in
+/// (`SplitModel::argmax_guesses_on_card`), and with the table away every pick is
+/// read back first. Qwen2.5-Coder 7B beside its 0.5B wrote 44-50 words a second
+/// so against 62-88 (2027-01-01). **So does a whole mixture of experts**
+/// ([`TableFacts::experts`]): one too large for the card keeps its experts in
+/// the machine's memory, which is then the scarce one. With Inkling 2 Mini's
+/// 470 MB table there too, a computer with 10,150 MB to give refused the
+/// 10,211 the model came to, and where it fitted it wrote no faster.
 ///
 /// Prior art: llama.cpp keeps its input layer on the processor always — "there
 /// is very little benefit to offloading the input layer, so always keep it on
-/// the CPU" (`llama_model::load_tensors`, `dev_input = cpu`). A whole model
-/// that FITS the card keeps it there all the same: a drafter feeds its own
-/// card-side picks back in, and reading each back would put a wait in every
-/// step.
-///
-/// `on_both_devices`: the segment was placed on the card and the processor
-/// both (`--gpu-layers`, [`super::RangePlacement::gpu_layers`]), for want of
-/// room on the card. Then a whole model's goes too (2027-01-01): every step
-/// waits on the processor's layers already, and the room is layers — the 27B
-/// at two bits kept 313 MB of table on an 8 GB card whose processor held six
-/// layers of 94.
+/// the CPU" (`llama_model::load_tensors`, `dev_input = cpu`).
 ///
 /// The ONE answer for the loader, which places the table, its own count of a
 /// card's weights (`segment_weight_bytes`) and the pool's
-/// (`process_pool::ModelWeights::segment`). A/B `SWARMLLM_TOKEN_TABLE=card`;
-/// `=whole` keeps only a whole model's on the card.
+/// (`process_pool::ModelWeights::segment`). A/B `SWARMLLM_TOKEN_TABLE=card`
+/// keeps every table on the card, `=whole` a whole model's.
 pub(crate) fn token_table_in_system_memory(
     is_first: bool,
     is_last: bool,
-    tied: bool,
-    on_both_devices: bool,
+    model: TableFacts,
 ) -> bool {
     static KEPT_ON_THE_CARD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let kept = KEPT_ON_THE_CARD.get_or_init(|| std::env::var("SWARMLLM_TOKEN_TABLE").ok());
-    let (every, whole) = match kept.as_deref() {
-        Some("card") => (true, true),
-        Some("whole") => (false, true),
-        _ => (false, false),
-    };
-    table_home_is_the_machine(
-        is_first,
-        is_last && (whole || !on_both_devices),
-        tied,
-        every,
-    )
+    table_home_is_the_machine(is_first, is_last, model, kept.as_deref())
 }
 
 /// [`token_table_in_system_memory`] with its switch handed in, for tests.
-/// `whole_on_the_card`: the segment ends the model too, and no part of it is
-/// the processor's.
 pub(crate) fn table_home_is_the_machine(
     is_first: bool,
-    whole_on_the_card: bool,
-    tied: bool,
-    switched_to_the_card: bool,
+    is_last: bool,
+    model: TableFacts,
+    kept: Option<&str>,
 ) -> bool {
-    is_first && !whole_on_the_card && !tied && !switched_to_the_card
+    let may_guess = model.bytes <= crate::inference::pipeline::MOST_DRAFTER_BYTES_TO_FETCH;
+    let on_the_card = match kept {
+        Some("card") => true,
+        Some("whole") => is_last,
+        _ => is_last && (may_guess || model.experts),
+    };
+    is_first && !model.tied && !on_the_card
+}
+
+/// What of a model's file decides where its token table is kept
+/// ([`token_table_in_system_memory`]), read alike by the loader and the pool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TableFacts {
+    /// No `output.weight`: the token table doubles as the output head.
+    pub tied: bool,
+    /// What every tensor weighs together.
+    pub bytes: u64,
+    /// Some layer routes its words to experts (`ffn_{gate,up,down}_exps`).
+    pub experts: bool,
+}
+
+impl TableFacts {
+    pub(crate) fn of<'a>(tensors: impl Iterator<Item = (&'a str, u64)>) -> Self {
+        let none = Self {
+            tied: true,
+            ..Self::default()
+        };
+        tensors.fold(none, |facts, (name, bytes)| Self {
+            tied: facts.tied && name != "output.weight",
+            bytes: facts.bytes.saturating_add(bytes),
+            experts: facts.experts || name.ends_with("_exps.weight"),
+        })
+    }
+
+    pub(crate) fn read(ct: &candle_core::quantized::gguf_file::Content) -> Self {
+        Self::of(
+            ct.tensor_infos
+                .iter()
+                .map(|(name, info)| (name.as_str(), tensor_byte_size(info))),
+        )
+    }
 }
 
 /// Which segment of a model loads a GGUF tensor ([`segment_tensor`]).

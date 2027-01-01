@@ -209,9 +209,9 @@ Each takes committed positions only; a failure stops it, never the reply; a head
 
 → `docs/invariants/inference.md` § "A sliding window is cut where it binds" through § "Gemma 4's E2B and E4B…"; § "Qwen4's table…", § "Qwen4's attention…"
 
-## A split's first segment keeps its token table in system memory (#507)
+## A large model's token table stays in RAM (#507)
 
-**`split::token_table_in_system_memory`** is the one answer for the loader, `segment_weight_bytes` and `ModelWeights::segment`; a captured step is handed rows made before the capture (`Prepared::Embedded`). A/B `SWARMLLM_TOKEN_TABLE=card`.
+**`split::token_table_in_system_memory`** answers for the loader, `segment_weight_bytes` and `ModelWeights::segment` (not a tied table, a whole mixture's, a whole model's ≤ 2 GiB); a captured step is handed its rows (`Prepared::Embedded`). A/B `SWARMLLM_TOKEN_TABLE=card`.
 
 → `docs/invariants/inference.md` § "A split's first segment keeps its token table"
 

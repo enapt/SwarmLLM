@@ -5010,9 +5010,8 @@ pub(crate) struct SegmentWeights {
     /// Of which the ends' tables, on the segment's main device
     /// (`VramFootprintInputs::head_bytes`).
     pub head: u64,
-    /// Of `head`, the token table a card/processor split of the segment keeps
-    /// in the machine's memory instead (`split::token_table_in_system_memory`).
-    pub table_off_a_split: u64,
+    /// Of `host_resident`, the token table (`split::token_table_in_system_memory`).
+    pub table_at_home: u64,
 }
 
 /// What layers `[start, end)` load of a model whose tensor table is `tensors`
@@ -5057,8 +5056,9 @@ pub(crate) struct ModelWeights {
     host_resident: u64,
     beside_embedding: u64,
     shared: u64,
-    /// No `output.weight`: the token table doubles as the output head.
-    tied: bool,
+    /// What decides where the token table is kept, and whether it doubles as
+    /// the output head.
+    table: crate::inference::split::TableFacts,
 }
 
 impl ModelWeights {
@@ -5066,7 +5066,7 @@ impl ModelWeights {
     pub(crate) fn of(tensors: &[(&str, u64)]) -> Option<Self> {
         use crate::inference::split::SegmentTensor;
         let mut weights = Self {
-            tied: !tensors.iter().any(|(name, _)| *name == "output.weight"),
+            table: crate::inference::split::TableFacts::of(tensors.iter().copied()),
             ..Self::default()
         };
         // Qwen4's table of word groups is loaded by nobody: its rows are read
@@ -5136,23 +5136,16 @@ impl ModelWeights {
         is_last: bool,
     ) -> SegmentWeights {
         // One tensor: a segment that is first and last shares it.
-        let token_table = if is_first || (is_last && self.tied) {
+        let token_table = if is_first || (is_last && self.table.tied) {
             self.token_table
         } else {
             0
         };
         let output_head = if is_last { self.output_head } else { 0 };
-        // A split's first segment keeps its table in the machine's memory
-        // (#507): still loaded, no longer the device's.
-        let kept_home = |on_both_devices| {
-            crate::inference::split::token_table_in_system_memory(
-                is_first,
-                is_last,
-                self.tied,
-                on_both_devices,
-            )
-        };
-        let table_at_home = kept_home(false);
+        // Kept in the machine's memory (#507): still loaded, no longer the
+        // device's.
+        let table_at_home =
+            crate::inference::split::token_table_in_system_memory(is_first, is_last, self.table);
         let (host_resident, beside_embedding) = if is_first {
             (
                 self.host_resident
@@ -5172,11 +5165,7 @@ impl ModelWeights {
                 .saturating_add(head),
             host_resident,
             head,
-            table_off_a_split: if !table_at_home && kept_home(true) {
-                token_table
-            } else {
-                0
-            },
+            table_at_home: if table_at_home { token_table } else { 0 },
         }
     }
 }
@@ -5652,21 +5641,6 @@ fn split_for_card(
     (n > 0).then_some((n, layers))
 }
 
-/// `inputs` with `table` of its tables' bytes in the machine's memory, where a
-/// split of a whole model over both devices keeps its token table
-/// ([`LayerBytes::token_table`]).
-fn with_the_table_at_home(
-    inputs: &crate::model::auto_manage::vram::VramFootprintInputs,
-    table: u64,
-) -> crate::model::auto_manage::vram::VramFootprintInputs {
-    let table = table.min(inputs.head_bytes);
-    crate::model::auto_manage::vram::VramFootprintInputs {
-        host_resident_bytes: inputs.host_resident_bytes.saturating_add(table),
-        head_bytes: inputs.head_bytes - table,
-        ..*inputs
-    }
-}
-
 /// Card layers of a split of `layers` that leave free what its worker takes once
 /// it is placed (`short`, #831) and its flows' room (`flows`, #530), `plan`
 /// giving the layers beside so much of each. Both where that is worth the layers
@@ -5738,11 +5712,9 @@ pub(crate) struct LayerBytes {
     /// machine could keep all of (`split_geometry`): the layers that may keep
     /// a bank. Every layer until that is asked.
     pub machine_keeps_experts_of: usize,
-    /// The token table, counted among the segment's tables on the card, that a
-    /// split of its layers over both devices keeps in the machine's memory
-    /// ([`SegmentWeights::table_off_a_split`]): room for layers
-    /// ([`with_the_table_at_home`]). 0 where it stays, or is there already.
-    pub token_table: u64,
+    /// The token table kept in the machine's memory
+    /// ([`SegmentWeights::table_at_home`]), 0 where the segment's device has it.
+    pub table_at_home: u64,
     /// What the guesser the worker will attach beside these layers takes on
     /// their device, the figure it weighs there: Gemma 4's helper beside the
     /// layers it reads (`split::helper_charged_in`), of a part as of the whole
@@ -5931,7 +5903,7 @@ fn geometry_off_the_header(
             total: layer_weight_bytes.saturating_add(host_resident),
             host_resident,
             head: 0,
-            table_off_a_split: 0,
+            table_at_home: 0,
         }
     });
     let (segment_weight_bytes, host_resident_bytes, head_bytes) =
@@ -6010,7 +5982,7 @@ fn geometry_off_the_header(
         layers: LayerBytes {
             weights: layer_weights,
             machine_keeps_experts_of: expert_bytes.len(),
-            token_table: weights.table_off_a_split,
+            table_at_home: weights.table_at_home,
             drafter: 0,
             experts: expert_bytes,
             banks,
@@ -6581,10 +6553,8 @@ fn card_split(
             bank: None,
         });
     }
-    let of_both = with_the_table_at_home(inputs, layers.token_table);
     let on_card = |card| {
-        split_for_card(&of_both, &layers.weights, card, layers.run_place)
-            .map(|(on_card, _)| on_card)
+        split_for_card(inputs, &layers.weights, card, layers.run_place).map(|(on_card, _)| on_card)
     };
     let alone = total.saturating_sub(on_card(card)?);
     let beside = guesser
@@ -7968,7 +7938,9 @@ impl ModelProcessPool {
     /// Asked before a split is sized, because a split is weighed by a part's
     /// line and for the whole planned conversation, which leaves a layer or two
     /// on the processor of a computer whose card holds them all, and one there
-    /// costs more than its own time: no step is captured (2027-01-01).
+    /// costs more than its own time: no step is captured (2027-01-01). With
+    /// the table off the card from the start it is admitted whole, but where
+    /// its estimate, which counts a long context's rope tables too, just misses.
     /// `load_reads_free_bytes` is a whole run's reading
     /// ([`CardRead::for_a_whole_run`]). A longer
     /// prompt is given its room by a reload, as beside any whole model
@@ -7985,24 +7957,23 @@ impl ModelProcessPool {
         use crate::inference::split::{hybrid, kv_budget::CardHolds};
         let (inputs, layers) = self.segment_geometry(model_id, Some(segment))?;
         let total = inputs.segment_layers as usize;
-        if layers.token_table == 0
+        if layers.table_at_home == 0
             || self.a_whole_placement_holds(total) != CardHolds::EveryLayer
             || std::env::var("SWARMLLM_TABLE_BEFORE_LAYERS").as_deref() == Ok("0")
         {
             return None;
         }
-        let at_home = with_the_table_at_home(&inputs, layers.token_table);
         let positions = kv.positions(&inputs);
         let one_long_prompt = matches!(kv, KvCharge::LongPrompt(_));
         // A forward's buffers come off the room and off the reading, once
         // each: a long prompt's are in what `whole_placement_short_by_bytes`
         // weighs, so not in this.
-        let needs = a_whole_placement_needs_bytes(&at_home, &layers.weights, positions, false);
+        let needs = a_whole_placement_needs_bytes(&inputs, &layers.weights, positions, false);
         let in_the_room = room_mb
             .saturating_mul(1024 * 1024)
             .saturating_sub(hybrid::FORWARD_BUFFER_RESERVE_BYTES);
         let short_by = whole_placement_short_by_bytes(
-            &at_home,
+            &inputs,
             &layers.weights,
             positions,
             load_reads_free_bytes,
@@ -8034,8 +8005,7 @@ impl ModelProcessPool {
             .saturating_sub(self.vram_committed_mb());
         let share = match split {
             CardSplit::Layers { on_card, .. } => {
-                let held = match split.processor_run(segment, self.run_place_in(model_id, segment))
-                {
+                match split.processor_run(segment, self.run_place_in(model_id, segment)) {
                     // A run inside the segment: everything but it — both ends,
                     // their tables, the process — is the card's.
                     Some(run) if run.1 < segment.1 => {
@@ -8064,9 +8034,7 @@ impl ModelProcessPool {
                         )
                         .saturating_add(self.tables_beyond_card_run_mb(model_id, segment, end))
                     }
-                };
-                // Counted with the segment's tables above; the machine's.
-                held.saturating_sub(self.table_off_a_split_bytes(model_id, segment) / (1024 * 1024))
+                }
             }
             CardSplit::ExpertsInRam { in_ram, bank, .. } => self
                 .estimate_gpu_footprint_mb(model_id, Some(segment), KvCharge::Typical)
@@ -8138,18 +8106,36 @@ impl ModelProcessPool {
     }
 
     /// What `segment`'s host-resident tensors take of the machine's memory, in
-    /// MB rounded up (`VramFootprintInputs::host_resident_bytes`) — 0 for every
-    /// model but Gemma 4 E2B/E4B, and when the header cannot be read.
+    /// MB rounded up (`VramFootprintInputs::host_resident_bytes`): the word
+    /// table of a model with an output head of its own, Gemma 4 E2B/E4B's
+    /// per-layer table. 0 when the header cannot be read.
     fn host_resident_mb(&self, model_id: &ModelId, segment: Option<(u32, u32)>) -> u64 {
         self.footprint_inputs(model_id, segment)
             .map_or(0, |i| i.host_resident_bytes.div_ceil(1024 * 1024))
     }
 
-    /// The token table a split of `segment`'s layers over both devices keeps
-    /// in the machine's memory ([`LayerBytes::token_table`]).
-    fn table_off_a_split_bytes(&self, model_id: &ModelId, segment: (u32, u32)) -> u64 {
-        self.segment_geometry(model_id, Some(segment))
-            .map_or(0, |(_, layers)| layers.token_table)
+    /// Does this model, whole and wholly on the card, keep nothing in the
+    /// machine's memory but its word table
+    /// (`split::token_table_in_system_memory`)? Then the machine is charged
+    /// nothing for it and refuses nothing, as for the rest of that process:
+    /// a computer with a card and hardly any memory free ran the model before
+    /// its table left the card (2027-01-01); the reading the budget goes by sees
+    /// those megabytes; and charged for them the model would be one to unload
+    /// when another needs memory, for next to nothing
+    /// ([`Self::free_ram_for_admission`]). `None` is the whole model.
+    fn keeps_only_its_word_table_here(
+        &self,
+        model_id: &ModelId,
+        segment: Option<(u32, u32)>,
+    ) -> bool {
+        self.segment_geometry(model_id, None)
+            .is_some_and(|(whole, layers)| {
+                layers.table_at_home > 0
+                    && layers.table_at_home == whole.host_resident_bytes
+                    && segment.is_none_or(|(start, end)| {
+                        start == 0 && u64::from(end) >= whole.segment_layers
+                    })
+            })
     }
 
     /// The tables `segment` loads on the card beyond those its card-held run
@@ -8224,17 +8210,12 @@ impl ModelProcessPool {
             share,
             share_mb,
             // A processor placement's estimate already holds every weight.
-            beside_card_mb: if charge_ram {
+            beside_card_mb: if charge_ram
+                || (split.is_none() && self.keeps_only_its_word_table_here(model_id, Some(segment)))
+            {
                 0
             } else {
-                let table = match split {
-                    Some(CardSplit::Layers { .. }) => {
-                        self.table_off_a_split_bytes(model_id, segment)
-                    }
-                    _ => 0,
-                };
                 self.host_resident_mb(model_id, Some(segment))
-                    .saturating_add(table.div_ceil(1024 * 1024))
             },
         }
     }
@@ -8828,7 +8809,7 @@ impl ModelProcessPool {
                 LayerBytes {
                     weights,
                     machine_keeps_experts_of: experts.len(),
-                    token_table: 0,
+                    table_at_home: 0,
                     drafter: 0,
                     banks,
                     experts,
@@ -12234,47 +12215,28 @@ impl ModelProcessPool {
         // order: the context comes down before layers leave the card).
         inputs.effective_context = inputs.effective_context.min(positions);
         inputs.planned_context = inputs.effective_context;
-        // Every layer on the card is an answer too where the word table then
-        // leaves it: the load has to be told. Weighed first and by the line
-        // that load draws, every layer's: a part's keeps up to 800 MB more
-        // free on a 12 GB card, which cost a layer besides the table.
-        // Only an answer where the owner named no fewer layers.
-        let table_leaves = layers.token_table > 0
-            && self.a_whole_placement_holds(layers.weights.len())
-                == crate::inference::split::kv_budget::CardHolds::EveryLayer;
-        let sized = self
-            .every_layer_beside_its_table_at_home(
-                model_id,
-                segment,
-                kv,
-                room_mb,
-                load_reads_free_bytes,
-            )
-            .or_else(|| {
-                // A part goes by its own reading, as one admitted as a split
-                // does (`refit_split_to_the_load`). By a whole run's, 734 MB
-                // lower under Windows, a 27B that all but fitted an 8 GB card
-                // was given 58 of its 64 layers where a node with 300 MB LESS
-                // to give placed 61 (15 words a second against 17).
-                // And never past what the driver gives: by the load's reading
-                // alone the same 27B got 63 at "Maximum", and no room for a
-                // second question.
-                let by = |reads: u64| {
-                    let card = SplitCard::read_by_the_load(room_mb.saturating_mul(MIB), reads)
-                        .as_the_driver_gives(load_reads_free_bytes);
-                    let card = if one_long_prompt {
-                        card.for_one_long_prompt()
-                    } else {
-                        card
-                    };
-                    split_in_room(&inputs, layers.clone(), card)
-                };
-                by(a_part_reads_free_bytes)
-                    .filter(|split| split.is_short_of_the_card())
-                    // Every layer after all: then by the reading such a run goes by.
-                    .or_else(|| by(load_reads_free_bytes))
-            });
-        let Some(sized) = sized.filter(|split| split.is_short_of_the_card() || table_leaves) else {
+        // A part goes by its own reading, as one admitted as a split does
+        // (`refit_split_to_the_load`). By a whole run's, 734 MB lower under
+        // Windows, a 27B that all but fitted an 8 GB card was given 58 of its
+        // 64 layers where a node with 300 MB LESS to give placed 61 (15 words
+        // a second against 17). And never past what the driver gives: by the
+        // load's reading alone the same 27B got 63 at "Maximum", and no room
+        // for a second question.
+        let by = |reads: u64| {
+            let card = SplitCard::read_by_the_load(room_mb.saturating_mul(MIB), reads)
+                .as_the_driver_gives(load_reads_free_bytes);
+            let card = if one_long_prompt {
+                card.for_one_long_prompt()
+            } else {
+                card
+            };
+            split_in_room(&inputs, layers.clone(), card)
+        };
+        let sized = by(a_part_reads_free_bytes)
+            .filter(|split| split.is_short_of_the_card())
+            // Every layer after all: then by the reading such a run goes by.
+            .or_else(|| by(load_reads_free_bytes));
+        let Some(sized) = sized.filter(|split| split.is_short_of_the_card()) else {
             add_reserved(&self.vram_reserved_mb, model_id, charged_vram_mb);
             match sized {
                 // Every layer placed: the split's own rounding found the room.
@@ -13783,6 +13745,7 @@ impl ModelProcessPool {
                 self.ram_reserved_mb.get(model_id).map_or(0, |mb| *mb)
             });
             if fixed_mb > 0
+                && !self.keeps_only_its_word_table_here(model_id, None)
                 && !self.machine_would_take(
                     model_id,
                     self.host_resident_mb(model_id, None),
@@ -26746,45 +26709,91 @@ mod tests {
         assert!(pool.admit_to_cpu(&small, 100, Requester::Owner));
     }
 
-    /// A split's first segment keeps an untied model's token table in the
+    /// A model with an output head of its own keeps its token table in the
     /// machine's memory (#507): still loaded, so its total is unchanged, but
-    /// counted off the card — `bytes_added_by` on a card leaves it out. A
-    /// whole model and a tied one keep it where the segment runs.
+    /// counted off the card — `bytes_added_by` on a card leaves it out. A tied
+    /// one keeps it where the segment runs, and so does a whole model small
+    /// enough to guess for another, whose guesses are fed back on the card.
     #[test]
     fn a_first_segments_token_table_is_counted_in_the_machines_memory() {
+        const LARGE: u64 = 1 << 30;
         let names: Vec<String> = (0..10).map(|i| format!("blk.{i}.attn_q.weight")).collect();
-        let mut tensors: Vec<(&str, u64)> = names.iter().map(|n| (n.as_str(), 100)).collect();
-        tensors.push(("token_embd.weight", 30));
-        tensors.push(("output.weight", 50));
-        let untied = ModelWeights::of(&tensors).expect("layers named");
-        let first = untied.segment((0, 4), true, false);
+        let weights = |layer: u64, tied: bool| {
+            let mut tensors: Vec<(&str, u64)> = names.iter().map(|n| (n.as_str(), layer)).collect();
+            tensors.push(("token_embd.weight", 30));
+            if !tied {
+                tensors.push(("output.weight", 50));
+            }
+            ModelWeights::of(&tensors).expect("layers named")
+        };
+        let small = weights(100, false);
+        let first = small.segment((0, 4), true, false);
         assert_eq!(first.total, 400 + 30);
         assert_eq!(first.host_resident, 30, "the table is the machine's");
         assert_eq!(first.head, 0, "nothing of it is the device's");
-        assert_eq!(bytes_added_by((0, 4), &[], &untied, 10, true), 400);
-        assert_eq!(bytes_added_by((0, 4), &[], &untied, 10, false), 430);
-        let whole = untied.segment((0, 10), true, true);
+        assert_eq!(first.table_at_home, 30);
+        assert_eq!(bytes_added_by((0, 4), &[], &small, 10, true), 400);
+        assert_eq!(bytes_added_by((0, 4), &[], &small, 10, false), 430);
+        let whole = small.segment((0, 10), true, true);
+        assert_eq!(
+            (whole.host_resident, whole.head, whole.table_at_home),
+            (0, 30 + 50, 0),
+            "small and whole: it may guess for another"
+        );
+        let large = weights(LARGE, false).segment((0, 10), true, true);
+        assert_eq!(large.total, 10 * LARGE + 30 + 50, "loaded all the same");
+        assert_eq!(
+            (large.host_resident, large.head, large.table_at_home),
+            (30, 50, 30)
+        );
+        // A mixture's experts may be in the machine's memory: nothing beside them.
+        let mut mixture: Vec<(&str, u64)> = names.iter().map(|n| (n.as_str(), LARGE)).collect();
+        mixture.extend([
+            ("token_embd.weight", 30),
+            ("output.weight", 50),
+            ("blk.3.ffn_down_exps.weight", 7),
+        ]);
+        let mixture = ModelWeights::of(&mixture).expect("layers named");
+        let whole = mixture.segment((0, 10), true, true);
         assert_eq!((whole.host_resident, whole.head), (0, 30 + 50));
-        assert_eq!(
-            whole.table_off_a_split, 30,
-            "on both devices, the machine's"
-        );
-        assert_eq!(first.table_off_a_split, 0, "there already");
-        tensors.pop();
-        let tied = ModelWeights::of(&tensors).expect("layers named");
-        let tied_first = tied.segment((0, 4), true, false);
-        assert_eq!(
-            (tied_first.host_resident, tied_first.head),
-            (0, 30),
-            "a tied table stays where the segment runs"
-        );
-        assert_eq!(tied.segment((0, 10), true, true).table_off_a_split, 0);
-        // The rule itself, its switch handed in.
+        assert_eq!(mixture.segment((0, 4), true, false).host_resident, 30);
+        for layer in [100, LARGE] {
+            let tied = weights(layer, true);
+            let tied_first = tied.segment((0, 4), true, false);
+            assert_eq!(
+                (tied_first.host_resident, tied_first.head),
+                (0, 30),
+                "a tied table stays where the segment runs"
+            );
+            assert_eq!(tied.segment((0, 10), true, true).table_at_home, 0);
+        }
+        // The rule itself, its switch handed in: (ends the model, tied, bytes).
         use crate::inference::split::table_home_is_the_machine as home;
-        assert!(home(true, false, false, false));
-        assert!(!home(true, false, false, true), "SWARMLLM_TOKEN_TABLE=card");
-        assert!(!home(true, true, false, false) && !home(false, false, false, false));
-        assert!(!home(true, false, true, false));
+        let most = crate::inference::pipeline::MOST_DRAFTER_BYTES_TO_FETCH;
+        let of = |tied, bytes| crate::inference::split::TableFacts {
+            tied,
+            bytes,
+            experts: false,
+        };
+        for (is_last, tied, bytes, kept, at_home) in [
+            (false, false, 1, None, true),
+            (true, false, most, None, false),
+            (true, false, most + 1, None, true),
+            (true, true, most + 1, None, false),
+            (true, false, most + 1, Some("whole"), false),
+            (false, false, most + 1, Some("whole"), true),
+            (false, false, most + 1, Some("card"), false),
+        ] {
+            assert_eq!(
+                home(true, is_last, of(tied, bytes), kept),
+                at_home,
+                "ends the model {is_last}, tied {tied}, {bytes} bytes, {kept:?}"
+            );
+            assert!(
+                !home(false, is_last, of(tied, bytes), kept),
+                "no table there"
+            );
+        }
     }
 
     /// `bytes_added_by` is `layers_added_by` in bytes, ends' tables included:
@@ -29861,12 +29870,14 @@ mod tests {
                 (Q8_LAYER + last_head + ROPE, last_head),
                 "the last segment, tied {tied}"
             );
-            // The whole model: every tensor once — a tied table is both ends'.
-            let whole_head = TOKEN_TABLE + if tied { 0 } else { OUTPUT_HEAD } + NORM;
+            // The whole model: every tensor once — a tied table is both ends',
+            // an untied one the machine's.
+            let whole_head = if tied { TOKEN_TABLE } else { OUTPUT_HEAD } + NORM;
+            let at_home = if tied { 0 } else { TOKEN_TABLE };
             assert_eq!(
                 charged(None),
                 (
-                    Q8_FIRST_LAYER + 7 * Q8_LAYER + whole_head + ROPE,
+                    Q8_FIRST_LAYER + 7 * Q8_LAYER + at_home + whole_head + ROPE,
                     whole_head
                 ),
                 "the whole model, tied {tied}"
@@ -29934,13 +29945,14 @@ mod tests {
         );
     }
 
-    /// **A whole model split over both devices keeps its token table in the
-    /// machine's memory** (2027-01-01): the card gets layers for it, and each
-    /// budget is charged what lands in it. A tied model's table is its output
-    /// head and stays. Read off a header, so the planner, the two charges and
-    /// the loader's own count (`segment_weight_bytes`) weigh one placement.
+    /// **A whole model keeps its token table in the machine's memory**
+    /// (2027-01-01), whether the card takes every layer of it or some: the card
+    /// is charged without it, and the machine is charged for it only beside a
+    /// split. A tied model's table is its output head and stays. Read off a
+    /// header, so the planner, the two charges and the loader's own count
+    /// (`segment_weight_bytes`) weigh one placement.
     #[test]
-    fn a_whole_model_on_both_devices_keeps_its_token_table_off_the_card() {
+    fn a_whole_model_keeps_its_token_table_off_the_card() {
         const MIB: u64 = 1024 * 1024;
         for tied in [false, true] {
             let model = ModelId(format!("seventy-b-table-{tied}"));
@@ -29948,8 +29960,13 @@ mod tests {
             let p = ModelProcessPool::new(data_dir.clone());
             p.set_vram_budget_mb(100_000);
             let (inputs, layers) = p.segment_geometry(&model, None).expect("the header reads");
-            let table = 8192u64 * 64_000 / 256 * 144;
-            assert_eq!(layers.token_table, if tied { 0 } else { table });
+            let table = if tied {
+                0
+            } else {
+                8192u64 * 64_000 / 256 * 144
+            };
+            assert_eq!(layers.table_at_home, table);
+            assert_eq!(inputs.host_resident_bytes, table, "tied {tied}");
             // The card's room for the tables it keeps and four layers of eight.
             let four = layers.weights[..4].iter().sum::<u64>()
                 + card_kv_bytes_of_split(&inputs) / 2
@@ -29957,29 +29974,31 @@ mod tests {
             let card = SplitCard::room(
                 four + 40 * MIB + crate::inference::split::hybrid::FORWARD_BUFFER_RESERVE_BYTES,
             );
-            let on_card = |layers: &LayerBytes| match card_split(&inputs, layers, card) {
+            let on_card = |inputs: &_| match card_split(inputs, &layers, card) {
                 Some(split @ CardSplit::Layers { on_card, .. }) => (on_card, split),
                 other => panic!("{other:?}"),
             };
-            let kept = LayerBytes {
-                token_table: 0,
-                ..layers.clone()
+            let kept = crate::model::auto_manage::vram::VramFootprintInputs {
+                host_resident_bytes: 0,
+                head_bytes: inputs.head_bytes + table,
+                ..inputs
             };
-            let ((more, split), (fewer, _)) = (on_card(&layers), on_card(&kept));
+            let ((more, split), (fewer, _)) = (on_card(&inputs), on_card(&kept));
             assert_eq!(more > fewer, !tied, "tied {tied}: {more} layers, {fewer}");
             let segment = (0, 8);
-            let table_mb = layers.token_table / MIB;
             let whole = p.estimate_gpu_footprint_mb(&model, Some(segment), KvCharge::Typical);
             let all = CardSplit::Layers {
                 on_card: 8,
                 total: 8,
             };
-            let charged = p.card_share_of_split_mb(&model, segment, all);
-            assert_eq!(charged, whole - table_mb, "tied {tied}");
-            let machine = p.machine_charge(&model, segment, false, Some(split), KvCharge::Typical);
-            assert_eq!(machine.beside_card_mb, layers.token_table.div_ceil(MIB));
-            let alone = p.machine_charge(&model, segment, false, None, KvCharge::Typical);
-            assert_eq!(alone.beside_card_mb, 0, "a model that fits keeps it there");
+            assert_eq!(p.card_share_of_split_mb(&model, segment, all), whole);
+            let charge = |split| p.machine_charge(&model, segment, false, split, KvCharge::Typical);
+            assert_eq!(charge(Some(split)).beside_card_mb, table.div_ceil(MIB));
+            // Wholly on the card: nothing charged, so nothing refused for it on
+            // a computer short of memory, and nothing there to unload it for.
+            assert_eq!(charge(None).mb(), 0);
+            assert_eq!(p.keeps_only_its_word_table_here(&model, None), !tied);
+            assert!(!p.keeps_only_its_word_table_here(&model, Some((0, 4))));
             let _ = std::fs::remove_dir_all(&data_dir);
         }
     }
@@ -31360,7 +31379,7 @@ mod admission_tests {
             let layers = LayerBytes {
                 weights: alike(&moe),
                 machine_keeps_experts_of: 48,
-                token_table: 0,
+                table_at_home: 0,
                 drafter,
                 banks: vec![None; experts.len()],
                 experts,
@@ -31453,7 +31472,7 @@ mod admission_tests {
         let layers = |banks: Vec<Option<BankShape>>| LayerBytes {
             weights: alike(&moe),
             machine_keeps_experts_of: 48,
-            token_table: 0,
+            table_at_home: 0,
             drafter: 0,
             experts: vec![208 * MIB; 48],
             banks,
@@ -31572,7 +31591,7 @@ mod admission_tests {
         let layers = |experts: &[u64]| LayerBytes {
             weights: alike(&moe),
             machine_keeps_experts_of: experts.len(),
-            token_table: 0,
+            table_at_home: 0,
             drafter: 0,
             experts: experts.to_vec(),
             banks: vec![None; experts.len()],
@@ -31812,7 +31831,7 @@ mod admission_tests {
                 banks: thirty_b_a3b_banks(),
                 drafter: 0,
                 machine_keeps_experts_of,
-                token_table: 0,
+                table_at_home: 0,
                 run_place: crate::inference::split::hybrid::RunPlace::MiddleForGuessing,
             };
             expert_banks_for_card(&moe, &layers, card, None)
@@ -32666,14 +32685,13 @@ mod admission_tests {
         p.set_ram_budget_mb(100_000);
         let segment = (0, 8);
         let (inputs, layers) = p.segment_geometry(&m, Some(segment)).unwrap();
-        let at_home = with_the_table_at_home(&inputs, layers.token_table);
-        let needs = a_whole_placement_needs_bytes(&at_home, &layers.weights, 4_096, false);
+        let needs = a_whole_placement_needs_bytes(&inputs, &layers.weights, 4_096, false);
         let room_mb = needs.div_ceil(MIB) + 384;
         let least_mb = free_that_holds(needs, EveryLayer).div_ceil(MIB);
         // For a prompt of 8,192: a forward's buffers off the room and off the
         // reading, once each.
         let long_needs =
-            |buffers| a_whole_placement_needs_bytes(&at_home, &layers.weights, 8_192, buffers);
+            |buffers| a_whole_placement_needs_bytes(&inputs, &layers.weights, 8_192, buffers);
         let least_long_mb = free_that_holds(long_needs(true), EveryLayer).div_ceil(MIB);
         let room_long_mb = long_needs(false).div_ceil(MIB) + 384;
         let (typical, long) = (KvCharge::Typical, KvCharge::LongPrompt(8_192));
@@ -32752,7 +32770,11 @@ mod admission_tests {
         SplitRefit,
         (u64, u64),
     ) {
-        let estimated = p.estimate_gpu_footprint_mb(m, Some(segment), KvCharge::Typical);
+        // Refused whole: an estimate counts what a load does not, a long
+        // context's rope tables among it.
+        let estimated = p
+            .estimate_gpu_footprint_mb(m, Some(segment), KvCharge::Typical)
+            .max(budget_mb + 1);
         let first = p
             .partial_gpu_layers(m, Some(segment), estimated, budget_mb, Requester::Owner)
             .expect("fixture: the model splits");
@@ -33671,20 +33693,22 @@ mod admission_tests {
         assert_eq!(p.ram_reserved_mb.get(&m).map(|v| *v).unwrap_or(0), 0);
     }
 
-    /// **A whole model short by less than its word table keeps every layer on
-    /// the card and the table in memory, and its worker is told so**
-    /// (2027-01-01). Taken for rounding, that answer was dropped: the model
-    /// loaded whole with no room for a conversation, where it used to give up a
-    /// layer. A tied model has no table to move and still gives one up. Weighed
-    /// as a load of every layer, on a card of 12 GB too: a part's line keeps
-    /// more free there than the table weighs, and a layer went with it.
+    /// **A whole placement its load has no room for gives up layers, told to its
+    /// worker before the load** — its word table is the machine's already, so a
+    /// reading one megabyte higher keeps every layer, charged as admitted and
+    /// nothing to the machine (2027-01-01). A tied model's table stays on the
+    /// card. An owner who named 7 of the 8 layers keeps their count.
     #[tokio::test]
-    async fn a_whole_placement_short_by_less_than_its_word_table_moves_the_table() {
-        use crate::inference::split::kv_budget::CardHolds::EveryLayer;
-        // The last: an owner who named 7 of the 8 layers keeps their count.
-        for (tied, times, owner) in [(false, 1, -1), (true, 1, -1), (false, 6, -1), (false, 1, 7)] {
-            let m = ModelId(format!("seventy-b-table-moves-{tied}-{times}-{owner}"));
-            let tag = format!("table-moves-{tied}-{times}-{owner}");
+    async fn a_whole_placement_gives_up_layers_only_where_its_table_at_home_is_not_enough() {
+        for (tied, times, owner, more_mb) in [
+            (false, 1, -1, 0),
+            (false, 1, -1, 1),
+            (true, 1, -1, 0),
+            (false, 6, -1, 0),
+            (false, 1, 7, 1),
+        ] {
+            let tag = format!("gives-up-layers-{tied}-{times}-{owner}-{more_mb}");
+            let m = ModelId(tag.clone());
             let data_dir = super::tests::header_only_seventy_b_with_layers(&tag, &m, tied, times);
             let p = ModelProcessPool::new(data_dir.clone());
             p.test_card_in_play.store(true, Ordering::Relaxed);
@@ -33692,20 +33716,16 @@ mod admission_tests {
             p.set_ram_budget_mb(100_000);
             let segment = (0, 8);
             let (inputs, layers) = p.segment_geometry(&m, Some(segment)).unwrap();
+            assert_eq!(layers.table_at_home > 0, !tied);
+            p.set_gpu_layers(owner);
+            let holds = p.a_whole_placement_holds(8);
             let is_short = |read_mb: u64| {
                 let read = read_mb * MIB;
-                whole_placement_short_by_bytes(
-                    &inputs,
-                    &layers.weights,
-                    4_096,
-                    read,
-                    EveryLayer,
-                    false,
-                ) > 0
+                whole_placement_short_by_bytes(&inputs, &layers.weights, 4_096, read, holds, false)
+                    > 0
             };
-            let read_mb = (1..60_000).rev().find(|&mb| is_short(mb)).unwrap();
+            let read_mb = (1..60_000).rev().find(|&mb| is_short(mb)).unwrap() + more_mb;
             assert_eq!(read_mb > 11_000, times == 6, "{read_mb} MB");
-            p.set_gpu_layers(owner);
             let estimated = p.estimate_gpu_footprint_mb(&m, Some(segment), KvCharge::Typical);
             add_reserved(&p.vram_reserved_mb, &m, estimated);
             let (h, mut worker_end) = super::tests::fake_worker_handle_split_with_its_end(
@@ -33730,27 +33750,27 @@ mod admission_tests {
                     (estimated, 0),
                 )
                 .await;
-            if owner == 7 {
-                assert_eq!(h.card_split, None, "the owner's 7 layers");
-                assert_eq!((card_mb, machine_mb), (estimated, 0));
+            if more_mb > 0 {
+                assert_eq!(h.card_split, None, "{tag}");
+                assert_eq!((card_mb, machine_mb), (estimated, 0), "{tag}");
                 let _ = std::fs::remove_dir_all(&data_dir);
                 continue;
             }
             let Some(CardSplit::Layers { on_card, total: 8 }) = h.card_split else {
-                panic!("tied {tied}: {:?}", h.card_split);
+                panic!("{tag}: {:?}", h.card_split);
             };
-            assert_eq!(on_card == 8, !tied, "tied {tied}: {on_card} layers");
+            assert!((1..8).contains(&on_card), "{tag}: {on_card} layers");
             let told = placement_told(&mut worker_end).await;
             assert_eq!(
                 told.and_then(|(_, placement)| placement?.gpu_layers),
                 Some(on_card),
-                "tied {tied}: the worker is told before its load"
+                "{tag}: the worker is told before its load"
             );
-            assert!(card_mb < estimated && machine_mb > 0, "tied {tied}");
-            if !tied {
-                assert_eq!(card_mb, estimated - layers.token_table / MIB);
-                assert!(machine_mb >= layers.token_table / MIB, "{machine_mb}");
-            }
+            assert!(card_mb < estimated, "{tag}");
+            assert!(
+                machine_mb > layers.table_at_home / MIB,
+                "{tag}: {machine_mb}"
+            );
             // A prompt longer than that load was weighed for asks for its room.
             h.room_sized_for = Some(KvCharge::Typical);
             let h = Arc::new(h);
@@ -33762,7 +33782,7 @@ mod admission_tests {
             );
 
             // The owner's own count: every layer of the model is all of it, not
-            // that split, whose table the loader keeps in memory.
+            // a split of it.
             for (named, passed_on) in [(-1, -1), (0, 0), (7, 7), (8, -1), (99, -1)] {
                 p.set_gpu_layers(named);
                 assert_eq!(p.layers_the_owner_named(&m), passed_on, "{named}");

@@ -948,9 +948,9 @@ was estimated 5,685 MB of a 6,507 MB budget and the 0.8B drafter fell to the pro
 **Prior art**: llama.cpp keeps its input layer on the processor always — "there is very little benefit
 to offloading the input layer, so always keep it on the CPU" (`llama_model::load_tensors`,
 `dev_input = cpu`; `~/llama.cpp-ref/src/llama-model.cpp:1600`). We take it for a split's first segment,
-and since 2027-01-01 for a whole model placed on the card and the processor both; one that fits the card
-keeps it there: its drafter feeds its card-side picks back in, and reading each back would put a wait
-in every step.
+and since 2027-01-01 for every untied model but a whole mixture (its experts need that memory) and a whole one of at most 2 GiB: such a one may guess for a
+larger model, feeds its card-side picks back in, and reading each back would put a wait in every step
+(`docs/invariants/inference.md` § "Every model with an output head of its own…").
 
 **Built (11-27)**: `split::token_table_in_system_memory(is_first, is_last, tied)` — a first segment not
 finishing the model, of an untied model — is the one answer for the loader (the table loaded on the
@@ -963,7 +963,7 @@ A/B `SWARMLLM_TOKEN_TABLE=card`. Tests `a_first_segments_token_table_is_counted_
 `a_first_segment_with_its_table_at_home_answers_as_with_it_on_the_card` (card, bit for bit, every step
 after the recording captured).
 
-**Residual**: (1) a coordinator prices a PEER's first segment by the same rule, so an older peer leading
+**Residual**: (1) a coordinator prices a PEER's first segment (since 2027-01-01 a whole model there too) by the same rule, so an older peer leading
 a split is offered one table's room too many on its card — its refusal re-plans, and it is gone once
 peers run this release; (2) on the real link (11-27 27m/27n, here [0, 21) → US [21, 64), 8 replies)
 the table read at home served every reply (n-gram loop 3.07-3.12 tok/s, against 2.9-3.0 at [0, 18) with
@@ -5130,6 +5130,7 @@ ask for".
 **Left:** `ModelProcessPool::weigh_peer_prompt` answers "fits" where no worker runs, having weighed the load and never the conversation
 (`peer_load_refusal`): weigh the prompt over the placement that load would make. The prompt's length is a peer's word, so a security review goes with it.
 **Not explained:** 110-140 MB more are gone after that card's load than the helper's file weighs.
+**Counted 2027-01-01** (this computer's log, 10-31 to 01-01): peers' forwards refused here for a question's room 23 times on 12-23, 3 on other days, none since 12-24. It waits behind the speed work.
 **Read on the real line (Gemma 4 26B, layers 4-29 on the 12 GB card in Australia, questions of ~4,450 tokens, a size it refused on v0.3.367 and .368):**
 all accepted and answered, the helper attached. v0.3.369, 2026-12-30, another program of that computer holding 6.5 GB of the card: 14.6-15.0 s to the
 first word (no expert on the card, 7.4 s a piece there). v0.3.370, 2026-12-31, the card free (11,946 MB at the load, 13 layers' experts on it): **5.4-6.0 s**,
@@ -6606,6 +6607,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 - #138 (1k) — A Qwen 3.5 or 3.8 model kept partly on the processor read a long question with its recurrence and norms on the processor, a layer's products crossing to the card one by one — BUILT 2027-01-01 (each such layer is read whole on the card; 1.6x) → `docs/invariants/inference.md` § "A split's processor-held layers read a prompt whole on the card"
 - #228 (6) — The delta rule read a prompt a row at a time where the card's tensor cores can take sixteen — BUILT 2027-01-01 (llama.cpp's chunked kernel) → same document § "Qwen 3.5's delta rule is ONE op per layer"
 - #507 (whole models) — A model split between the card and the processor kept its token table on the card, room for two or three of its layers — BUILT 2027-01-01 → same document § "A split's first segment keeps its token table"
+- A 9B on an 8 GB graphics card wrote alone at 76-79 words a second because its helper lacked 100 MB, beside 500 MB of word table hardly ever read — FIXED 2027-01-01: that table stays in the computer's memory for every model but a small one or a mixture → `docs/invariants/inference.md` § "Every model with an output head of its own, but one small enough to guess"
 - #834 — A release waited up to two hours for an Apple Silicon Mac at GitHub, for one file — CLOSED 2026-12-31: the file is built on an Intel Mac (`macos-15-intel`, `cross`) and `mac-start.yml` starts that very file on Apple Silicon, named by its hash, beside the check; v0.3.371 was the first cut that way (built in 24 min, started 6 min after it was up, nothing waited for it). When GitHub drops the Intel image (fall 2027) the cell goes back to `macos-15` without `cross` → `docs/plans/release_pipeline.md`
 - #831 — A model kept partly on the graphics card could refuse a long question although it had planned for one that long — FIXED 2026-12-30 (`hybrid::short_of_the_planned_conversation`: what the worker takes once it is placed is left free) → `docs/invariants/memory.md` § "A split's processor share is charged to the machine"
 - #826 — A re-plan within one request found a peer's room taken by the part it was first given, and could be refused for room it held itself — FIXED 2026-12-31 (a prompt pass drops what the same request left over other layers it shares, and the peer's own question counts it: `kv_cache::left_by_an_earlier_plan`)
