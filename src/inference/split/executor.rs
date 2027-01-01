@@ -2539,6 +2539,11 @@ impl SplitModel {
         skip_mask: Option<SkipLayers<'_>>,
         mut recording: Option<RecordedStep<'_>>,
     ) -> Result<(Tensor, HashMap<usize, Tensor>), SwarmError> {
+        let _rows = crate::inference::residual_norm::q8_rows::unread_while(
+            self.layers
+                .first()
+                .is_some_and(LayerVariant::multiplies_turned_weights),
+        );
         // Skip the clock_gettime syscall when DEBUG tracing is off — fires per
         // token per layer-forward, and the elapsed time is consumed only by
         // the debug! at the end of this fn.
@@ -3725,6 +3730,11 @@ impl SplitModel {
         capture: Option<Capture<'_>>,
         every_row: bool,
     ) -> Result<Vec<ForwardOut>, SwarmError> {
+        let _rows = crate::inference::residual_norm::q8_rows::unread_while(
+            self.layers
+                .first()
+                .is_some_and(LayerVariant::multiplies_turned_weights),
+        );
         // The batched path had NO profiling, which is why a flat aggregate
         // throughput curve sat in `docs/FUTURE_WORK.md` as "MEASURED, NOT
         // DIAGNOSED" — every tool for looking inside a forward pass was wired

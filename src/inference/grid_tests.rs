@@ -162,7 +162,7 @@ fn the_low_bit_formats_read_and_multiply_as_llama_cpp_does() {
 /// kernels multiply what the plain one does.
 #[test]
 fn the_ternary_formats_read_as_their_makers_do() {
-    fn check<T: GgmlType<VecDotType = BlockQ8_0>>(read: impl Fn(&[u8], &mut Vec<f32>)) {
+    fn check<T: GgmlType>(read: impl Fn(&[u8], &mut Vec<f32>)) {
         const COUNT: usize = 64;
         let mut r = XorShift(0x1234_5678);
         let bytes: Vec<u8> = (0..COUNT * std::mem::size_of::<T>())
@@ -181,12 +181,26 @@ fn the_ternary_formats_read_as_their_makers_do() {
         T::to_float(&x, &mut values);
         assert_eq!(values, want, "{:?}", T::DTYPE);
 
-        let y: Vec<BlockQ8_0> = activations::<T>(&mut r);
+        let given: Vec<f32> = (0..BLOCKS * SUPER)
+            .map(|_| f32::from(r.activation()) / 50.0)
+            .collect();
+        let holds = T::VecDotType::BLCK_SIZE;
+        let mut y = vec![T::VecDotType::zeros(); given.len() / holds];
+        T::VecDotType::from_float(&given, &mut y);
         for n in [128, 3 * 128, BLOCKS * SUPER] {
-            let (x, y) = (&x[..n / 128], &y[..n / 32]);
+            let (x, y) = (&x[..n / 128], &y[..n / holds]);
             let (got, plain) = (T::vec_dot(n, x, y), T::vec_dot_unopt(n, x, y));
-            let mut acts = vec![0f32; BLOCKS * SUPER];
-            BlockQ8_0::to_float(y, &mut acts[..n]);
+            let mut acts = vec![0f32; n];
+            T::VecDotType::to_float(y, &mut acts);
+            for (act, given) in acts.iter().zip(&given) {
+                // Half a step of 127 under the largest there can be, 2.54, and what a
+                // scale kept as an f16 loses.
+                assert!(
+                    (act - given).abs() <= 0.0101 + given.abs() / 2048.0,
+                    "{:?}: {act} of {given}",
+                    T::DTYPE
+                );
+            }
             let terms = values[..n].iter().zip(&acts).map(|(a, b)| a * b);
             let (sum, size) = terms.fold((0f64, 0f32), |(s, m), t| (s + f64::from(t), m + t.abs()));
             for got in [got, plain] {
@@ -217,6 +231,56 @@ fn the_ternary_formats_read_as_their_makers_do() {
             }
         }
     });
+}
+
+/// The makers' two-bit packings hold three states, so a product reads the same numbers in PTQ1_0's
+/// fewer bytes; a weight that uses the fourth, or two scales in 128 values, stays as it is.
+#[test]
+fn two_bits_that_hold_three_states_are_read_as_ptq1_0() {
+    use candle_core::quantized::ggml_file::{products_weight_read, qtensor_read};
+    let dims = vec![3usize, 512];
+    for (dtype, size) in [(GgmlDType::Pq2_0, 34usize), (GgmlDType::Q2_0, 18)] {
+        let mut r = XorShift(0x0bad_cafe);
+        let mut file = Vec::new();
+        let mut scale = 0;
+        for block in 0..3 * 512 / dtype.block_size() {
+            // A scale every 128 values: two blocks of Q2_0.
+            if dtype == GgmlDType::Pq2_0 || block % 2 == 0 {
+                scale = r.scale();
+            }
+            file.extend(scale.to_le_bytes());
+            file.extend((2..size).map(|_| {
+                let states = [0; 4].map(|_: u8| (r.next() % 3) as u8);
+                states[0] | states[1] << 2 | states[2] << 4 | states[3] << 6
+            }));
+        }
+        let read = |file: &[u8]| {
+            let (mut a, mut b) = (file, file);
+            let stored = qtensor_read(dtype, &mut a, dims.clone(), &Device::Cpu).unwrap();
+            let held = products_weight_read(dtype, &mut b, dims.clone(), &Device::Cpu).unwrap();
+            assert!(a.is_empty() && b.is_empty(), "{dtype:?}: read to its end");
+            let values = |q: &QTensor| {
+                let values = q.dequantize(&Device::Cpu).unwrap().flatten_all().unwrap();
+                values.to_vec1::<f32>().unwrap()
+            };
+            assert_eq!(values(&held), values(&stored), "{dtype:?}");
+            held
+        };
+        let held = read(&file);
+        assert_eq!(held.dtype(), GgmlDType::Ptq1_0);
+        assert_eq!(held.storage_size_in_bytes(), 3 * 512 / 128 * 28);
+
+        let mut fourth = file.clone();
+        fourth[size + 9] = 0b0111_0100;
+        assert_eq!(read(&fourth).dtype(), dtype);
+        if dtype == GgmlDType::Q2_0 {
+            let mut two_scales = file.clone();
+            two_scales[size] ^= 1;
+            assert_eq!(read(&two_scales).dtype(), dtype);
+        }
+        let mut short = &file[..file.len() - 1];
+        assert!(products_weight_read(dtype, &mut short, dims.clone(), &Device::Cpu).is_err());
+    }
 }
 
 /// A call of several rows is each row's own product, to the bit, however many

@@ -598,7 +598,9 @@ fn silu_q8_wanted(gate: &Tensor) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var("SWARMLLM_SILU_Q8").as_deref() != Ok("apart"));
     let width = gate.dims().last().copied().unwrap_or(0);
-    on && width > 0 && (1..=8).contains(&(gate.elem_count() / width))
+    on && width > 0
+        && (1..=8).contains(&(gate.elem_count() / width))
+        && !crate::inference::residual_norm::q8_rows::nobody_reads_them()
 }
 
 /// `SWARMLLM_SILU_ROWS=divided` launches the first `silu_mul_rows` kernel back, the one that
@@ -1909,6 +1911,16 @@ mod tests {
                 bits(&read),
                 bits(&own),
                 "{rows}x{cols}: the held rows changed the product"
+            );
+            // A forward whose weights turn their input first writes none, to the same values.
+            let unread = crate::inference::residual_norm::q8_rows::unread_while(true);
+            assert_eq!(bits(&silu_mul(&gate, &up).unwrap()), bits(&out));
+            assert!(held().is_none(), "{rows}x{cols}: rows nobody reads");
+            drop(unread);
+            silu_mul(&gate, &up).unwrap();
+            assert!(
+                held().is_some(),
+                "{rows}x{cols}: the next forward's are read"
             );
         }
         crate::inference::residual_norm::q8_rows::forget();

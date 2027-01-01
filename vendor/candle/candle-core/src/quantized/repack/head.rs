@@ -773,8 +773,8 @@ impl QuantizedType for HeadInTwo {
         self.storage_size_in_bytes()
     }
 
-    fn vec_dot_dtype(&self) -> GgmlDType {
-        GgmlDType::Q8K
+    fn input_blocks(&self) -> crate::quantized::InputBlocks {
+        crate::quantized::InputBlocks::of::<BlockQ8K>()
     }
 
     fn quantize_rows(&self, xs: &[f32], k: usize) -> Box<dyn QuantizedBlocks> {

@@ -1038,10 +1038,10 @@ impl CardTurn {
     }
 
     /// A launch over `rows` rows of the width, a block of threads a run of them.
-    fn grid(&self, rows: usize, threads: std::ops::RangeInclusive<usize>) -> cudarc::driver::LaunchConfig {
+    fn grid(&self, rows: usize) -> cudarc::driver::LaunchConfig {
         cudarc::driver::LaunchConfig {
             grid_dim: ((self.width / self.block) as u32, rows as u32, 1),
-            block_dim: ((self.block / 2).clamp(*threads.start(), *threads.end()) as u32, 1, 1),
+            block_dim: ((self.block / 2).clamp(1, 256) as u32, 1, 1),
             shared_mem_bytes: (self.block * std::mem::size_of::<f32>()) as u32,
         }
     }
@@ -1086,8 +1086,17 @@ impl CardTurn {
         builder.arg(&self.scaled);
         builder.arg(&planar);
         let [each, groups, repeats] = self.heads.map(|n| n as i32);
-        barg!(builder, self.width as i32, self.block as i32, each, groups, repeats);
-        unsafe { builder.launch(self.grid(rows, WARP_SIZE..=256)) }.w()?;
+        // A block of threads makes a part of a run: small ones where the card has more blocks
+        // than these, larger ones where they would wait for each other.
+        let most = if rows * self.width <= 32 << 10 { 256 } else { 512 };
+        let part = self.block.min(most);
+        barg!(builder, self.width as i32, self.block as i32, part as i32, each, groups, repeats);
+        let cfg = cudarc::driver::LaunchConfig {
+            grid_dim: ((self.width / part) as u32, rows as u32, 1),
+            block_dim: (part.min(256) as u32, 1, 1),
+            shared_mem_bytes: (part * std::mem::size_of::<f32>()) as u32,
+        };
+        unsafe { builder.launch(cfg) }.w()?;
 
         let func = self.dev.get_or_load_func(
             &format!("swarm_ptq1_0_rows{rows}"),
@@ -1122,7 +1131,7 @@ impl CardTurn {
             let rows = (rows - first).min(ROWS_A_LAUNCH);
             let span = first * self.width..(first + rows) * self.width;
             let (x, y) = (xs.slice(span.clone()), dst.slice(span));
-            let cfg = self.grid(rows, 1..=256);
+            let cfg = self.grid(rows);
             let mut builder = func.builder();
             builder.arg(&x);
             builder.arg(&self.scaled);

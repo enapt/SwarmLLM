@@ -3366,12 +3366,12 @@ mod version_compat_tests {
         assert!(!old.features_more.supports(features::More::READS_PACKED));
         assert_eq!(
             features::lacking(features::ALL & !features::RELAY, old.features_more),
-            vec!["RELAY", "READS_PACKED"]
+            vec!["RELAY", "READS_PACKED", "TURNED_WEIGHTS"]
         );
 
         v.as_object_mut()
             .unwrap()
-            .insert("features_more".into(), serde_json::json!(1u64 | (1 << 40)));
+            .insert("features_more".into(), serde_json::json!(0b11u64 | (1 << 40)));
         let newer: NodeCapability = serde_json::from_value(v).unwrap();
         assert!(newer.features_more.supports(features::More::READS_PACKED));
         assert!(features::lacking(features::ALL, newer.features_more).is_empty());

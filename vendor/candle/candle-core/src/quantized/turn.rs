@@ -227,8 +227,8 @@ impl Turn {
 }
 
 /// The Walsh-Hadamard transform of `xs` (a power of two of them) in place, in
-/// Sylvester's order, not normalized. The same sums in the same order as the card's
-/// (`candle-kernels/src/turn.cuh`), so both give the same bits.
+/// Sylvester's order, not normalized. The card's (`candle-kernels/src/turn.cuh`) takes
+/// its stages in another order, so the two may differ in the last place.
 fn hadamard(xs: &mut [f32]) {
     let n = xs.len();
     // The three stages inside eight values, which a loop over pairs does not vectorize.

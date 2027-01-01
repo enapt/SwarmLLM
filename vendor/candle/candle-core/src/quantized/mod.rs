@@ -662,15 +662,15 @@ pub trait QuantizedType: Send + Sync {
     #[allow(clippy::wrong_self_convention)]
     fn from_float_imatrix(&mut self, xs: &[f32], imatrix_weights: &[f32], n_per_row: usize);
     fn size(&self) -> usize;
-    /// SwarmLLM patch: the block type an activation is quantized to before a
+    /// SwarmLLM patch: the blocks an activation is quantized to before a
     /// product with this weight (`GgmlType::VecDotType`).
-    fn vec_dot_dtype(&self) -> GgmlDType;
+    fn input_blocks(&self) -> InputBlocks;
     /// SwarmLLM patch: activation rows (`xs`, rows of `k`) quantized for this
     /// weight type, as `k_quants::matmul` quantizes its input.
     fn quantize_rows(&self, xs: &[f32], k: usize) -> Box<dyn QuantizedBlocks>;
     /// SwarmLLM patch: weight rows `first..` against activation rows
     /// `lhs_rows` of `lhs` (from `quantize_rows` of a weight with the same
-    /// `vec_dot_dtype`), column-major: weight row `first + j` times activation
+    /// `input_blocks`), column-major: weight row `first + j` times activation
     /// row `lhs_rows.start + r` lands at `dst[j * lhs_rows.len() + r]`.
     fn matmul_rows(
         &self,
@@ -735,6 +735,24 @@ pub trait QuantizedType: Send + Sync {
     }
 }
 
+/// SwarmLLM patch: what a weight reads its input as. Rows made for one weight serve every other
+/// that says the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputBlocks {
+    blocks: std::any::TypeId,
+    /// The values a block holds.
+    values: usize,
+}
+
+impl InputBlocks {
+    pub fn of<B: GgmlType + 'static>() -> Self {
+        Self {
+            blocks: std::any::TypeId::of::<B>(),
+            values: B::BLCK_SIZE,
+        }
+    }
+}
+
 /// SwarmLLM patch: a type-erased buffer of quantized activation rows (a
 /// `Vec<GgmlType::VecDotType>`), able to copy out some of its rows.
 pub trait QuantizedBlocks: std::any::Any + Send + Sync {
@@ -776,8 +794,8 @@ macro_rules! quantized_type_over_blocks {
             k_quants::matmul(mkn, lhs, &self[..], dst)
         }
 
-        fn vec_dot_dtype(&self) -> GgmlDType {
-            T::VecDotType::DTYPE
+        fn input_blocks(&self) -> InputBlocks {
+            InputBlocks::of::<T::VecDotType>()
         }
 
         // The quantization of `k_quants::matmul`, kept apart so that one quantized
@@ -933,10 +951,10 @@ quantized_type_over_blocks!(HostBlocks, true);
 
 /// SwarmLLM patch: activation rows, quantized ONCE for a weight type
 /// (`QTensor::quantize_rows`) and usable against any processor weight with
-/// the same `vec_dot_dtype` — gate and up of every expert, usually.
+/// the same `input_blocks` — gate and up of every expert, usually.
 pub struct QuantizedRows {
     blocks: Box<dyn QuantizedBlocks>,
-    vec_dot_dtype: GgmlDType,
+    made: InputBlocks,
     k: usize,
     rows: usize,
     /// Turned for the weight they were made for, where it is stored turned.
@@ -948,7 +966,7 @@ impl QuantizedRows {
     pub fn fits(&self, weight: &QTensor) -> bool {
         match (&weight.storage, weight.shape.dims2()) {
             (QStorage::Cpu(w), Ok((_, k))) => {
-                w.vec_dot_dtype() == self.vec_dot_dtype
+                w.input_blocks() == self.made
                     && k == self.k
                     && turned_alike(&self.turn, &weight.turn)
             }
@@ -967,10 +985,10 @@ impl QuantizedRows {
         if rows.is_empty() || rows.iter().any(|&r| r >= self.rows) {
             crate::bail!("gather: rows {rows:?} of {}", self.rows)
         }
-        let row_blocks = self.k.div_ceil(self.vec_dot_dtype.block_size());
+        let row_blocks = self.k.div_ceil(self.made.values);
         Ok(Self {
             blocks: self.blocks.gather(row_blocks, rows),
-            vec_dot_dtype: self.vec_dot_dtype,
+            made: self.made,
             k: self.k,
             rows: rows.len(),
             turn: self.turn.clone(),
@@ -1003,7 +1021,7 @@ impl QTensor {
         let xs = turned.as_deref().unwrap_or(xs);
         Ok(QuantizedRows {
             blocks: w.quantize_rows(xs, k),
-            vec_dot_dtype: w.vec_dot_dtype(),
+            made: w.input_blocks(),
             k,
             rows: xs.len() / k,
             turn: self.turn.clone(),
@@ -1056,7 +1074,7 @@ pub fn matmul_many(jobs: Vec<MatMulJob<'_>>) -> Result<()> {
                 dst.len(),
                 lhs.rows,
                 lhs.k,
-                lhs.vec_dot_dtype
+                lhs.made
             )
         }
         for (chunk, out) in dst.chunks_mut(MATMUL_COLS_PER_TASK * rows).enumerate() {

@@ -109,6 +109,16 @@ impl QMatMul {
         marked
     }
 
+    /// Whether the weight is stored turned (`candle_core::quantized::turn`).
+    fn is_stored_turned(&self) -> bool {
+        use candle_core::quantized::QMatMul as Q;
+        let weight = match &self.inner {
+            QMatMulInner::Standard(m) => m,
+            QMatMulInner::FusedSlice { fused, .. } => fused,
+        };
+        matches!(weight, Q::QTensor(q) if q.turn().is_some())
+    }
+
     /// Bytes this projection's weight takes where it is held: of a weight it
     /// shares with others, its own rows'.
     pub(crate) fn weight_bytes(&self) -> u64 {
@@ -4747,16 +4757,25 @@ impl LayerVariant {
     /// of each processor layer. The loader gives a layer's projections all at
     /// once, so the first stands for the rest.
     pub(crate) fn reads_its_prompt_on_a_card(&self) -> bool {
-        let first = match self {
+        match self.ffn() {
+            FfnVariant::MoE(m) => m.prompt_card.is_some(),
+            FfnVariant::Dense(_) => self.first_projection().prompt_card.is_some(),
+        }
+    }
+
+    /// Are this layer's weights stored turned (`candle_core::quantized::turn`)? A file
+    /// turns all of them or none, so the first stands for the rest.
+    pub(crate) fn multiplies_turned_weights(&self) -> bool {
+        self.first_projection().is_stored_turned()
+    }
+
+    fn first_projection(&self) -> &QMatMul {
+        match self {
             LayerVariant::Dense(w) => &w.attention_wq,
             LayerVariant::DeepSeek { attention, .. } => &attention.q_a,
             LayerVariant::Qwen35Attn { weights, .. } => &weights.wq_gate,
             LayerVariant::Qwen35Ssm { weights, .. } => &weights.wqkv,
             LayerVariant::Inkling2(run) => &run.weights.q,
-        };
-        match self.ffn() {
-            FfnVariant::MoE(m) => m.prompt_card.is_some(),
-            FfnVariant::Dense(_) => first.prompt_card.is_some(),
         }
     }
 

@@ -326,7 +326,8 @@ fn qtensor_read_untold<R: std::io::Read>(
 
 /// SwarmLLM patch: [`qtensor_read`] for a weight that products multiply by: on the
 /// processor read straight into the layout they read (`repack::read_for_products`),
-/// where this process repacks it. Everywhere else [`qtensor_read`].
+/// where this process repacks it. Two bits a value that hold three states are made PTQ1_0
+/// on every device (`grid_quants::in_three_states`). Everywhere else [`qtensor_read`].
 pub fn products_weight_read<R: std::io::Read>(
     ggml_dtype: GgmlDType,
     reader: &mut R,
@@ -339,7 +340,43 @@ pub fn products_weight_read<R: std::io::Read>(
             return super::QTensor::new(read?, dims);
         }
     }
+    if let Some(size) = grid_quants::three_states_from(ggml_dtype) {
+        if dims.last().is_some_and(|k| k.is_multiple_of(grid_quants::QK_TERNARY)) {
+            return read_in_three_states(ggml_dtype, size, reader, dims, device);
+        }
+    }
     qtensor_read_untold(ggml_dtype, reader, dims, device)
+}
+
+/// A weight of two bits a value, `size` bytes every 128 of them, as PTQ1_0 where it can be
+/// ([`grid_quants::in_three_states`]) and as it is stored where it cannot.
+fn read_in_three_states<R: std::io::Read>(
+    ggml_dtype: GgmlDType,
+    size: usize,
+    reader: &mut R,
+    dims: Vec<usize>,
+    device: &Device,
+) -> Result<super::QTensor> {
+    let bytes = dims.iter().product::<usize>() / grid_quants::QK_TERNARY * size;
+    let mut raw = Vec::new();
+    // The count is a file's word (its tensor's shape).
+    if raw.try_reserve_exact(bytes).is_err() {
+        crate::bail!("a tensor of {bytes} bytes is more than this computer can hold")
+    }
+    std::io::Read::read_to_end(&mut std::io::Read::take(reader, bytes as u64), &mut raw)?;
+    if raw.len() != bytes {
+        crate::bail!("{} of a tensor's {bytes} bytes", raw.len())
+    }
+    let Some(blocks) = grid_quants::in_three_states(ggml_dtype, &raw) else {
+        return qtensor_from_ggml(ggml_dtype, &raw, dims, device);
+    };
+    drop(raw);
+    let data = match device {
+        Device::Cpu => QStorage::Cpu(Box::new(blocks)),
+        Device::Metal(metal) => super::metal::load_quantized(metal, &blocks)?,
+        Device::Cuda(cuda) => super::cuda::load_quantized(cuda, &blocks)?,
+    };
+    super::QTensor::new(data, dims)
 }
 
 /// SwarmLLM patch (#800 (d)): [`products_weight_read`] for an output head: a Q6_K one on the processor is

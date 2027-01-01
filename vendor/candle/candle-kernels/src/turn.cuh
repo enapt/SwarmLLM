@@ -65,24 +65,83 @@ struct swarm_planar_scale {
     short sum;
 };
 
+// The transform's passes of 2^LOG values, `half` apart, by every thread of the block: a
+// group of stages in registers, so 512 values take three waits for the others and not nine.
+template <int LOG>
+static __device__ __forceinline__ void hadamard_pass(float * v, const int block, const int half) {
+    constexpr int N = 1 << LOG;
+    for (int group = threadIdx.x; group < block/N; group += blockDim.x) {
+        const int base = (group / half)*half*N + group % half;
+        float r[N];
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            r[i] = v[base + i*half];
+        }
+#pragma unroll
+        for (int s = 1; s < N; s *= 2) {
+#pragma unroll
+            for (int i = 0; i < N; ++i) {
+                if (!(i & s)) {
+                    const float a = r[i];
+                    const float b = r[i + s];
+                    r[i]     = a + b;
+                    r[i + s] = a - b;
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < N; ++i) {
+            v[base + i*half] = r[i];
+        }
+    }
+}
+
+// Each run of `block` columns is done by block/part blocks of threads. Every one of them
+// reads the whole run and folds it onto its own `part` outputs — the transform's stages
+// from `part` up, for those outputs alone: a sum of block/part values — and then does the
+// stages below on them. One block a run was the limit: 4,096 columns took 22 us, by parts
+// of 256 they take 7 (RTX 3070 Laptop, one launch timed; 1,024 columns 6.5 and 4.4).
+// The other order of the stages rounds a sum otherwise, in its last place.
 extern "C" __global__ void swarm_turn_planar(
     const float * __restrict__ x, const float * __restrict__ scaled, char * __restrict__ y,
-    const int width, const int block, const int each, const int groups, const int repeats) {
+    const int width, const int block, const int part, const int each, const int groups, const int repeats) {
     extern __shared__ float swarm_turn_smem[];
     float * v = swarm_turn_smem;
 
-    const int first = blockIdx.x*block;
+    const int first = blockIdx.x*part;
+    const int mine = first % block / part;
+    const int begin = first - mine*part;
     const int plane = width/8; // K runs of 16 bytes
     x += (int64_t) blockIdx.y*width;
     y += (int64_t) blockIdx.y*(9*plane);
 
-    for (int i = threadIdx.x; i < block; i += blockDim.x) {
-        v[i] = __fmul_rn(x[turned_from(first + i, each, groups, repeats)], scaled[first + i]);
+    for (int i = threadIdx.x; i < part; i += blockDim.x) {
+        float sum = 0.0f;
+        for (int s = 0; s < block/part; ++s) {
+            const int at = begin + s*part + i;
+            const float a = __fmul_rn(x[turned_from(at, each, groups, repeats)], scaled[at]);
+            sum += __popc(s & mine) & 1 ? -a : a;
+        }
+        v[i] = sum;
     }
-    hadamard(v, block);
+    for (int half = 1; half < part;) {
+        __syncthreads();
+        const int left = part/half;
+        if (left >= 8) {
+            hadamard_pass<3>(v, part, half);
+            half *= 8;
+        } else if (left >= 4) {
+            hadamard_pass<2>(v, part, half);
+            half *= 4;
+        } else {
+            hadamard_pass<1>(v, part, half);
+            half *= 2;
+        }
+    }
+    __syncthreads();
     // A warp a run of 32 values, as `quantize_q8_1`.
     const int lane = threadIdx.x % WARP_SIZE;
-    for (int run = threadIdx.x / WARP_SIZE; run < block/32; run += blockDim.x / WARP_SIZE) {
+    for (int run = threadIdx.x / WARP_SIZE; run < part/32; run += blockDim.x / WARP_SIZE) {
         const float xi = v[32*run + lane];
         const float amax = warp_reduce_max(fabsf(xi));
         const float d = amax / 127;

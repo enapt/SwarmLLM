@@ -315,7 +315,7 @@ fn q8_rows_wanted(a: &Tensor) -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let on = *ON.get_or_init(|| std::env::var("SWARMLLM_NORM_Q8").as_deref() != Ok("apart"));
     let ncols = a.dims().last().copied().unwrap_or(0);
-    on && ncols > 0 && (1..=8).contains(&(a.elem_count() / ncols))
+    on && ncols > 0 && (1..=8).contains(&(a.elem_count() / ncols)) && !q8_rows::nobody_reads_them()
 }
 
 /// `norm` of a residual that is already one tensor — on a card, where
@@ -389,6 +389,32 @@ pub(crate) mod q8_rows {
     std::thread_local! {
         static HELD: std::cell::RefCell<Option<(Tensor, candle_core::quantized::cuda::Q8Rows)>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    std::thread_local! {
+        static UNREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// For as long as the value returned lives, and `unread`, no kernel on this thread
+    /// writes these rows: the forward under way multiplies weights stored turned
+    /// (`candle_core::quantized::turn`), whose input is turned first and made eight-bit
+    /// then. Written all the same they were 1.5 of the 25.7 ms a step of Ternary Bonsai
+    /// 2.5 27B takes (RTX 3070 Laptop, nsys, 2027-01-02).
+    pub(crate) fn unread_while(unread: bool) -> Unread {
+        Unread(UNREAD.replace(unread))
+    }
+
+    pub(crate) struct Unread(bool);
+
+    impl Drop for Unread {
+        fn drop(&mut self) {
+            UNREAD.set(self.0);
+        }
+    }
+
+    #[cfg(feature = "candle-cuda")]
+    pub(crate) fn nobody_reads_them() -> bool {
+        UNREAD.get()
     }
 
     #[cfg(feature = "candle-cuda")]
@@ -1076,6 +1102,17 @@ mod tests {
                 Q8Rows::quantize(&normed).unwrap().to_host(card).unwrap(),
                 "{shape:?}: the ready norm's rows"
             );
+
+            // A forward whose weights turn their input first writes none, to the same values.
+            {
+                let _unread = q8_rows::unread_while(true);
+                let (_, plain) = add_rms_norm(&a, &b, &n).unwrap();
+                assert!(held().is_none(), "{shape:?}: rows nobody reads");
+                assert_eq!(bits(&plain), bits(&add_rms_norm(&a, &b, &n).unwrap().1));
+                let (_, plain) = Residual::Ready(x).add_norm(&n).unwrap();
+                assert!(held().is_none(), "{shape:?}: rows nobody reads");
+                assert_eq!(bits(&plain), bits(&normed));
+            }
 
             // Rows of another tensor, held for this one: the product follows them.
             let (_, normed) = add_rms_norm(&a, &b, &n).unwrap();

@@ -4023,8 +4023,8 @@ impl<K: Kind> QuantizedType for Repacked<K> {
         self.storage_size_in_bytes()
     }
 
-    fn vec_dot_dtype(&self) -> GgmlDType {
-        K::Act::DTYPE
+    fn input_blocks(&self) -> super::InputBlocks {
+        super::InputBlocks::of::<K::Act>()
     }
 
     fn quantize_rows(&self, xs: &[f32], k: usize) -> Box<dyn QuantizedBlocks> {

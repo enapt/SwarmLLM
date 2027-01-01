@@ -11666,7 +11666,7 @@ group (`turn::Heads`), inside the turn.
 | PTQ1_0 | 143 | 128 in 28 bytes, five values a byte | 1.75 | 5.99 GB |
 
 A byte of PTQ1_0 is a fraction of 256 in base 3: times 3, what carries out on top is the next value. So a search or `get-model` without a
-named file takes the SMALLEST of these, the one place where that is not the worst (`huggingface::ternary_pick`), with the guess head inside where the
+named file takes the SMALLEST of these, the one place where that is not the worst (`huggingface::makers_pick`), with the guess head inside where the
 repository has it so (`-mtp`).
 
 **PTQ1_0 has a product of its own on a card** (`candle-kernels/src/turn.cuh`, for 1 to 8 rows; prior art: PrismML's `mmvq-ptq1_0.cuh`, read,
@@ -11680,8 +11680,9 @@ weight of 19.5 MB (17,408 by 5,120; RTX 3070 Laptop, microseconds, the best of 1
 | its own product | 61.7 | 75.8 | 98.8 | 127 | 244 |
 | the product every format shares | 71.4 | 167.9 | | 297.5 | |
 
-The turn itself is 7-9 us for a width of 5,120 and up to eight rows, once for a group of products that share an input. So a guess checked
-beside the word costs a quarter of a step, where it cost 2.3 steps. Two rows an item held at every count of columns (one: 65.3 us, four:
+The turn itself was 7-9 us for a width of 5,120 and up to eight rows, once for a group of products that share an input; since 2027-01-02 it is
+folded (radix 4 and 8 stages in a block's registers, `turn.cuh`) and takes 4.4-7. Its stages then run in another order than the processor's, so the
+two differ in the last place. So a guess checked beside the word costs a quarter of a step, where it cost 2.3 steps. Two rows an item held at every count of columns (one: 65.3 us, four:
 72.4); how many rows a block of threads answers is `ptq_rows_a_block`. Off: `SWARMLLM_PTQ_PLANAR=0`. Its bench:
 `n0102/rows/tern.cu` beside the release rigs. ⚠ A scale's place is its run's place in the 128 values, never in the CUDA block: a file whose
 runs are 64 long would have had two blocks write the same slot and two slots left as they were (found by review, before any release;
@@ -15768,3 +15769,15 @@ word the one without a helper; beside the card the story parted once from it, at
 **A change must keep**: `guess_tensor` and `step_rows`/`spelled_chain` as the only ways in and out of `draft.rs`; what is begun following each row's PARENT
 in a tree, over a rebase (`FlowGrowth::begun_before`) and into the next call (`Spelling::remember`); a word nobody gives to scored unlikely, never
 `-inf` (a row with nothing finite reads as failed); the end of a reply mapped to the end of a reply; the family's own drafter first.
+
+**All three packings are read as PTQ1_0** (2027-01-02, `grid_quants::in_three_states`, asked by `ggml_file::products_weight_read` on every device).
+Q2_0 and PQ2_0 have room for a fourth value a weight and the makers' files never use it, nor two scales where PTQ1_0 has one: checked over
+every block of the 9B's PQ2_0 file with its guess head and of the 2B's two (`n0102/score`). Read into PTQ1_0 they are the same weights to
+the bit, 18 to 22% smaller, and they meet the one product with kernels of its own. A tensor that does use the fourth value, or whose
+neighbouring runs differ in scale, stays as it is. Off: `SWARMLLM_THREE_STATES=file`.
+
+**On the processor the input is laid in the weights' order** (`grid_quants::BlockQ8Digits`, `digit_rows`). A byte of PTQ1_0 gives its five values one
+after another by multiplying by 3, so unpacking gives the first value of 32 bytes, then the second of each: the kernel that put them back in
+the weights' order spent more on that than on the product. The input is laid out once in the order the unpacking gives
+(2.6 us for a row of 4,096), and the weights are never put back. Nanoseconds a block of 128 weights, one thread, AVX2 (a Ryzen 7 5800H, 4,096
+columns, before and after): one row 7.7 and 4.8, two 12.6 and 6.0, four 22 and 9.5. At 28 bytes a block that is 3.6 and 5.8 GB/s a thread.

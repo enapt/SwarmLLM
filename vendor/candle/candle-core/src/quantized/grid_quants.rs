@@ -1097,7 +1097,7 @@ low_bit_formats! {
 }
 
 /// A block of small whole values, -1 to 2, under one scale, multiplied with Q8_0
-/// rows: Q2_0, PQ2_0 and PTQ1_0. Each is only the way its values are taken apart,
+/// rows: Q2_0 and PQ2_0. Each is only the way its values are taken apart,
 /// once for all the rows of a call.
 trait Small: GgmlType<VecDotType = BlockQ8_0> {
     /// Its activation blocks: runs of 32 values.
@@ -1261,110 +1261,10 @@ impl BlockQ2_0 {
 impl BlockPq2_0 {
     const HOLDS: usize = QK_TERNARY;
 }
-impl BlockPtq1_0 {
-    const HOLDS: usize = QK_TERNARY;
-}
 two_bit_block!(BlockQ2_0, Q2_0);
 two_bit_block!(BlockPq2_0, Pq2_0);
 
 const POWERS_OF_3: [u8; 5] = [1, 3, 9, 27, 81];
-
-impl Small for BlockPtq1_0 {
-    fn scale(&self) -> f32 {
-        self.d.to_f32()
-    }
-
-    #[inline(always)]
-    fn value(&self, i: usize) -> i8 {
-        let (byte, n) = match i {
-            0..80 => (self.qs[i % 16], i / 16),
-            80..120 => (self.qs[16 + i % 8], (i - 80) / 8),
-            _ => (self.qh[i % 2], (i - 120) / 2),
-        };
-        ((u16::from(byte.wrapping_mul(POWERS_OF_3[n])) * 3) >> 8) as i8 - 1
-    }
-
-    /// All 128 at once. The bytes times 3 four times over, each byte 128 further on
-    /// (which times 3 is 128 further on again, modulo 256): a value is then two
-    /// signed comparisons, past 85 and past 170.
-    #[cfg(target_feature = "avx2")]
-    #[inline(always)]
-    unsafe fn taken(&self) -> [[std::arch::x86_64::__m256i; 2]; 4] {
-        use std::arch::x86_64::*;
-        let times_3 = |v: __m256i| _mm256_add_epi8(v, _mm256_add_epi8(v, v));
-        let first = _mm_loadu_si128(self.qs.as_ptr().cast());
-        let rest = _mm_loadl_epi64(self.qs.as_ptr().add(16).cast());
-        let rest = _mm_insert_epi16::<4>(rest, i32::from(u16::from_le_bytes(self.qh)));
-        let v0 = _mm256_xor_si256(_mm256_set_m128i(rest, first), _mm256_set1_epi8(-128));
-        let v1 = times_3(v0);
-        let v2 = times_3(v1);
-        let v3 = times_3(v2);
-        let v4 = times_3(v3);
-        // Into the values' order: a low half is sixteen of them, a high one eight and two.
-        let tails = _mm256_unpacklo_epi32(_mm256_unpackhi_epi16(v0, v1), _mm256_unpackhi_epi16(v2, v3));
-        let runs = [
-            _mm256_permute2x128_si256::<0x20>(v0, v1),
-            _mm256_permute2x128_si256::<0x20>(v2, v3),
-            _mm256_blend_epi32::<0xF0>(v4, _mm256_unpacklo_epi64(v0, v1)),
-            _mm256_permute2x128_si256::<0x31>(_mm256_unpacklo_epi64(v2, v3), _mm256_unpacklo_epi64(v4, tails)),
-        ];
-        let (least, most) = (_mm256_set1_epi8(-42), _mm256_set1_epi8(42));
-        let ones = _mm256_set1_epi8(1);
-        runs.map(|v| [_mm256_sub_epi8(_mm256_cmpgt_epi8(least, v), _mm256_cmpgt_epi8(v, most)), ones])
-    }
-
-    #[cfg(target_feature = "neon")]
-    #[inline(always)]
-    unsafe fn taken(&self) -> [std::arch::aarch64::int8x16x2_t; 4] {
-        use std::arch::aarch64::*;
-        let first = vld1q_u8(self.qs.as_ptr());
-        let (qs, [h0, h1]) = (self.qs.as_ptr().add(16), self.qh);
-        let rest = vcombine_u8(vld1_u8(qs), vcreate_u8(u64::from(u16::from_le_bytes([h0, h1]))));
-        let value = |v: uint8x16_t| {
-            let (none, two) = (vcleq_u8(v, vdupq_n_u8(85)), vcgtq_u8(v, vdupq_n_u8(170)));
-            vsubq_s8(vreinterpretq_s8_u8(none), vreinterpretq_s8_u8(two))
-        };
-        let a = POWERS_OF_3.map(|p| value(vmulq_u8(first, vdupq_n_u8(p))));
-        let b = POWERS_OF_3.map(|p| value(vmulq_u8(rest, vdupq_n_u8(p))));
-        let eights = |x: int8x16_t, y: int8x16_t| {
-            vreinterpretq_s8_s64(vzip1q_s64(vreinterpretq_s64_s8(x), vreinterpretq_s64_s8(y)))
-        };
-        // Bytes 8 and 9 of the first four: the last eight values.
-        let pairs = |x: int8x16_t, y: int8x16_t| vzip2q_s16(vreinterpretq_s16_s8(x), vreinterpretq_s16_s8(y));
-        let tails = vzip1q_s32(
-            vreinterpretq_s32_s16(pairs(b[0], b[1])),
-            vreinterpretq_s32_s16(pairs(b[2], b[3])),
-        );
-        [
-            int8x16x2_t(a[0], a[1]),
-            int8x16x2_t(a[2], a[3]),
-            int8x16x2_t(a[4], eights(b[0], b[1])),
-            int8x16x2_t(eights(b[2], b[3]), eights(b[4], vreinterpretq_s8_s32(tails))),
-        ]
-    }
-}
-
-small_block!(BlockPtq1_0, GgmlDType::Ptq1_0, |xs: &[f32], id: f32, y: &mut BlockPtq1_0| {
-    // The first value in the highest place, and a fraction of 256 that rounds up
-    // (llama.cpp `quantize_row_tq1_0_ref`): a byte of four values is five with none.
-    let pack = |at: usize, step: usize, count: usize| {
-        let mut q = 0u16;
-        for n in 0..5 {
-            let value = if n < count { ((xs[at + n * step] * id).round() as i32 + 1).clamp(0, 2) } else { 0 };
-            q = 3 * q + value as u16;
-        }
-        ((u32::from(q) * 256).div_ceil(243)) as u8
-    };
-    for m in 0..16 {
-        y.qs[m] = pack(m, 16, 5);
-    }
-    for m in 0..8 {
-        y.qs[16 + m] = pack(80 + m, 8, 5);
-    }
-    for m in 0..2 {
-        y.qh[m] = pack(120 + m, 2, 4);
-    }
-});
 
 /// One column of a [`Small`] type against `rows` rows, each block's values taken
 /// apart once for up to four of them.
@@ -1439,4 +1339,352 @@ unsafe fn small_some<B: Small, const R: usize>(xs: &[B], ys: &[BlockQ8_0], kb: u
     for (out, accum) in out.iter_mut().zip(accum) {
         *out = vaddvq_f32(accum);
     }
+}
+
+/// The digits of base 3 a byte of PTQ1_0 holds.
+const DIGITS: usize = 5;
+
+/// Where value `i` of a PTQ1_0 block is read: which digit, of which byte of a register whose
+/// halves hold the block's bytes 0-15 and 12-27 (`digit_registers`).
+const fn digit_of(i: usize) -> (usize, usize) {
+    match i {
+        0..80 => (i / 16, i % 16),
+        80..120 => ((i - 80) / 8, 20 + i % 8),
+        _ => ((i - 120) / 2, 28 + i % 2),
+    }
+}
+
+/// 128 activations at eight bits under one scale, laid where a PTQ1_0 block's digits come out.
+///
+/// The bytes of a PTQ1_0 block are multiplied by 3 four times over and every byte gives a value
+/// each time, so its values come out byte by byte and not in their order. Putting them in order
+/// took a third of the product's time, for every block of every row of the weight; the activations
+/// are put in THEIR order once. And a row past the first costs five multiplications and as many
+/// additions, its bytes read where they lie.
+///
+/// Prior art: llama.cpp's TQ1_0 (`ggml_vec_dot_tq1_0_q8_K`, AVX2) is a format whose values are
+/// stored so that they come out in the activations' order, and adds digits that are the weights
+/// plus one; PTQ1_0 is not, and its makers' kernels sort its bytes in every block (PrismML's
+/// llama.cpp, `ggml_vec_dot_ptq1_0_q8_0`). One scale every 128 values where Q8_0 has one every 32:
+/// the activations of these models are turned (`super::turn`), which leaves no outliers in them.
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C, align(32))]
+pub struct BlockQ8Digits {
+    qs: [[i8; 32]; DIGITS],
+    /// Less the sum of the values, in the pairs AVX2 adds up: the digits are the weights plus one.
+    less: [i16; 16],
+    d: f32,
+}
+
+impl GgmlType for BlockQ8Digits {
+    /// Never stored, so it has no number of its own: what its values are.
+    const DTYPE: GgmlDType = GgmlDType::Q8_0;
+    const BLCK_SIZE: usize = QK_TERNARY;
+    type VecDotType = Self;
+
+    fn to_float(xs: &[Self], ys: &mut [f32]) {
+        for (x, ys) in xs.iter().zip(ys.chunks_exact_mut(QK_TERNARY)) {
+            for (i, y) in ys.iter_mut().enumerate() {
+                let (digit, byte) = digit_of(i);
+                *y = f32::from(x.qs[digit][byte]) * x.d;
+            }
+        }
+    }
+
+    fn from_float(xs: &[f32], ys: &mut [Self]) {
+        debug_assert_eq!(xs.len(), ys.len() * QK_TERNARY);
+        for (xs, y) in xs.chunks_exact(QK_TERNARY).zip(ys) {
+            // Eight at a time, which the compiler makes one register of.
+            let mut most = [0f32; 8];
+            for xs in xs.chunks_exact(8) {
+                for (most, x) in most.iter_mut().zip(xs) {
+                    let x = x.abs();
+                    *most = if x > *most { x } else { *most };
+                }
+            }
+            y.d = most.into_iter().fold(0f32, f32::max) / 127.0;
+            let id = if y.d > 0.0 { 1.0 / y.d } else { 0.0 };
+            let mut q = [0i8; QK_TERNARY];
+            for (q, x) in q.iter_mut().zip(xs) {
+                *q = (x * id).round_ties_even() as i32 as i8;
+            }
+            for (digit, laid) in y.qs.iter_mut().enumerate() {
+                *laid = [0; 32];
+                laid[..16].copy_from_slice(&q[16 * digit..][..16]);
+                laid[20..28].copy_from_slice(&q[80 + 8 * digit..][..8]);
+                if digit < 4 {
+                    laid[28..30].copy_from_slice(&q[120 + 2 * digit..][..2]);
+                }
+            }
+            for (pair, less) in y.less.iter_mut().enumerate() {
+                let of = |laid: &[i8; 32]| i16::from(laid[2 * pair]) + i16::from(laid[2 * pair + 1]);
+                *less = -y.qs.iter().map(of).sum::<i16>();
+            }
+        }
+    }
+
+    fn vec_dot(n: usize, xs: &[Self], ys: &[Self]) -> f32 {
+        Self::vec_dot_unopt(n, xs, ys)
+    }
+
+    fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[Self]) -> f32 {
+        let block = |(x, y): (&Self, &Self)| {
+            let pairs = x.qs.as_flattened().iter().zip(y.qs.as_flattened());
+            let sum: i32 = pairs.map(|(&a, &b)| i32::from(a) * i32::from(b)).sum();
+            sum as f32 * x.d * y.d
+        };
+        xs.iter().zip(ys).take(n / QK_TERNARY).map(block).sum()
+    }
+}
+
+impl BlockPtq1_0 {
+    fn scale(&self) -> f32 {
+        self.d.to_f32()
+    }
+
+    /// Value `i`, in steps of the scale.
+    #[inline(always)]
+    fn value(&self, i: usize) -> i8 {
+        let (byte, n) = match i {
+            0..80 => (self.qs[i % 16], i / 16),
+            80..120 => (self.qs[16 + i % 8], (i - 80) / 8),
+            _ => (self.qh[i % 2], (i - 120) / 2),
+        };
+        ((u16::from(byte.wrapping_mul(POWERS_OF_3[n])) * 3) >> 8) as i8 - 1
+    }
+
+    /// The block whose value `i` is `digit(i)` less one. The first of a byte's digits is its
+    /// highest, and the byte a fraction of 256 that rounds up (llama.cpp
+    /// `quantize_row_tq1_0_ref`): one of four digits is one of five with none.
+    #[inline(always)]
+    fn of(d: f16, digits: &[u8; QK_TERNARY]) -> Self {
+        // Every digit's share, then `ceil(q * 256 / 243)`.
+        let whole = |q: u8| q + ((u16::from(q) * 13 + 242) / 243) as u8;
+        let share = [81u8, 27, 9, 3, 1];
+        let (mut first, mut second, mut last) = ([0u8; 16], [0u8; 8], [0u8; 2]);
+        for (n, share) in share.into_iter().enumerate() {
+            for (m, q) in first.iter_mut().enumerate() {
+                *q += digits[16 * n + m] * share;
+            }
+            for (m, q) in second.iter_mut().enumerate() {
+                *q += digits[80 + 8 * n + m] * share;
+            }
+            if n < 4 {
+                for (m, q) in last.iter_mut().enumerate() {
+                    *q += digits[120 + 2 * n + m] * share;
+                }
+            }
+        }
+        let mut out = Self { qs: [0; 24], qh: last.map(whole), d };
+        for (to, q) in out.qs.iter_mut().zip(first.iter().chain(&second)) {
+            *to = whole(*q);
+        }
+        out
+    }
+}
+
+impl GgmlType for BlockPtq1_0 {
+    const DTYPE: GgmlDType = GgmlDType::Ptq1_0;
+    const BLCK_SIZE: usize = QK_TERNARY;
+    type VecDotType = BlockQ8Digits;
+
+    fn to_float(xs: &[Self], ys: &mut [f32]) {
+        for (x, ys) in xs.iter().zip(ys.chunks_exact_mut(QK_TERNARY)) {
+            let d = x.scale();
+            for (i, y) in ys.iter_mut().enumerate() {
+                *y = f32::from(x.value(i)) * d;
+            }
+        }
+    }
+
+    fn from_float(xs: &[f32], ys: &mut [Self]) {
+        debug_assert_eq!(xs.len(), ys.len() * QK_TERNARY);
+        for (xs, y) in xs.chunks_exact(QK_TERNARY).zip(ys) {
+            let d = xs.iter().fold(0f32, |most, x| most.max(x.abs()));
+            let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let digits = std::array::from_fn(|i| ((xs[i] * id).round() as i32 + 1).clamp(0, 2) as u8);
+            *y = Self::of(f16::from_f32(d), &digits);
+        }
+    }
+
+    fn vec_dot(n: usize, xs: &[Self], ys: &[BlockQ8Digits]) -> f32 {
+        let mut out = [0f32];
+        Self::vec_dot_rows(n, xs, ys, 1, &mut out);
+        out[0]
+    }
+
+    fn vec_dot_rows(n: usize, xs: &[Self], ys: &[BlockQ8Digits], rows: usize, out: &mut [f32]) {
+        debug_assert!(n.is_multiple_of(QK_TERNARY), "{n} is not whole blocks");
+        let nb = n / QK_TERNARY;
+        // The kernels below read that many blocks of the column and of every row.
+        assert!(xs.len() >= nb && ys.len() >= rows * nb && out.len() >= rows);
+        let (xs, mut at) = (&xs[..nb], 0);
+        while at < rows {
+            let (ys, out) = (&ys[at * nb..], &mut out[at..rows]);
+            // SAFETY: as many blocks as they read (above), of a build for the instructions.
+            at += unsafe {
+                match rows - at {
+                    1 => digit_rows::<1>(xs, ys, out),
+                    2 => digit_rows::<2>(xs, ys, out),
+                    3 => digit_rows::<3>(xs, ys, out),
+                    _ => digit_rows::<4>(xs, ys, out),
+                }
+            };
+        }
+    }
+
+    fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[BlockQ8Digits]) -> f32 {
+        let block = |(x, y): (&Self, &BlockQ8Digits)| {
+            let product = |i: usize| {
+                let (digit, byte) = digit_of(i);
+                i32::from(x.value(i)) * i32::from(y.qs[digit][byte])
+            };
+            (0..QK_TERNARY).map(product).sum::<i32>() as f32 * (x.scale() * y.d)
+        };
+        xs.iter().zip(ys).take(n / QK_TERNARY).map(block).sum()
+    }
+}
+
+/// Three times each byte, modulo 256: what is left of a PTQ1_0 byte once its first digit is out.
+/// Written out, for the compiler makes a chain of these one multiplication by 3, 9, 27 and 81,
+/// which this processor has no instruction for at eight bits (15 instructions in place of 8).
+#[cfg(target_feature = "avx2")]
+#[inline(always)]
+unsafe fn thrice(v: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+    let out;
+    std::arch::asm!(
+        "vpaddb {out}, {v}, {v}",
+        "vpaddb {out}, {out}, {v}",
+        v = in(ymm_reg) v,
+        out = out(ymm_reg) out,
+        options(pure, nomem, nostack, preserves_flags),
+    );
+    out
+}
+
+/// One column against `R` rows of `xs.len()` blocks each, its digits taken out once for them
+/// all; answers `R`.
+#[cfg(target_feature = "avx2")]
+#[inline(always)]
+unsafe fn digit_rows<const R: usize>(xs: &[BlockPtq1_0], ys: &[BlockQ8Digits], out: &mut [f32]) -> usize {
+    use std::arch::x86_64::*;
+    // A byte's digit is 0 up to 85, 1 up to 170 and 2 past it: compared 128 further on, for the
+    // instructions compare signed bytes (three times 128 is 128 further on again).
+    let (none, two) = (_mm256_set1_epi8(-43), _mm256_set1_epi8(42));
+    let (zero, ones) = (_mm256_setzero_si256(), _mm256_set1_epi16(1));
+    let mut accum = [_mm256_setzero_ps(); R];
+    for (i, x) in xs.iter().enumerate() {
+        let bytes = (x as *const BlockPtq1_0).cast::<u8>();
+        let halves = (_mm_loadu_si128(bytes.cast()), _mm_loadu_si128(bytes.add(12).cast()));
+        let mut v = _mm256_xor_si256(_mm256_set_m128i(halves.1, halves.0), _mm256_set1_epi8(-128));
+        let mut sums = [zero; R];
+        for digit in 0..DIGITS {
+            if digit > 0 {
+                v = thrice(v);
+            }
+            let past_none = _mm256_cmpgt_epi8(v, none);
+            let digits = _mm256_sub_epi8(_mm256_sub_epi8(zero, past_none), _mm256_cmpgt_epi8(v, two));
+            for (r, sum) in sums.iter_mut().enumerate() {
+                let y = ys.get_unchecked(r * xs.len() + i).qs.as_ptr().add(digit);
+                // At most 2 * 2 * 127 a pair and a digit: 2,540 of the 32,767.
+                *sum = _mm256_add_epi16(*sum, _mm256_maddubs_epi16(digits, _mm256_load_si256(y.cast())));
+            }
+        }
+        let d = x.scale();
+        for (r, (sum, accum)) in sums.into_iter().zip(&mut accum).enumerate() {
+            let y = ys.get_unchecked(r * xs.len() + i);
+            let sum = _mm256_add_epi16(sum, _mm256_load_si256(y.less.as_ptr().cast()));
+            let sum = _mm256_cvtepi32_ps(_mm256_madd_epi16(sum, ones));
+            *accum = _mm256_fmadd_ps(_mm256_set1_ps(d * y.d), sum, *accum);
+        }
+    }
+    for (out, accum) in out.iter_mut().zip(accum) {
+        *out = super::avx::hsum_float_8(accum);
+    }
+    R
+}
+
+#[cfg(target_feature = "neon")]
+#[inline(always)]
+unsafe fn digit_rows<const R: usize>(xs: &[BlockPtq1_0], ys: &[BlockQ8Digits], out: &mut [f32]) -> usize {
+    use std::arch::aarch64::*;
+    let (none, two) = (vdupq_n_u8(85), vdupq_n_u8(170));
+    let mut accum = [vdupq_n_f32(0.0); R];
+    for (i, x) in xs.iter().enumerate() {
+        let bytes = (x as *const BlockPtq1_0).cast::<u8>();
+        let halves = [vld1q_u8(bytes), vld1q_u8(bytes.add(12))];
+        let mut sums = [vdupq_n_s32(0); R];
+        for (digit, power) in POWERS_OF_3.into_iter().enumerate() {
+            for (half, v) in halves.into_iter().enumerate() {
+                let v = vmulq_u8(v, vdupq_n_u8(power));
+                let (none, two) = (vcleq_u8(v, none), vcgtq_u8(v, two));
+                let values = vsubq_s8(vreinterpretq_s8_u8(none), vreinterpretq_s8_u8(two));
+                for (r, sum) in sums.iter_mut().enumerate() {
+                    let y = ys.get_unchecked(r * xs.len() + i).qs.as_ptr().add(digit);
+                    let y = vld1q_s8(y.cast::<i8>().add(16 * half));
+                    *sum = vaddq_s32(*sum, super::neon::vdotq_s32(values, y));
+                }
+            }
+        }
+        let d = x.scale();
+        for (r, (sum, accum)) in sums.into_iter().zip(&mut accum).enumerate() {
+            let y = ys.get_unchecked(r * xs.len() + i);
+            *accum = vmlaq_n_f32(*accum, vcvtq_f32_s32(sum), d * y.d);
+        }
+    }
+    for (out, accum) in out.iter_mut().zip(accum) {
+        *out = vaddvq_f32(accum);
+    }
+    R
+}
+
+/// A build without vectors: each row by itself.
+#[cfg(not(any(target_feature = "avx2", target_feature = "neon")))]
+unsafe fn digit_rows<const R: usize>(xs: &[BlockPtq1_0], ys: &[BlockQ8Digits], out: &mut [f32]) -> usize {
+    for (out, ys) in out.iter_mut().zip(ys.chunks(xs.len().max(1))).take(R) {
+        *out = BlockPtq1_0::vec_dot_unopt(xs.len() * QK_TERNARY, xs, ys);
+    }
+    R
+}
+
+/// Two bits a value as PTQ1_0, which is the same numbers in 18% to 22% fewer bytes and has the
+/// kernels (`digit_rows`, a card's `swarm_ptq1_0_rows*`): `None` for any other format, and for a
+/// weight that holds what PTQ1_0 cannot, a fourth state or two scales in 128 values.
+///
+/// The makers of the Ternary Bonsai models publish each in all three packings, and the one with a
+/// guess head inside in PQ2_0 alone. Off: `SWARMLLM_THREE_STATES=file`.
+pub(crate) fn in_three_states(dtype: GgmlDType, bytes: &[u8]) -> Option<Vec<BlockPtq1_0>> {
+    use rayon::prelude::*;
+    let size = three_states_from(dtype)?;
+    let block = |bytes: &[u8]| -> Option<BlockPtq1_0> {
+        let mut two_bits = [0u8; QK_TERNARY / 4];
+        if dtype == GgmlDType::Pq2_0 {
+            two_bits.copy_from_slice(&bytes[2..]);
+        } else {
+            let (one, other) = bytes.split_at(size / 2);
+            if one[..2] != other[..2] {
+                return None;
+            }
+            two_bits[..16].copy_from_slice(&one[2..]);
+            two_bits[16..].copy_from_slice(&other[2..]);
+        }
+        if two_bits.iter().fold(0, |fourth, q| fourth | (q & (q >> 1))) & 0x55 != 0 {
+            return None;
+        }
+        let digits = std::array::from_fn(|i| two_bits[i / 4] >> (2 * (i % 4)) & 3);
+        Some(BlockPtq1_0::of(f16::from_le_bytes([bytes[0], bytes[1]]), &digits))
+    };
+    bytes.par_chunks_exact(size).with_min_len(1 << 12).map(block).collect()
+}
+
+/// The bytes 128 values take in a format [`in_three_states`] reads, where it is not turned off.
+pub(crate) fn three_states_from(dtype: GgmlDType) -> Option<usize> {
+    static AS_THE_FILE: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("SWARMLLM_THREE_STATES").is_ok_and(|v| v == "file"));
+    let size = match dtype {
+        GgmlDType::Pq2_0 => std::mem::size_of::<BlockPq2_0>(),
+        GgmlDType::Q2_0 => 2 * std::mem::size_of::<BlockQ2_0>(),
+        _ => return None,
+    };
+    (!*AS_THE_FILE).then_some(size)
 }
