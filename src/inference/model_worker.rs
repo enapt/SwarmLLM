@@ -12501,7 +12501,9 @@ impl LocalSpec {
                             coupled_head,
                         )
                     } else {
-                        let worth = by_sureness.as_ref();
+                        // A probe is checked whatever the price says: its check is what times
+                        // anew a price one stalled check may have set for the whole reply.
+                        let worth = by_sureness.as_ref().filter(|_| !mtp_probe);
                         mtp.guesses(model, next_token, index_pos, gamma, coupled_head, worth)
                     }
                 });
@@ -24629,6 +24631,51 @@ mod local_speculation_tests {
         assert!(guesses(32, 1) > 3, "fixture: a long run to copy");
         assert_eq!(guesses(60, 2), 3, "positions 60 to 63");
         assert_eq!(guesses(63, 3), 0, "the last word alone");
+    }
+
+    /// **A probe of the head's guesses is checked whatever the price says** (2027-01-02): one
+    /// check that stalled priced a row at forty words, and a probe whose guesses were dropped by
+    /// that price timed nothing anew, so the head guessed no more in that reply.
+    #[test]
+    fn a_probe_of_the_heads_guesses_is_checked_whatever_the_price_says() {
+        use crate::inference::split::tests::guess_head_copy::{
+            first_segment_that_guesses, trunk_rows,
+        };
+        let mut model = first_segment_that_guesses(1000, 1 << 30);
+        let kv = crate::inference::split::KvCacheStore::new(std::time::Duration::from_secs(600));
+        let prompt = [1u32, 2, 3, 4];
+        let sampling = SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let mut guessed = |probe_after: u32| {
+            let mut head = MtpGuesses::for_split(&model, &kv, "reply").expect("a guess head");
+            head.take_the_prompt(&model, &prompt, &trunk_rows(4), 0)
+                .unwrap();
+            head.probing.probe_after = probe_after;
+            let mut spec = LocalSpec::new(Default::default(), &prompt, &model, true);
+            spec.mtp = Some(head);
+            spec.step_ms.record(10.0);
+            spec.check.record(2, 400.0);
+            let round = spec.open_round(&mut model, &kv, "reply", (4, 5), ItsCheck::Alone);
+            let made = spec.close_round(
+                &mut model,
+                &kv,
+                "reply",
+                4,
+                5,
+                &[5],
+                &sampling,
+                false,
+                None,
+                round,
+            );
+            let made = made.unwrap();
+            (made.draft.len(), made.mtp_probe)
+        };
+        assert_eq!(guessed(2), (0, false), "declined by its price");
+        let (checked, probe) = guessed(1);
+        assert!(probe && checked > 0, "{checked} guesses checked");
     }
 
     /// The logits after `prompt` then `reply`: read one token at a time

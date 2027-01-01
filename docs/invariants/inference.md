@@ -10405,6 +10405,10 @@ reply is written at. `Worth::another` asks that before the head makes one more g
 - **Words that wait to be read by the head are not charged to one guess**: a round that did not guess leaves them, and the first guess after
   it read them all (`catch_up_ms`).
 - **A round makes up to seven guesses** (`most_sure_guesses`; `SWARMLLM_HEAD_MOST_GUESSES`), where a count without sureness kept four.
+- **A probe is checked whatever the price says.** A reply whose head guesses nothing tries it again every so often. Its guesses first went
+  through `how_many` as any round's, by the price that had stopped them: one first check that stalled (400 ms where a step takes 10)
+  prices every row at forty words, nothing was checked, so nothing was timed anew, and the head was out for the rest of the reply.
+  Guard `a_probe_of_the_heads_guesses_is_checked_whatever_the_price_says`.
 
 **Prior art.** llama.cpp's `--spec-draft-p-min` and Hugging Face's `assistant_confidence_threshold` stop a draft at a fixed sureness;
 SpecDec++ (arXiv 2405.19715) where a trained head says a miss is likely; AdaEDL (arXiv 2410.18351) at a bound from the entropy. None of them
