@@ -156,10 +156,21 @@ impl Metal {
                 }
                 Ok(kernel)
             };
-            let products = READ
-                .iter()
-                .map(|(dtype, name)| Ok((*dtype, kernel(&library, name)?)))
-                .collect::<Result<_, Fault>>()?;
+            // A type this chip or its system refuses the kernel of stays the
+            // processor's; where it refuses them all, its first word is told.
+            let (mut products, mut refused) = (Vec::with_capacity(READ.len()), None);
+            for (dtype, name) in READ {
+                match kernel(&library, name) {
+                    Ok(made) => products.push((dtype, made)),
+                    Err(fault) => {
+                        tracing::warn!(%name, ?fault, "a Mac's graphics have no such kernel");
+                        refused = refused.or(Some(fault));
+                    }
+                }
+            }
+            if let Some(fault) = refused.filter(|_| products.is_empty()) {
+                return Err(fault);
+            }
             // A width this chip has no room for stays the processor's.
             let attention = HEADS
                 .iter()
@@ -195,6 +206,10 @@ impl Metal {
 
 impl Multiplier for Metal {
     type Weight = Laid;
+
+    fn reads(&self, dtype: GgmlDType) -> bool {
+        self.products.iter().any(|(read, _)| *read == dtype)
+    }
 
     fn weight(&self, q: &QTensor) -> Result<Laid, Fault> {
         let four = q
@@ -342,9 +357,13 @@ pub(super) fn system_version() -> (u16, String) {
     )
 }
 
+/// How long after every core came free a command's end may still be told.
+const TOLD_LATE: Duration = Duration::from_micros(300);
+
 /// Send `commands`, do what is to be done `meanwhile`, and wait until they ended, or
 /// longer than `limit` after that. How long the chip took: to the end of the wait, or where they
-/// had ended before it, by the chip's own clock.
+/// had ended before it, by the chip's own clock. Their end is told late where every core is at work
+/// `meanwhile`, so an end told as soon as that is over was before it too.
 fn to_its_end(
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
     limit: Duration,
@@ -357,7 +376,11 @@ fn to_its_end(
     let waiting = Instant::now();
     loop {
         match commands.status() {
-            MTLCommandBufferStatus::Completed if ended_before => {
+            MTLCommandBufferStatus::Completed
+                if ended_before
+                    || (waiting.duration_since(began) > TOLD_LATE
+                        && waiting.elapsed() < TOLD_LATE) =>
+            {
                 let seconds = commands.GPUEndTime() - commands.GPUStartTime();
                 return Ok(Duration::try_from_secs_f64(seconds).unwrap_or_default());
             }

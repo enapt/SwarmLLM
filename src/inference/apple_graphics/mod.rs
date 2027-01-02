@@ -484,6 +484,7 @@ struct AtOnce {
     /// The share of the rows that goes to the graphics. From each side's own time at
     /// first, then from what each took beside the other.
     share: Option<f64>,
+    /// Calls in a row that gained nothing ([`Self::NO_GAIN`]).
     late: u32,
 }
 
@@ -492,6 +493,14 @@ impl AtOnce {
     /// kept: on GitHub's virtual M1s of three cores it won 0 to 20 in 100 of a product
     /// and nothing of a prompt (2027-01-02), and while it runs the Mac has no side free.
     const AT_MOST: f64 = 0.85;
+
+    /// Kept, and three calls in a row take over this much of the faster side's time
+    /// alone: all is timed again. The side alone is held to twice the other's time
+    /// ([`Times::note`]), which is too loose here: a try made before the Mac grew hot,
+    /// or beside graphics still at a low clock, kept a share that was slower than the
+    /// faster side for five minutes (found in review, 2027-01-02). Over one, since a
+    /// side's time is its LEAST.
+    const NO_GAIN: f64 = 1.1;
 
     /// The rows the graphics get, where sharing them is to be tried, or known to be worth
     /// it: whole tiles. `None` too where one side's part would be too small.
@@ -518,7 +527,8 @@ impl AtOnce {
         sides: [Duration; 2],
     ) -> bool {
         let a_row = took.as_nanos() as f64 / rows as f64;
-        let late = self.tried >= Times::TRIES && a_row > 2.0 * alone.least[0].min(alone.least[1]);
+        let late = self.tried >= Times::TRIES
+            && a_row > Self::NO_GAIN * alone.least[0].min(alone.least[1]);
         self.late = if late { self.late + 1 } else { 0 };
         let [graphics, processor] = sides.map(|d| d.as_secs_f64());
         if graphics > 0.0 && processor > 0.0 {

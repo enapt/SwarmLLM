@@ -133,7 +133,8 @@ took turns: one waited while the other worked. Now the first rows of a product g
 processor multiplies the rest as the command runs, each as many as it does in the same time. The share starts from the two
 timed alone and is then moved half way, each time, to what both did BESIDE each other, since each is slower then (FusionML,
 arXiv 2607.22785: 1.15-1.38 times as fast on five Apple chips, and the same trap). After three tries it stays where it takes
-at most 85 in 100 of the faster side's time (`AtOnce::AT_MOST`). The rows the processor did are its own and need no check; the graphics' are checked as ever, and
+at most 85 in 100 of the faster side's time (`AtOnce::AT_MOST`), and three calls in a row over 1.1 times the faster side's time alone end
+it: all is timed again (`AtOnce::NO_GAIN`). The rows the processor did are its own and need no check; the graphics' are checked as ever, and
 where one fails the whole product is done again. A/B `SWARMLLM_APPLE_AT_ONCE=0`. *Measured 2027-01-02 on GitHub's Macs (virtual
 M1s, three cores)*: products 0 to 20 in 100 faster, whole prompts of 1,500 tokens no faster than one side at a time (Llama 3.2 3B 11.8-15.7 s
 against 11.5-15.6, Qwen3.5 4B 32-43 against 30-39), so there it stays off by that rule. A real chip has more cores beside its graphics:

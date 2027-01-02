@@ -451,10 +451,12 @@ fn both_sides_share_the_rows_where_that_is_faster() {
     // A prompt's last piece: whole tiles there, and never too few beside them.
     assert_eq!(k.turn(300, true, now()), Turn::Both(192));
     assert_eq!(k.turn(33, true, now()), Turn::Graphics);
-    // Something else uses the Mac: all is asked again.
-    for _ in 0..Times::TRIES {
-        k.both(ms(90), 512, 352, [ms(80), ms(90)]);
+    // Something else uses the Mac, or it grew hot: a share slower than the graphics alone is not kept, and all is asked again.
+    for took in [23, 23, 19, 23, 23] {
+        k.both(ms(took), 512, 352, [ms(took), ms(took)]);
+        assert!(k.alone.known.is_some(), "a few slow ones");
     }
+    k.both(ms(23), 512, 352, [ms(23), ms(23)]);
     assert_eq!(k, Kind::default());
 
     // No faster than the graphics alone, or hardly: they keep it.
