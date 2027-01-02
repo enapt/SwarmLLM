@@ -47,7 +47,7 @@ and a model-independent speed lever every night that reaches processors and the 
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.374, first**: a split with Australia, its card offered again (#839): layers on the card? The packed rows there (#683).
+- **Owed from v0.3.374, first**: the packed rows to Australia, whose card works in splits again (#683); Qwen4 35B-A3B asked there (#836).
 - **Owed from v0.3.373**: #836 (does Australia take Qwen4 35B-A3B, then the 27B?), the M4's long prompts in pieces of 512 (#1).
 - **Owed from v0.3.372**: what the reported virtual machine's host gives back now (#793: `host_asked`, tens of seconds); `expert_banks` of a split's part (#366 (5)).
 - **Owed from v0.3.370**: on somebody else's computer, a mixture beside a card (#366 (5): `a bank's step timed both ways`), a long question beside one (#829) and a chat's next turn (#830).
@@ -1098,7 +1098,7 @@ by its depth curve: 45-57% of that split's code rounds had kept all eight. Both 
 **Seen on the real link 2026-12-28**: the rows come packed (3,520 bytes each) and a position costs about 2 ms of link (median slope over 222 checks; resampled
 1.0-3.3, for few were wider than 5), 4.0 unpacked before. No arms in turn yet, so how much of that is theirs is not known.
 
-**Next:** the packed rows on the real link, now that Australia's card is offered again (#839): `SWARMLLM_PACKED_GUESSER_ROWS=0` against unset, ABBA
+**Next:** the packed rows on the real link, now that Australia's card works in splits again: `SWARMLLM_PACKED_GUESSER_ROWS=0` against unset, ABBA
 in one binary, the same asks (`real/run.sh`, `fit.py`: 4.0 ms of link a row unpacked). The deeper guesses are read there
 (12-22, with the head on the card and longer copies: code 11.6 → 15.9 tok/s, a copied passage 14.8 → 25.2).
 
@@ -3158,17 +3158,6 @@ written at the start already (`daemon/manifest.rs`), and `--shards` loads from t
 `local_executor_serves` giving way to it and the registry naming this node a holder of every part. The bundled engine then stays for the
 families this one does not read. Prior art: none needed, a routing change.
 
-#### #839 — The largest card of the swarm was offered as none: NVIDIA's library gave no reading, and nothing said so
-`P1` · placement / split speed · **PARTIAL** (offered again; residual: a split read there) — 2027-01-02 · related: #490, #481, #836; evidence: `docs/invariants/memory.md` "A card that works and that the library does not read"
-
-**Seen** on v0.3.373, from its node's start: Australia (`aa3d1e66`, 12 GB) told its peers 0 MB free, so a split gave it processor layers only; asked alone it wrote at 91 tok/s on the card.
-**Built**: CUDA is asked where the library is silent, a worker by the context it has, and the library's own number crosses as `room.card_unread`.
-
-**Read on v0.3.374** (2027-01-02 13:59Z, 21 minutes after its start): `card_unread` 18 (its owner has to restart it), `card_budget_mb` 10,206, and it plans runs for
-eight models again.
-
-**Next:** card layers in a real split with it. Then: its temperatures come from the same library, so heat holds no work back there; is that worth a word to its owner?
-
 #### #836 — The two models people run most were refused while the largest card kept smaller ones
 `P1` · placement / the models between · **PARTIAL** (built 2027-01-01; residual: read it on the fleet) — 2027-01-01 · related: #669, #787, #788, #637
 
@@ -3177,6 +3166,8 @@ downloads a month) and Qwen3.8 27B (42 million) answered 503, `SwarmShortOfMemor
 **Built**: how much people run a model decides whose place it takes, a mixture of experts counts one computer that can
 run it alone, and a shrinking disk gives back the least run first →
 `docs/invariants/memory.md` § "How MUCH people run a model decides whose place it takes".
+
+**Read 2027-01-02 14:03Z**, hours after its update: Australia holds layers 19-40 of Qwen4 35B-A3B in memory, 16 on its card, two computers in Italy the rest.
 
 **Next:**
 - *Read it on the fleet*, once Australia (`aa3d1e66`) has been on a release carrying it for two days: in `/api/admin/peers` its
@@ -6684,6 +6675,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #839 — The swarm's largest card was offered as none, NVIDIA's library giving no reading — FIXED in v0.3.374, read 2027-01-02 14:03Z on that computer: `card_unread` 18 (its owner has to restart it; until then no temperature holds work back there), 10,206 MB offered, 16 of its 21 layers of Qwen4 35B-A3B on the card at 0.77 ms each → `docs/invariants/memory.md` "A card that works and that the library does not read"
 - #840 — A file opened with `--model` on a graphics card build: a prompt past 2,048 tokens ended the whole node, and every reply waited for a cache as long as the longest conversation — FIXED 2027-01-02 (a one-word reply 2.2 s → 0.2, a 14,400-token question from a crash, then 74 s, to 6.1 s) → `docs/invariants/inference.md` § "The bundled llama.cpp"
 - #577 (a part of it) — A node restarted twice within ten minutes forgot what its own user asks for — FIXED 2027-01-02 → `docs/invariants/memory.md`
 - #838 — Questions sent back to back never got the card's recorded steps, and a mixture wrote a third slower for it — BUILT 2027-01-02 (the first question after the load's waits for the recording, 0.8 s, then 70-72 tok/s where it was 41-49; a dense model gains too little for the wait) → `docs/invariants/inference.md` "A mixture's shapes are recorded ahead of a question that waits"
