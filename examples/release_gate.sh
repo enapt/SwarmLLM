@@ -163,9 +163,11 @@ if [ "${SPEED:-1}" != 0 ]; then
     # A whole model on the card waits after its warm-up until its worker has recorded its CUDA
     # graphs (at most 60 s): a reply makes none before that recording (#357 (d)), so asked back
     # to back from the warm-up on, every timed step ran uncaptured, ~8% under what a person
-    # reading the first answer gets. A split and the processor capture nothing and do not wait.
+    # reading the first answer gets. A mixture beside the card waits too: without it the arm slower to START a
+    # question had its steps recorded and the other did not, 73 against 48 tok/s for the same speed (v0.3.373's
+    # check, #838). A split and the processor capture nothing and do not wait.
     local settle=()
-    [ "${2%%/*}" = card ] && settle=(--settle "${SPEED_SETTLE_CAP:-60}" --settle-log "$D/node.log")
+    case "${2%%/*}" in card|moe) settle=(--settle "${SPEED_SETTLE_CAP:-60}" --settle-log "$D/node.log") ;; esac
     SWARMLLM_API_KEY_FILE="$D/api_key" python3 -u "$HERE/stream_bench.py" "$3" --port 8825 --unique --reps "${SPEED_REPS:-2}" --warmup 1 \
       "${settle[@]}" --max-tokens 128 --prompt-file "$PROMPT_FILE" --label "$2" --json-out "$OUT/speed.jsonl" 2>&1 | grep --line-buffered -v '^    text'
     kill $P; wait $P 2>/dev/null; cp "$D/node.log" "$OUT/speed.${2//\//_}.node.log"; rm -f "$D/models"; rm -rf "$D"; settle

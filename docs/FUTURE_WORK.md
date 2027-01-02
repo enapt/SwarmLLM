@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #838**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #839**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -86,7 +86,7 @@ Left: a 9B at 1, 2, 4 and 8 chats on a 12 GB card.
 8. **#427** — re-read the tier table on this release; fix by the tier a fix makes usable (27-35B, then the 70B).
 
 **2. Agents' long conversations** (OpenClaw, Claude Code: 6-40K-token turns, served mostly by processors): #639's
-split room plan, #609 processor attention at depth, #606's ARM residual, #10, #337. A split's tail only ASKS for JSON (#336).
+split room plan, **#838** (questions sent back to back write slower), #609 processor attention at depth, #606's ARM residual, #10, #337. A split's tail only ASKS for JSON (#336).
 
 **3. Placement that lets the models between run:** #506 (rebalance a settled run), #540 (regional chains; waits on
 storage room), #638 (its residual: a card takes a quiet model's run back), #633.
@@ -3140,6 +3140,19 @@ into free room and the room of models worth less, and keeps it while people run 
   (13.8-16.2 / 7.8-9.0 at 126 ms). Availability, not yet the 20-30 bar; gpt-oss needs a second day and has no pinned drafter.
 - *Not built*: a second advertised figure (it reads what this owner runs, #389 (a)), giving a lower build of a model back
   because a better one stands complete elsewhere, whole-model restores, a global rebalancer.
+
+#### #838 — Questions sent back to back never get the card's recorded steps, and a mixture writes a third slower for it
+`P2` · card decode / agents · **OPEN** — 2027-01-02 · related: #428, #367 (d), #366 (5)
+
+**Now:** a reply makes no graph of its own (`cuda_graph::DecodeGraph::may_make_graph`, since 2026-11-18: one made inside a
+reply held it for seconds); the worker records them when it is idle (`model_worker::warm_check_widths`, 0.65-0.71 s for 11-12 widths of
+Qwen3 30B-A3B beside an 8 GB card). A client that leaves no pause, an agent or a batch job, never lets it. Measured on v0.3.373,
+128 tokens, four replies each: 45-54 tok/s with no pause, 61-72 after one. A dense 7B lost less (60-64 against 67-70, 2026-11-18).
+
+**Next:** record after the FIRST reply although a question waits (once, under a second, where the shapes are small), or hand
+it out one width between two questions; time the first question after it. Both a mixture and a dense model, asked with
+`stream_bench.py` without `--settle`. A chat with a person has its pause: nothing to gain there.
+**Keep:** never inside a reply (0.3-8.2 s a graph on the 7B, `v0.3.299-alpha-ab-card-1620`).
 
 #### #836 — The two models people run most were refused while the largest card kept smaller ones
 `P1` · placement / the models between · **PARTIAL** (built 2027-01-01; residual: read it on the fleet) — 2027-01-01 · related: #669, #787, #788, #637
