@@ -1,25 +1,54 @@
-# What a ternary model's products take on an Apple chip's processor (FUTURE_WORK #404): the file's base 3 against two bits a
-# weight, four rows interleaved. Arms in turn in one process, the best of each; three machines. On the bench branch only.
+# A ternary model on an Apple chip (FUTURE_WORK #404): the whole program, its weights as the file has them (A) against two bits a weight
+# with four rows interleaved (B). A prompt read and 96 words written, arms in turn (A B B A), the processor alone and then as the program
+# would run by itself. One build, three machines. On the bench branch only.
 name: Mac ternary products
 on:
   push:
     branches: [bench/mac-ternary]
 permissions:
   contents: read
+  actions: read
 env:
-  # as macos.yml: `.cargo/config.toml` asks for the build machine's own processor
+  # as macos.yml: `.cargo/config.toml` asks for the build machine's own processor, which ring refuses here
   RUSTFLAGS: ""
 jobs:
-  products:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo build --locked --release --no-default-features --features dev --bin swarmllm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program
+          path: target/release/swarmllm
+          retention-days: 3
+  replies:
+    needs: build
     strategy:
       fail-fast: false
       matrix:
         machine: [1, 2, 3]
     runs-on: macos-26
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n program && chmod +x swarmllm
+        env:
+          GH_TOKEN: ${{ github.token }}
       - run: sysctl -n machdep.cpu.brand_string hw.physicalcpu hw.memsize
-      - run: cargo build --release --manifest-path bench-tern/Cargo.toml
-      - run: bench-tern/target/release/tern-kern 4
-      - run: bench-tern/target/release/tern-kern 4
+      - run: |
+          for m in 2B 9B; do
+            curl -sfL --retry 3 -o $m.gguf "https://huggingface.co/prism-ml/Ternary-Bonsai-2-$m-gguf/resolve/main/Ternary-Bonsai-2-$m-PTQ1_0.gguf"
+          done
+          ls -la *.gguf
+      - name: Replies
+        run: |
+          P=$(python3 -c "print('The harbour town woke slowly while the fishing boats came home and the baker opened the shutters of the small shop on the corner. '*12 + 'Write a long story about this town.')")
+          for m in 2B 9B; do for g in 0 any; do for a in A B B A; do
+            [ $a = A ] && K=no-ptq || K=all
+            [ $g = 0 ] && export SWARMLLM_APPLE_GRAPHICS=0 || unset SWARMLLM_APPLE_GRAPHICS
+            S=$(python3 -c "import time; print(time.time())")
+            SWARMLLM_CPU_REPACK=$K ./swarmllm -d "$PWD/data" --gpu-layers 0 -m $m.gguf test-split --prompt-chunk 512 --max-tokens 96 --prompt "$P" > out.txt 2> err.txt || { tail -20 out.txt err.txt; exit 1; }
+            echo "== $m graphics=$g $a whole $(python3 -c "import time; print(round(time.time()-$S,1))") s | $(grep -a '^Prompt: ' out.txt) | $(grep -aiE 'tokens? (a|per) second|tok/s' out.txt | grep -av '^Prompt: ' | tr '\n' ' ' | cut -c1-260) | words $(grep -a '^Token IDs' out.txt | shasum | cut -c1-8)"
+          done; done; done
+          grep -ahiE 'repack|graphics' out.txt err.txt | cut -c1-200 | head -5 || true
