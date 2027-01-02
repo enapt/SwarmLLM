@@ -1592,10 +1592,13 @@ third, in the log:
    taken a run of (rank 2).
 
 **The rule**:
-- `use_value(demand, outside)` = √demand + 1 + share, the share being √(downloads / the most run base's)
+- `use_value(demand, outside)` = √demand + 1 + share, the share being 1 / √(its place by downloads)
   (`PopularSnapshot::share_of`, 0 to 1). So two models change places only where one is worth a third more
-  (`ASKED_MORE_BY`): of that day's list Qwen4 (2.0) takes the room of any model under 1.5, the 27B (1.61) of those under
-  1.21, and nothing else moves. Each ask is made with ITS model's value, room included (`rooms_for_outside_runs`).
+  (`ASKED_MORE_BY`): the first of the list (2.0) takes the room of any model under 1.5, the second (1.71) of those under
+  1.28, and nothing else moves. Until 2027-01-02 it was √(downloads / the most run base's), which one made-up count
+  would have scaled for every model on the list: ten times the largest, and every other share fell to a third. A place
+  moves by one. Of that day's ten bases the two readings lie within 0.21 of one another, in the same order (1.00,
+  0.61, 0.45, 0.40, 0.28 … against 1.00, 0.71, 0.58, 0.50, 0.45 …). Each ask is made with ITS model's value, room included (`rooms_for_outside_runs`).
 - `worth_trying` takes a mixture also where ONE computer that runs models on a card could hold it
   (`the_swarm_could_run`, `most_memory_beside_a_card_mb`, the highest reading of 6 hours). A mixture is told by its
   manifest's tensor names (`_exps.`): a model nobody here holds has no header to ask.

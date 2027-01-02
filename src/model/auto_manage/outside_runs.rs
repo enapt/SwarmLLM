@@ -606,15 +606,25 @@ mod tests {
         }
 
         fn people_download(&self, models: &[(&ModelId, u64)]) {
+            self.people_download_among(models, &[]);
+        }
+
+        /// The same with others on the list, run this much, that nobody here knows.
+        fn people_download_among(&self, models: &[(&ModelId, u64)], others: &[u64]) {
+            let named = models
+                .iter()
+                .map(|(m, downloads)| (m.0.clone(), *downloads));
+            let others = others.iter().enumerate();
+            let others = others.map(|(i, downloads)| (format!("another-{i}"), *downloads));
             self.state
                 .models
                 .hf_popular
                 .store(Arc::new(PopularSnapshot {
-                    bases: models
-                        .iter()
-                        .map(|(m, downloads)| PopularBase {
-                            model_id: m.0.clone(),
-                            downloads: *downloads,
+                    bases: named
+                        .chain(others)
+                        .map(|(model_id, downloads)| PopularBase {
+                            model_id,
+                            downloads,
                             ..Default::default()
                         })
                         .collect(),
@@ -824,11 +834,15 @@ mod tests {
     /// #836: how MUCH people run a model decides between two they run. With one
     /// worth for each on the list, the most run model of all took no room from
     /// one run a ninth as much, and the first of them fetched kept its place.
+    /// "Much" is a place on the list: the first takes the room of the fifth.
     #[tokio::test]
     async fn an_outside_run_takes_the_room_of_a_model_people_run_far_less() {
         let s = scene(true);
-        s.people_download(&[(&s.popular, 900), (&s.quiet, 100)]);
+        let both = [(&s.popular, 900), (&s.quiet, 100)];
+        s.people_download_among(&both, &[400, 300, 200]);
         assert_eq!(s.room(), 8 * PART);
+        s.people_download_among(&both, &[400, 300]);
+        assert_eq!(s.room(), 0, "the fourth is a third less, not more");
         s.people_download(&[(&s.popular, 900), (&s.quiet, 500)]);
         assert_eq!(s.room(), 0, "not by enough: two such would trade places");
         s.people_download(&[(&s.popular, 100), (&s.quiet, 900)]);
@@ -840,8 +854,12 @@ mod tests {
     async fn each_model_is_told_its_own_room() {
         let s = scene(true);
         let other = s.another_like_the_popular("other");
+        // The thirteenth of the list gives its room to the second, the sixth
+        // to the first alone.
+        let others = [200, 200, 200, 50, 50, 50, 50, 50, 50, 50];
         for (quiet, room_for_the_other) in [(1, 8 * PART), (100, 0)] {
-            s.people_download(&[(&s.popular, 900), (&other, 400), (&s.quiet, quiet)]);
+            let models = [(&s.popular, 900), (&other, 400), (&s.quiet, quiet)];
+            s.people_download_among(&models, &others);
             assert_eq!(s.room(), 8 * PART);
             assert_eq!(s.room_for(&other), room_for_the_other);
         }

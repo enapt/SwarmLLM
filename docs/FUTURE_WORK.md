@@ -3169,8 +3169,7 @@ run it alone, and a shrinking disk gives back the least run first →
 - *Its disk may not have the room*: its owner chose 91 GB of what it holds, and a part goes only while another computer holds it.
   Then the card's window alone is taken, and the 35B still lacks layers.
 - *One run a day* is a limit for a swarm of many cards; this one has a single large card, so the second model waits a day.
-- *Downloads can be made up* (security review, 2027-01-02): a model's share is of the LARGEST count on the list (`popular::share_of`), so one inflated count
-  shrinks everybody's. Weigh by rank, or hold the ratio. And a mixture counts as runnable by the largest memory any one computer STATES
+- *A stated memory can be made up* (security review, 2027-01-02): a mixture counts as runnable by the largest memory any one computer STATES
   (`coverage::most_memory_beside_a_card_mb`, unclamped, as the swarm's sum of cards has always been): hold it to what that computer was seen to carry.
 
 **Keep:** two models trade places only where one is worth a third more; the 27B was given back on 12-30 by the order the storage
@@ -6507,6 +6506,19 @@ appears. Listed so sweeps and future sessions do not re-file them; the reasoning
 archive under the named heading. Reopen one only with the evidence its line names.
 
 **Engine and speed**
+- **Graphics cards older than an RTX 30-series** (asked for once, 2027-01-02: a Tesla P100 of 16 GB, Pascal). They run
+  models on the processor, and the program says so. Pascal: not. CUDA 13 builds nothing below Turing, the 580 drivers are
+  its last, PyTorch stopped shipping it in 2.8; flash attention and the tensor-core products need 8.0, so every card
+  lever from here on needs an older twin, nobody here can test one, and a card that computes wrongly spoils OTHER
+  people's replies. What speaks for it: 16 GB at ~730 GB/s would be the swarm's largest card. **Reopen for Turing (GTX
+  16, RTX 20; 7.5) first**, when several owners ask and one will test: the floor was 75 for two weeks in 2026 (archive
+  § "candle side — Phase 1 DONE"). Read on 2027-01-02, not built: one binary can do it, ~20-25 files, Pascal ~5 more.
+  Not by lowering the two `80`s, which would switch the fast paths off on newer cards too: candle's kernels in two
+  sets, picked by the card (a missing one fails the load), and each gate that reads the BUILD's target (`decode_attn`,
+  the row products, MoE, the delta rule) reading the card's, or an older card runs a `__trap()`. Every
+  `cfg!(feature = "flash-attn")` becomes a question to the card; without it the cache is f32, so half the context, and
+  a prompt reads 2.4-7.8 times slower (RTX 3070). Never a second download: an update that picks the wrong one leaves a
+  node that cannot start.
 - **#527 — keeping a sampled split's guess that loses a near-tie** (2026-12-01, killed by its own test). At a
   temperature of 0.7 the far end draws each row with the coupled noise, and a guess that loses that draw by a hair
   costs the same round trip as a wild one. Prior art: Medusa-2's typical acceptance, Judge Decoding (ICLR 2025),

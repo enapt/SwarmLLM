@@ -237,14 +237,25 @@ impl PopularSnapshot {
         self.bases.iter().any(|b| b.model_id == model_id)
     }
 
-    /// How much people run the base `model_id` is the swarm's copy of: the
-    /// square root of its downloads as a share of the most run base's, 0 to 1
-    /// (Cohen and Shenker's square-root rule, as the swarm's own demand is
-    /// weighed). `None` where the reading does not name it.
+    /// How much people run the base `model_id` is the swarm's copy of, 0 to 1:
+    /// `1 / √place`, its place among the bases by downloads, 0 where it has
+    /// none. `None` where the reading does not name it.
+    ///
+    /// What is asked for follows its place: the second most asked about half as
+    /// often as the first (Zipf; Breslau et al., INFOCOM 1999), and the square
+    /// root is Cohen and Shenker's rule, as the swarm's own demand is weighed.
+    /// The place and not the count itself, because a count can be made up: as a
+    /// share of the largest count, one faked at ten times it cut every other
+    /// model's weight to a third. A made-up count moves the others by one place.
     pub fn share_of(&self, model_id: &str) -> Option<f64> {
         let base = self.bases.iter().find(|b| b.model_id == model_id)?;
-        let most = self.bases.iter().map(|b| b.downloads).max().unwrap_or(0);
-        Some((base.downloads as f64 / most.max(1) as f64).sqrt())
+        let run_more = self.bases.iter().filter(|b| b.downloads > base.downloads);
+        let place = run_more.count() + 1;
+        Some(if base.downloads == 0 {
+            0.0
+        } else {
+            (place as f64).sqrt().recip()
+        })
     }
 
     /// Due for another read.
@@ -971,14 +982,26 @@ mod tests {
             downloads,
             ..Default::default()
         };
-        let s = PopularSnapshot {
-            bases: vec![base("most", 1_600), base("less", 400), base("none", 0)],
+        let mut s = PopularSnapshot {
+            bases: vec![
+                base("fourth", 300),
+                base("most", 1_600),
+                base("level", 400),
+                base("less", 400),
+                base("none", 0),
+            ],
             ..Default::default()
         };
         assert_eq!(s.share_of("most"), Some(1.0));
-        assert_eq!(s.share_of("less"), Some(0.5));
+        assert_eq!(s.share_of("less"), Some(2.0_f64.sqrt().recip()));
+        assert_eq!(s.share_of("level"), s.share_of("less"));
+        assert_eq!(s.share_of("fourth"), Some(0.5));
         assert_eq!(s.share_of("none"), Some(0.0));
         assert_eq!(s.share_of("not named"), None);
+        // A count somebody made up, however large, costs the others one place.
+        s.bases.push(base("made up", u64::MAX));
+        assert_eq!(s.share_of("most"), Some(2.0_f64.sqrt().recip()));
+        assert_eq!(s.share_of("less"), Some(3.0_f64.sqrt().recip()));
     }
 
     #[test]
