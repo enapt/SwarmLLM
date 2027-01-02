@@ -4017,14 +4017,10 @@ recommended a file, and a row the swarm runs read "Runs locally" in the browser)
    (c) **unmeasured**: from how many rows a card's tile product pays for them (`mmq_fewest_rows_default` gives them a k-quant's line of 4);
    whether a repacked processor product pays (each unpacks its blocks once a call today; for the ternary weights on an ARM processor it
    does, 2.4-4.0 times, built 2027-01-02);
-   (d) **a ternary prompt on a Mac's graphics** (nothing there reads these weights): worth building for a prompt, not for writing. PrismML's
-   llama.cpp read a 27B's prompt at 79 tokens a second on an M3 Pro and 387 on an M5 Pro, about 2 trillion weights a second on the first where
-   our processor kernel does 0.2-0.33 on an M1 (different chips: a hint only). One written word is bound by the memory there as here:
-   68 GB/s caps an M1 at ~270 billion weights a second at two bits, and the processor does 137-195. Take the processor's own four rows
-   interleaved at two bits, whole-number sums so the answers are its bits. Traps: a scale every 128 weights forbids one large product;
-   activations narrowed to half precision overflowed (llama.cpp #26223). Prior art: PrismML's llama.cpp #452 and #504 (four rows a lane, a
-   table for base 3), llama.cpp #35093 (TQ1_0 on Metal, bound by arithmetic), MLX's two-bit `quantized_matmul` (fields multiplied in place).
-   Measure on a Mac that is no virtual machine.
+   (d) **a ternary prompt on a Mac's graphics, on a real chip**: read there since 2027-01-02 (`product_ptq`, the processor's own four rows at two bits), its gain
+   seen only on GitHub's virtual machines. One written word is bound by the memory there as here: 68 GB/s caps an M1 at ~270 billion weights a second at
+   two bits, and the processor does 137-195. PrismML's llama.cpp read a 27B's prompt at 79 tokens a second on an M3 Pro and 387 on an M5 Pro. Prior art:
+   PrismML's llama.cpp #452 and #504 (a table for base 3), llama.cpp #35093 (TQ1_0 on Metal, bound by arithmetic), MLX's two-bit `quantized_matmul`.
 Uploads in several files, and files in a repository folder, are taken since 2026-12-27
 (`model::huggingface::several_files`; `docs/invariants/network.md` § "An upload in several files…"). Refused still, by name: a
 folder's file whose own name has no quantisation (`Q8_0/model.gguf`: two builds would be one model id), and files numbered in
@@ -4196,7 +4192,7 @@ are off, for good where it was a wrong answer or the Mac went down (`inference::
 wait for the same memory. Seen on a real chip in the swarm 2027-01-01: no trouble, the words llama.cpp's own. Pieces of 512 (`prefill_pacer::MAC_CHUNK_TOKENS`) read 1.1 to 2.0
 times as fast as 128 on GitHub's M1.
 **Next:** (1) the larger pieces on a real chip: `last_prompt` tells `tokens`, `piece` and the time since this change. (2) 2,048 a piece read 3,927 tokens in 29.8 s against 40.5,
-one forward lasting 15 s: only for a prompt that long, with nobody waiting. (3) Q8_0 weights are not read there (`metal.rs`: Q4_K and Q6_K), which is what Qwen3.5's guess head is stored in.
+one forward lasting 15 s: only for a prompt that long, with nobody waiting. (3) both sides on one product (`AtOnce`, 2027-01-02) on a real chip: no gain on GitHub's three cores, so the rule keeps it off there; `at_once_products` in the prompt's line says whether it ran. Every layout of four rows is read since the same day.
 **Keep:** a Metal failure is silent, so every product is checked and one miss turns it off for good (the plan, § 3).
 
 #### #115 — Gemma 4's drafters are unsupported
