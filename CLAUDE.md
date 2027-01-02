@@ -67,9 +67,9 @@ cargo dev-test                        # lib + integration; counts below come fro
 cargo dev-run -- run -p 8800 -v       # start a daemon serving the frontend from disk
 ```
 
-**Counts, measured at v0.3.373 (dev,claude-subscription)**: **6313 lib** (+46 ignored),
-81 integration (33 + 34 + 14 `yamux_substream`), **308 repo-consistency**, 1 `api_key_side_effects`,
-103 `swarmllm-types`, 12 in the vendored request-response patch, 153 in the libp2p-gossipsub one, 361 in the
+**Counts, measured at v0.3.374 (dev,claude-subscription)**: **6346 lib** (+46 ignored),
+82 integration (33 + 35 + 14 `yamux_substream`), **308 repo-consistency**, 1 `api_key_side_effects`,
+104 `swarmllm-types`, 12 in the vendored request-response patch, 153 in the libp2p-gossipsub one, 361 in the
 quinn-proto one, 6 in the libp2p-quic one and 21 in the libp2p-upnp one — plus 32 in the `swarmllm` BIN target
 (`cli::*`, counted nowhere else). Refreshed at release (`memory/release_gate.md`), not per change. The types crate
 and the vendored patches are **not** run by a bare `cargo test`: `cargo test --manifest-path

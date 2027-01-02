@@ -242,23 +242,23 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.373-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.374-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.372 release check, timed on the downloaded release -->
+<!-- from the v0.3.373 release check, timed on the downloaded release -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 94–95 | 2,150 |
-| Qwen2.5 14B | card and processor (too big for the card) | 17.2–18.0 | 730–740 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 49–51 | 1,030–1,040 |
-| Llama 3.2 3B | the processor only | 22.6–22.7 | 150 |
+| Qwen2.5 Coder 7B | the graphics card | 90–97 | 2,240–2,250 |
+| Qwen2.5 14B | card and processor (too big for the card) | 17.8–18.4 | 750–770 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 49–51 | 1,100–1,110 |
+| Llama 3.2 3B | the processor only | 22.1–22.3 | 150 |
 <!-- release-check:end -->
 
 **With a helper.** For many popular models SwarmLLM also fetches a small helper
@@ -599,7 +599,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(6313 lib tests + 81 integration tests) before it ships, and regular
+(6346 lib tests + 82 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 

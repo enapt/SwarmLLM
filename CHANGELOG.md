@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.3.374-alpha] — 2027-01-02
+
+**A model file can no longer stop the whole program.**
+- Every model file brings a small program of its own that lays out your question. One written to do harm, or only badly broken, could end SwarmLLM, and again after every restart. It now runs in a separate process with a limit on time and memory. Where it fails, the question is laid out in a built-in format and everything else goes on. We know of nobody who met such a file.
+- A model's tool call whose values are spelled as text inside text, many levels deep, could do the same. It is now read to a limit.
+
+**A long question no longer stops a node started with `--model`.**
+- On a graphics card, a question of more than 2,048 tokens ended the program if the model was opened with `--model`. Models fetched in the dashboard or with `get-model` were never affected.
+- The same way of starting is also much faster. Ministral 3 3B on our test laptop (RTX 3070, 8 GB) gives a one-word reply in 0.2 seconds instead of 2.2, writes 400 words in 3.9 seconds instead of 7.6, and answers a question of 14,436 tokens in 6 seconds instead of 74.
+
+**Four more families of models run.**
+- Mistral's Ministral 3 (3B, 8B, 14B) and Devstral Small 2 (24B).
+- Tencent's Hunyuan (0.5B to 7B) and its translation models, Hy-MT 1.5, 2 and 3.
+- Liquid AI's LFM3 (1.7B).
+- All with their tool calls, and with their thinking where they have it. We compared the 3B, two 1.8B files and the 1.7B with llama.cpp: at full precision they chose the same next word everywhere we looked (140, 600 and 732 places).
+
+**Mixture models write at full speed for programs that ask without a pause.**
+- Qwen3 30B-A3B on an 8 GB graphics card writes 70 to 72 tokens a second instead of 41 to 49 when an agent or a batch job sends each question the moment the last reply ends. The second question waits 0.8 seconds for it, once.
+
+**PrismML's Ternary Bonsai models answer about twice as fast on a Mac.**
+- Their weights are now kept in a form that Apple's chips and other recent ARM processors read faster. It takes about a fifth more memory. On GitHub's virtual M1, the only Mac we can time it on, the 2B gave a whole reply in 8.3 seconds instead of 15.0, and the 9B in 38 instead of 74.
+
+**A model shared between computers needs fewer trips.**
+- The computer where a reply starts now learns from which of its guesses held, as the one where it ends already did. Qwen3.5 4B in two halves, 130 milliseconds apart, writes 26.6 to 27.0 tokens a second of prose instead of 25.4 to 25.8. Code is as fast as before.
+
+**Fixed.**
+- A computer whose graphics card works, but cannot be read by NVIDIA's monitoring library, told the network it had no card and was given work for its processor only. It now asks the card's driver, and the log says what is wrong: often a driver that was updated without a restart of the computer.
+- A computer restarted twice within about ten minutes forgot which models its user asks for, and could stop keeping them.
+- One inflated download count could push other popular models out of the network. A model's place on the list now decides, not the count.
+- A reply that explained one way of calling a tool and then called one in another way lost the call.
+
 ## [0.3.373-alpha] — 2027-01-02
 
 **A 27B model runs whole on an 8 GB graphics card, at about 60 tokens a second.**
