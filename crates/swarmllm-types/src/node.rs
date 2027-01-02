@@ -1314,6 +1314,15 @@ pub struct NodeCapability {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_trouble: Option<Box<UpdateTrouble>>,
 
+    /// Why the driver's library does not say what this computer's card holds:
+    /// NVIDIA's own number (18: the driver was updated, the computer not restarted
+    /// since), or below zero ours (-1 no library, -2 no answer). For DISPLAY only:
+    /// a 12 GB card that worked was offered as 0 MB free for hours, and nothing that
+    /// crossed the wire said why (2027-01-02). Absent while it is read, without a
+    /// card, and from an older build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_unread: Option<i32>,
+
     /// How its last run ended, for a day after one ended unasked. For DISPLAY only:
     /// a computer that left and came back 62 times in an hour could not be told from
     /// one with a bad line, nor a program that was killed from one that failed.

@@ -331,6 +331,9 @@ enum Commands {
         #[arg(long)]
         reader: PathBuf,
     },
+    /// [Internal] Say what the graphics card holds (started by the daemon)
+    #[command(hide = true)]
+    CardMemory,
     /// Group your own devices so they serve each other privately
     Pool {
         #[command(subcommand)]
@@ -379,6 +382,9 @@ fn main() -> anyhow::Result<()> {
     // Before anything is logged: its output is read by the daemon.
     if let Some(Commands::PictureReader { reader }) = &cli.command {
         return Ok(swarmllm::inference::vision_card::run_the_reader(reader)?);
+    }
+    if let Some(Commands::CardMemory) = &cli.command {
+        return Ok(swarmllm::model::auto_manage::vram::tell_the_cards_memory()?);
     }
 
     // Before any path is read: one given may be relative.
@@ -645,7 +651,7 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
             .await;
             Ok(())
         }
-        Commands::PictureReader { .. } => Ok(()), // answered in `main`
+        Commands::PictureReader { .. } | Commands::CardMemory => Ok(()), // answered in `main`
         Commands::Pool { action } => {
             let port = resolve_client_port(cli.port);
             let access = cli::client_access(cli.data_dir.as_deref(), port).await;

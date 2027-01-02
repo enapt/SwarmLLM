@@ -184,7 +184,7 @@ The loader records it whatever `inference.max_seq_len_override` says (#440). A b
 
 ## The card is read through ONE NVML session, bounded (#490)
 
-**`model::auto_manage::nvml`** is the only reading of the card, on ONE thread; a caller waits ≤ `READING_TIMEOUT`. Guard `the_card_is_read_through_one_nvml_session`; a wait never holds a runtime worker (`executor::without_starving_the_runtime`).
+**`model::auto_manage::nvml`** reads the card, on ONE thread; a caller waits ≤ `READING_TIMEOUT`, never on a runtime worker. Guard `the_card_is_read_through_one_nvml_session`. Silent: CUDA is asked (`card_by_cuda`, `vram::card_free_mb`).
 
 → `docs/invariants/memory.md` § "The card is read through one NVML session, bounded"
 

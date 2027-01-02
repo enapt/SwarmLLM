@@ -1570,7 +1570,7 @@ impl HealthMonitor {
                 // one `nvidia-smi` per cycle and is the only way the number can be
                 // true. `None` (unreadable) advertises 0, which reads as "no room"
                 // — the safe direction for anyone deciding whether to send us work.
-                let read = crate::model::auto_manage::vram::query_gpu_vram_free_mb();
+                let read = crate::model::auto_manage::vram::card_free_mb();
                 card_free_read = read;
                 let free = read.unwrap_or(0);
                 crate::types::GpuInfo {
@@ -1786,6 +1786,9 @@ impl HealthMonitor {
                 .try_read()
                 .ok()
                 .and_then(|update| update.trouble.clone().map(Box::new)),
+            // And why its card's memory is not read, where it has one.
+            card_unread: (self.shared_state.gpu_info.as_ref())
+                .and_then(|_| crate::model::auto_manage::nvml::unread()),
             // And how its last run ended, where one ended unasked today (#815).
             last_run: self.shared_state.last_run().map(Box::new),
             // Its storage limit, what it holds and what it would give back
@@ -3732,6 +3735,7 @@ pub(crate) mod tests {
             auto_manage: None,
             updates_itself: None,
             update_trouble: None,
+            card_unread: None,
             last_run: None,
             storage: None,
             models_served: None,

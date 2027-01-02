@@ -1767,14 +1767,15 @@ fn processor_repack(no_card: bool) {
 /// reports free, plus what this worker's own pool keeps to hand out again
 /// (`cuda_pool::reusable_bytes` — a range loaded into a worker that has
 /// already served). The figure the loader's line is drawn on
-/// (`kv_budget::kv_headroom_bytes`). `None` when it cannot be read: unknown,
-/// never zero.
+/// (`kv_budget::kv_headroom_bytes`). Where NVIDIA's library gives no reading, the
+/// driver's own word to this process: a load without either knew no room, kept
+/// none for a conversation and refused no question (2027-01-02). `None` when
+/// neither can be read: unknown, never zero.
 fn card_free_bytes(device: &Device) -> Option<u64> {
-    crate::model::auto_manage::vram::query_gpu_vram_free_mb().map(|free_mb| {
-        free_mb
-            .saturating_mul(1024 * 1024)
-            .saturating_add(crate::inference::cuda_pool::reusable_bytes(device))
-    })
+    let free = crate::model::auto_manage::vram::query_gpu_vram_free_mb()
+        .map(|free_mb| free_mb.saturating_mul(1024 * 1024))
+        .or_else(|| super::kv_budget::device_free_and_total_bytes(device).map(|(free, _)| free))?;
+    Some(free.saturating_add(crate::inference::cuda_pool::reusable_bytes(device)))
 }
 
 /// The card's free memory as a load in this worker would read it NOW, before

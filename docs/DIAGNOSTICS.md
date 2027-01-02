@@ -770,6 +770,9 @@ heat: card 88 C (target 87 C), driver cooling it  processor 71 C  driver not ans
   tick); `driver cooling it` = `clocks_event_reasons.sw_thermal_slowdown` is active, `hardware
   protecting it` = `hw_thermal_slowdown`. `unknown` = no CUDA card, or the driver did not answer
   within its 10 s bound (a driver stuck a minute shows as `driver not answering: true` instead).
+- A card that works while this says `unknown` and `gpu:` says `not by NVIDIA's library: <n>`: the library gives no reading, and CUDA is asked instead (#839).
+  `<n>` is NVIDIA's number (18: the driver was updated and the computer not restarted since; 4: no permission; 9: the driver is not loaded) or ours (-1: no
+  library; -2: a call still waits). A peer's is `room.card_unread` in `/api/admin/peers`. To see it here: `SWARMLLM_FAULT_CARD_UNREAD=18`.
 - `processor` is `inference::thermal`'s package sensor — Linux only for now (#440 stage B).
 - `holding back work for peers` names the cause (`card_at_target`, `card_protecting`,
   `processor_hot`, `driver_not_answering`) or `no`. While held, the capability says the node takes no

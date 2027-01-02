@@ -5,6 +5,8 @@
 //! over-replicated ones.
 
 pub mod canonical;
+#[cfg(any(feature = "candle-cuda", test))]
+pub(crate) mod card_by_cuda;
 mod coverage;
 pub(crate) mod demand_kept;
 mod download;

@@ -1709,6 +1709,38 @@ pub(crate) fn query_gpu_vram_free_mb() -> Option<u64> {
     super::nvml::first_card_memory().map(|m| m.total_mb.saturating_sub(m.used_mb))
 }
 
+/// [`query_gpu_vram_free_mb`], or what CUDA last said where NVIDIA's library gives
+/// no reading (`card_by_cuda`, up to a minute old): what this node's card budget
+/// and its word to the swarm are made of. A wait for memory to come back asks the
+/// library alone, for it needs this moment's figure.
+pub(crate) fn card_free_mb() -> Option<u64> {
+    card_memory_now_or_lately().map(|m| m.total_mb.saturating_sub(m.used_mb))
+}
+
+/// The memory in use behind [`card_free_mb`].
+pub(crate) fn card_used_mb() -> Option<u64> {
+    card_memory_now_or_lately().map(|m| m.used_mb)
+}
+
+fn card_memory_now_or_lately() -> Option<super::nvml::CardMemory> {
+    let read = super::nvml::first_card_memory();
+    #[cfg(feature = "candle-cuda")]
+    // A driver that does not answer one of them answers neither.
+    if read.is_none() && !super::nvml::still_not_answering(std::time::Duration::ZERO) {
+        return super::card_by_cuda::memory();
+    }
+    read
+}
+
+/// `swarmllm card-memory`: what the card holds, asked of CUDA by a program that
+/// ends (`card_by_cuda`).
+pub fn tell_the_cards_memory() -> std::io::Result<()> {
+    #[cfg(feature = "candle-cuda")]
+    return super::card_by_cuda::tell();
+    #[cfg(not(feature = "candle-cuda"))]
+    Err(std::io::Error::other("this build drives no card"))
+}
+
 /// Estimate the memory a segment (layer range) takes in `scope`'s memory, by
 /// scaling the whole model's estimate by the fraction of layers covered.
 ///
@@ -2036,7 +2068,7 @@ pub fn node_card_budget_mb(
 }
 
 pub fn compute_vram_budget(shared: &crate::daemon::SharedState) -> Option<u64> {
-    vram_budget_given_free(shared, query_gpu_vram_free_mb())
+    vram_budget_given_free(shared, card_free_mb())
 }
 
 /// [`compute_vram_budget`] from a free reading already taken (`None`:

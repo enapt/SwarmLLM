@@ -5070,6 +5070,7 @@ mod tests {
                 auto_manage: None,
                 updates_itself: None,
                 update_trouble: None,
+                card_unread: None,
                 last_run: None,
                 storage: None,
                 models_served: None,

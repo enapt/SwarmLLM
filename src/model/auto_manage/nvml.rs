@@ -34,6 +34,7 @@
 //! context: NVML opens none.
 
 use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void};
+use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -60,6 +61,10 @@ const NVML_ERROR_UNINITIALIZED: c_int = 1;
 const NVML_ERROR_DRIVER_NOT_LOADED: c_int = 9;
 const NVML_ERROR_FUNCTION_NOT_FOUND: c_int = 13;
 const NVML_ERROR_GPU_IS_LOST: c_int = 15;
+/// Ours, beside nvml.h's: the library could not be loaded, or lacks a call.
+const NO_LIBRARY: c_int = -1;
+/// Ours: a call is still waiting on the driver ([`READING_TIMEOUT`]).
+const STILL_WAITING: c_int = -2;
 const NVML_TEMPERATURE_GPU: c_uint = 0;
 /// `NVML_TEMPERATURE_THRESHOLD_ACOUSTIC_CURR` (5) and `…_GPS_CURR` (7): the
 /// temperature the driver holds the card at. `nvidia-smi -q`'s "GPU Target
@@ -142,7 +147,46 @@ pub(crate) fn first_card_name_and_memory() -> Option<(String, Option<CardMemory>
 
 /// The first card's memory.
 pub(crate) fn first_card_memory() -> Option<CardMemory> {
-    ask(|nvml| nvml.memory(nvml.device(0)?))
+    ask(|nvml| {
+        let read = nvml.device(0).and_then(|card| nvml.memory(card));
+        UNREAD.store(read.as_ref().err().copied().unwrap_or(0), Relaxed);
+        read
+    })
+}
+
+/// Why the card's memory was last not read: nvml.h's number, or one of ours below
+/// zero; 0 while it is read.
+static UNREAD: AtomicI32 = AtomicI32::new(0);
+
+/// Why the card's memory cannot be read now, `None` while it can. Told to the
+/// swarm (`NodeCapability::card_unread`): a working card that was offered as none
+/// left no word of it anywhere (2027-01-02).
+pub(crate) fn unread() -> Option<i32> {
+    let waiting = READER
+        .get()
+        .and_then(Option::as_ref)
+        .is_some_and(|reader| lock(&reader.running).outlived_its_bound);
+    let code = if waiting {
+        STILL_WAITING
+    } else {
+        UNREAD.load(Relaxed)
+    };
+    (code != 0).then_some(code)
+}
+
+/// [`unread`]'s number in words, for this computer's own log.
+#[cfg(any(feature = "candle-cuda", test))]
+pub(crate) fn what(code: i32) -> &'static str {
+    match code {
+        NO_LIBRARY => "the library could not be loaded",
+        STILL_WAITING => "the driver does not answer",
+        4 => "no permission",
+        NVML_ERROR_DRIVER_NOT_LOADED => "the driver is not loaded",
+        NVML_ERROR_FUNCTION_NOT_FOUND => "the library lacks a call",
+        NVML_ERROR_GPU_IS_LOST => "the card fell off the bus or is lost to the driver",
+        18 => "the driver was updated and the computer not restarted since",
+        _ => "the library refused",
+    }
 }
 
 /// The first card's CUDA compute capability, `(major, minor)`.
@@ -255,6 +299,17 @@ fn card_temperature(
     })
 }
 
+/// `SWARMLLM_FAULT_CARD_UNREAD=18`: the library answers this number instead of
+/// opening, as on a computer whose card works and cannot be read, which cannot be
+/// caused here. Unset in production; read once.
+fn fault_unread() -> Option<c_int> {
+    static CODE: OnceLock<Option<c_int>> = OnceLock::new();
+    *CODE.get_or_init(|| {
+        let said = std::env::var("SWARMLLM_FAULT_CARD_UNREAD").ok()?;
+        said.trim().parse().ok().filter(|code| *code != 0)
+    })
+}
+
 /// Where the library may be, in the order tried.
 fn library_paths() -> Vec<std::path::PathBuf> {
     #[cfg(windows)]
@@ -314,36 +369,54 @@ struct Nvml {
 }
 
 impl Nvml {
-    fn open() -> Option<Self> {
-        Self::open_from(library_paths())
+    fn open() -> Result<Self, c_int> {
+        match fault_unread() {
+            Some(code) => Err(code),
+            None => Self::open_from(library_paths()),
+        }
     }
 
-    fn open_from(paths: Vec<std::path::PathBuf>) -> Option<Self> {
-        paths.into_iter().find_map(|path| {
+    /// The first of `paths` that opens, else why the last one that loaded did not.
+    fn open_from(paths: Vec<std::path::PathBuf>) -> Result<Self, c_int> {
+        let mut why = NO_LIBRARY;
+        for path in paths {
             // SAFETY: NVIDIA's management library — the one `nvidia-smi` reads
             // through — loaded the way Ollama and PyTorch load it.
-            let library = unsafe { libloading::Library::new(&path) }.ok()?;
-            let nvml = Self::initialise(library)?;
-            tracing::debug!(
-                library = %path.display(),
-                "DIAG: the graphics card is read through NVML"
-            );
-            Some(nvml)
-        })
+            let opened = match unsafe { libloading::Library::new(&path) } {
+                Ok(library) => Self::initialise(library),
+                Err(e) => {
+                    tracing::debug!(library = %path.display(), error = %e, "DIAG: NVML not loaded");
+                    continue;
+                }
+            };
+            match opened {
+                Ok(nvml) => {
+                    tracing::debug!(
+                        library = %path.display(),
+                        "DIAG: the graphics card is read through NVML"
+                    );
+                    return Ok(nvml);
+                }
+                Err(code) => why = code,
+            }
+        }
+        Err(why)
     }
 
     /// The library's functions, and `nvmlInit_v2` called once; `None` where
     /// it lacks one this module cannot do without, or the driver refuses.
-    fn initialise(library: libloading::Library) -> Option<Self> {
+    fn initialise(library: libloading::Library) -> Result<Self, c_int> {
         fn function<T: Copy>(library: &libloading::Library, name: &[u8]) -> Option<T> {
             // SAFETY: every `T` asked for below is the C signature nvml.h
             // gives `name`.
             unsafe { library.get::<T>(name) }.ok().map(|f| *f)
         }
-        let init: PlainFn = function(&library, b"nvmlInit_v2\0")?;
-        let shutdown: PlainFn = function(&library, b"nvmlShutdown\0")?;
-        let count: CountFn = function(&library, b"nvmlDeviceGetCount_v2\0")?;
-        let handle: HandleFn = function(&library, b"nvmlDeviceGetHandleByIndex_v2\0")?;
+        let needed = NVML_ERROR_FUNCTION_NOT_FOUND;
+        let init: PlainFn = function(&library, b"nvmlInit_v2\0").ok_or(needed)?;
+        let shutdown: PlainFn = function(&library, b"nvmlShutdown\0").ok_or(needed)?;
+        let count: CountFn = function(&library, b"nvmlDeviceGetCount_v2\0").ok_or(needed)?;
+        let handle: HandleFn =
+            function(&library, b"nvmlDeviceGetHandleByIndex_v2\0").ok_or(needed)?;
         let name = function(&library, b"nvmlDeviceGetName\0");
         let memory_v2 = function(&library, b"nvmlDeviceGetMemoryInfo_v2\0");
         let memory_v1 = function(&library, b"nvmlDeviceGetMemoryInfo\0");
@@ -356,10 +429,8 @@ impl Nvml {
             .or_else(|| function(&library, b"nvmlDeviceGetCurrentClocksThrottleReasons\0"));
         // SAFETY: takes nothing; NVML counts its initialisations, and `Drop`
         // ends this one.
-        if unsafe { init() } != NVML_SUCCESS {
-            return None;
-        }
-        Some(Self {
+        answered(unsafe { init() })?;
+        Ok(Self {
             shutdown,
             count,
             handle,
@@ -496,7 +567,10 @@ impl Session {
     fn read<T>(&mut self, read: impl FnOnce(&Nvml) -> Result<T, c_int>) -> Option<T> {
         if self.nvml.is_none() && self.tried_at.is_none_or(|at| at.elapsed() >= REOPEN_AFTER) {
             self.tried_at = Some(Instant::now());
-            self.nvml = Nvml::open();
+            match Nvml::open() {
+                Ok(nvml) => self.nvml = Some(nvml),
+                Err(code) => UNREAD.store(code, Relaxed),
+            }
         }
         let answer = read(self.nvml.as_ref()?);
         match answer {
@@ -722,7 +796,9 @@ mod tests {
 
     #[test]
     fn no_library_reads_as_no_card() {
-        assert!(Nvml::open_from(vec!["/nonexistent/libnvidia-ml.so.1".into()]).is_none());
+        let nowhere = vec!["/nonexistent/libnvidia-ml.so.1".into()];
+        assert_eq!(Nvml::open_from(nowhere).err(), Some(NO_LIBRARY));
+        assert_eq!(what(NO_LIBRARY), "the library could not be loaded");
         let mut session = Session {
             tried_at: Some(Instant::now()),
             ..Session::default()

@@ -189,6 +189,7 @@ pub(super) fn capability(ceiling_mb: Option<u64>, disk_mb: u64) -> NodeCapabilit
         auto_manage: None,
         updates_itself: None,
         update_trouble: None,
+        card_unread: None,
         last_run: None,
         storage: None,
         models_served: None,

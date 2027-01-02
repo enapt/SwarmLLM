@@ -2063,7 +2063,8 @@ The module is split into: `manager.rs` (struct + run loop + housekeeping),
 `vram.rs` (VRAM budget utilities), `coverage.rs` (carrying, below), `target_hold.rs` (the
 highest replica target of the last 24 h, which prune sheds against, #286), `demand_kept.rs`
 (the demand figures across a restart, #491), `room_lost.rs` (the least room the disk had when it
-forced a give-back in the last 24 h, which fetches keep to, #666), `part_moves.rs` (the parts
+forced a give-back in the last 24 h, which fetches keep to, #666), `nvml.rs` and `card_by_cuda.rs` (what the
+card holds, by NVIDIA's library or, where it is silent, by CUDA, #839), `part_moves.rs` (the parts
 this computer's own rules took and gave back in the last week, and why: a part given back is not
 fetched straight back, #682), `outside_runs.rs` (the models
 people run outside the swarm this computer's card took a run of, one a day, #669), `whole_runs.rs`
@@ -3114,7 +3115,8 @@ User guide: `docs/book/src/api/claude-subscription.md` (configuration, setup, re
   downloads or removals — a part that came from other computers with `kbps` and `from_several`. `planned_runs` is the
   run of each model its own placement gave it (`model_id`, `start`, `end`; at most 8, `coverage::card_ranges`), beside
   `room`: what it plans and loads by in its own word (`card_budget_mb`, `card_room_mb`, `beside_card_mb`,
-  `memory_ceiling_mb`; each `null` from a release that does not say). `active_requests` is what it was running at its last
+  `memory_ceiling_mb`; each `null` from a release that does not say; `card_unread` is why NVIDIA's library does not read
+  its card, `null` while it does, #839). `active_requests` is what it was running at its last
   health answer. Display only; `examples/fleet_report.py` reads them for every peer. `rtt_minima` is the minimum
   round trip the peer published to each of its nearest peers (`peer`, `ms` rounded up to 5 ms, `samples`) with
   `both_ends_ms`, the pair as a region reads it (`SharedState::pair_min_rtt_ms`: the larger of both ends' word, or

@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #839**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #840**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -47,6 +47,7 @@ and a model-independent speed lever every night that reaches processors and the 
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
+- **Owed from the next release, first**: #839 (is Australia's card offered again?).
 - **Owed from v0.3.373, first**: #836 (does Australia take Qwen4 35B-A3B, then the 27B?), the M4's long prompts in pieces of 512 (#1).
 - **Owed from v0.3.372**: what the reported virtual machine's host gives back now (#793: `host_asked`, tens of seconds); `expert_banks` of a split's part (#366 (5)).
 - **Owed from v0.3.370**: on somebody else's computer, a mixture beside a card (#366 (5): `a bank's step timed both ways`), a long question beside one (#829) and a chat's next turn (#830).
@@ -3141,18 +3142,14 @@ into free room and the room of models worth less, and keeps it while people run 
 - *Not built*: a second advertised figure (it reads what this owner runs, #389 (a)), giving a lower build of a model back
   because a better one stands complete elsewhere, whole-model restores, a global rebalancer.
 
-#### #838 — Questions sent back to back never get the card's recorded steps, and a mixture writes a third slower for it
-`P2` · card decode / agents · **OPEN** — 2027-01-02 · related: #428, #367 (d), #366 (5)
+#### #839 — The largest card of the swarm was offered as none: NVIDIA's library gave no reading, and nothing said so
+`P1` · placement / split speed · **BUILT — field read left** — 2027-01-02 · related: #490, #481, #836; evidence: `docs/invariants/memory.md` "A card that works and that the library does not read"
 
-**Now:** a reply makes no graph of its own (`cuda_graph::DecodeGraph::may_make_graph`, since 2026-11-18: one made inside a
-reply held it for seconds); the worker records them when it is idle (`model_worker::warm_check_widths`, 0.65-0.71 s for 11-12 widths of
-Qwen3 30B-A3B beside an 8 GB card). A client that leaves no pause, an agent or a batch job, never lets it. Measured on v0.3.373,
-128 tokens, four replies each: 45-54 tok/s with no pause, 61-72 after one. A dense 7B lost less (60-64 against 67-70, 2026-11-18).
+**Seen** on v0.3.373, from its node's start: Australia (`aa3d1e66`, 12 GB) told its peers 0 MB free, so a split gave it processor layers only; asked alone it wrote at 91 tok/s on the card.
+**Built**: CUDA is asked where the library is silent, a worker by the context it has, and the library's own number crosses as `room.card_unread`.
 
-**Next:** record after the FIRST reply although a question waits (once, under a second, where the shapes are small), or hand
-it out one width between two questions; time the first question after it. Both a mixture and a dense model, asked with
-`stream_bench.py` without `--settle`. A chat with a person has its pause: nothing to gain there.
-**Keep:** never inside a reply (0.3-8.2 s a graph on the 7B, `v0.3.299-alpha-ab-card-1620`).
+**Next:** once that computer runs a release carrying it: its number in `/api/admin/peers` (18 = its owner has to restart it), its `card_budget_mb` there again, and
+card layers in a split. Then: its temperatures come from the same library, so heat holds no work back there; is that worth a word to its owner?
 
 #### #836 — The two models people run most were refused while the largest card kept smaller ones
 `P1` · placement / the models between · **PARTIAL** (built 2027-01-01; residual: read it on the fleet) — 2027-01-01 · related: #669, #787, #788, #637

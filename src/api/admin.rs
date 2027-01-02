@@ -387,6 +387,7 @@ pub fn serialize_peer_to_json(
                 "card_room_mb": cap.and_then(|c| c.card_room_mb),
                 "beside_card_mb": cap.and_then(|c| c.machine_room_beside_card_mb),
                 "memory_ceiling_mb": cap.and_then(|c| c.model_memory_ceiling_mb),
+                "card_unread": cap.and_then(|c| c.card_unread),
             }),
         );
         // On a virtual machine whose host holds much of its memory: what came
@@ -1167,17 +1168,20 @@ pub async fn diagnostics(
         match &ss.gpu_info {
             Some(g) => {
                 // Free memory is read now — a figure kept from startup was stale
-                // the moment a model loaded. `nvidia-smi` blocks for ~90 ms.
-                let free = tokio::task::spawn_blocking(
-                    crate::model::auto_manage::vram::query_gpu_vram_free_mb,
-                )
-                .await
-                .ok()
-                .flatten()
-                .map_or_else(
-                    || "free unreadable".to_string(),
-                    |mb| format!("{mb} MB free now"),
-                );
+                // the moment a model loaded. Waits on the driver, 10 s at most.
+                let free =
+                    tokio::task::spawn_blocking(crate::model::auto_manage::vram::card_free_mb)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map_or_else(
+                            || "free unreadable".to_string(),
+                            |mb| format!("{mb} MB free now"),
+                        );
+                let free = match crate::model::auto_manage::nvml::unread() {
+                    Some(code) => format!("{free} (not by NVIDIA's library: {code})"),
+                    None => free,
+                };
                 let _ = writeln!(
                     out,
                     "  gpu: {} ({} MB total, {free}, backend {})",
@@ -3170,13 +3174,13 @@ pub(crate) fn detect_hardware(shared_state: &crate::daemon::SharedState) -> serd
     let used_disk_mb = total_disk_mb.saturating_sub(available_disk_mb);
 
     // The card's name and size from startup detection; how much of it is in
-    // use is read live (nvidia-smi), and unknown stays unknown. Falls back to
-    // nvidia-smi for all three when gpu_info is None (e.g. non-CUDA build).
+    // use is read live, and unknown stays unknown. NVIDIA's library gives all
+    // three when gpu_info is None (e.g. non-CUDA build).
     let (gpu_name, gpu_vram_mb, gpu_vram_used_mb) = match &shared_state.gpu_info {
         Some(gpu) => (
             Some(gpu.name.clone()),
             Some(gpu.vram_total_mb),
-            crate::model::auto_manage::vram::query_gpu_vram_used(),
+            crate::model::auto_manage::vram::card_used_mb(),
         ),
         None => {
             // One reading, not two: this branch used to ask for the name and

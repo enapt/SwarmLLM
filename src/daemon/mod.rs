@@ -246,6 +246,17 @@ impl Daemon {
             &shared_state.api_key,
         );
 
+        // Where NVIDIA's library does not say what the card holds, CUDA is asked
+        // (`auto_manage::card_by_cuda`), and between two answers this node's own
+        // models are followed by their charges.
+        #[cfg(feature = "candle-cuda")]
+        if shared_state.gpu_info.is_some() {
+            let pool = Arc::downgrade(&shared_state.model_process_pool);
+            crate::model::auto_manage::card_by_cuda::ask_cuda_beside(move || {
+                pool.upgrade().map_or(0, |pool| pool.vram_committed_mb())
+            });
+        }
+
         // Every HTTP client this node builds reads "Local network only" from
         // here (`http::OfflineGated`, #564), at each lookup. Weak: the reader
         // must not keep the state alive past shutdown.

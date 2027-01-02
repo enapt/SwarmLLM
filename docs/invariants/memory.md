@@ -7095,6 +7095,27 @@ timed-out process and KEPT it (a process blocked in the driver dies only when th
 `BoundedCommand` still runs `busctl` and `powershell` that way (test
 `a_reading_that_does_not_answer_is_unknown_and_never_asked_twice_at_once`).
 
+**A card that works and that the library does not read (2027-01-02, FUTURE_WORK #839).** The 12 GB card of the swarm's largest computer was offered as
+0 MB free from the minute its node restarted on v0.3.373, with no budget and no room stated, and wrote a 4B model at 91 tok/s when asked alone: NVML gave
+no reading, CUDA worked. Nothing of ours had changed there since v0.3.370; the cause on that computer is not known, for nothing that crossed the wire said
+it. What one missing reading did:
+- *To its peers*: no card room (`vram_available_mb` 0), so a split gave it processor layers only, priced at its card's speed, while the plans for what it
+  should hold took its whole card as free (`card_budget_mb` absent = the total).
+- *To itself*: other programs counted as nothing; the loader kept no room for a conversation and refused no question for room.
+- *To its owner*: nothing. The reading failed in silence.
+
+Now `vram::card_free_mb` asks CUDA where the library is silent: `auto_manage::card_by_cuda` starts `swarmllm card-memory`, which opens a context, prints what
+the card holds and ends, once a minute at most, never while a driver call is stuck. The daemon still holds no context (137 MB). Between two readings its own
+models are followed by their charges: one unloaded since is not another program's. A load is charged before it takes its memory, so other programs are believed
+to hold LESS only where the charge stood between two readings (`Read::of`), and an answer the charges moved across is asked again. A worker asks the context it
+has (`loader::card_free_bytes`).
+A wait for memory to come back (`process_pool`, `pictures_read`) still asks the library alone: it needs this moment's figure. The library's own number is said
+once in the log and crosses as `NodeCapability::card_unread` (18 = the driver was updated and the computer not restarted since; -1 no library, -2 no answer).
+To see it here: `SWARMLLM_FAULT_CARD_UNREAD=18`.
+
+Prior art: Ollama 0.9 asks NVML, then CUDA's driver; PyTorch's `device_count` falls back from NVML to CUDA with a warning; llama.cpp asks CUDA alone. Ollama
+now keeps its last figure where every reading fails.
+
 **Placement while the driver is not answering (v0.3.230, FUTURE_WORK #220 (2)).** A worker started
 on the card during a reset blocks in its context creation for as long as the reset takes, so
 `vram::graphics_driver_not_answering` puts new workers on the processor
