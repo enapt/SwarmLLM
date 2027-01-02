@@ -4088,11 +4088,10 @@ llama.cpp. Granite 4.2 runs; Qwen3-VL and Qwen2.5-VL run text only. `qwen3next` 
 `qwen4exp` (Qwen4, Qwen3.8-Flash-Next) is #788; `glm5-next` is held (no reference to port). `spark2_5` is a family, not a
 mapping. **Muse Glimmer 30B** (`muse-glimmer`) runs since 2026-12-27, its replies llama.cpp's on the real file (`docs/invariants/inference.md` § "Muse Glimmer"). **Inkling 2 Mini** (`inkling2`) runs since 2027-01-01, whole on one computer: llama.cpp's words on the real
 file, 19 tok/s on an 8 GB card where llama.cpp writes 15-17, and up to 31 with its makers' helper since 2027-01-02 (same document § "Inkling 2"). A split of it waits for its residual streams to cross. **LFM2 / LFM2.5** (`lfm2`, `lfm2moe`) run since 2027-01-02, checked on the real
-1.2B and 24B-A2B (same document § "LFM2"). **Mistral 3** (`mistral3`: Ministral 3 3B/8B/14B, Devstral Small 2 24B) runs since 2027-01-02,
+1.2B and 24B-A2B, and **LFM3** (`lfm3`, 1.7B) since the same day (same document § "LFM2"). **Mistral 3** (`mistral3`: Ministral 3 3B/8B/14B, Devstral Small 2 24B) runs since 2027-01-02,
 checked on the real 3B (same document § "Mistral 3"). **Hunyuan** (`hunyuan-dense`: Instruct 0.5B-7B, the Hy-MT translators) runs since 2027-01-02,
 checked on two real 1.8B files (same document § "Hunyuan"). Much downloaded in December 2026 and unknown here, in the order they are worth building
-(downloads a month on HuggingFace, lines estimated from llama.cpp's source): `lfm3` (1.7B; 5M; ~250),
-`k2-horizon` (7B, 32B; 2.2M; 300-500), `nemochonk` (Mistral 5 Nano, 95B with 7B active, 27-53 GB; 12.5M; 2,000-3,000: the one that suits
+(downloads a month on HuggingFace, lines estimated from llama.cpp's source): `k2-horizon` (7B, 32B; 2.2M; 300-500), `nemochonk` (Mistral 5 Nano, 95B with 7B active, 27-53 GB; 12.5M; 2,000-3,000: the one that suits
 three home cards best), `nemotron_h_moe` (30B-A3B; 3.4M; ~2,000, Mamba-2). DeepSeek-V4.1-Flash (755B) is no home model.
 
 **Next:** One REAL qwen3next file's reply against llama.cpp (bartowski Q2_K 28.2 GB or larger, on two cards or swarm

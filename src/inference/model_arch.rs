@@ -93,7 +93,8 @@ pub enum ModelArch {
     /// from its third layer on; llama.cpp `lfm2.cpp`, `lfm-base.cpp`, one graph for both):
     /// three layers in four are a gated convolution over the last words
     /// (`layers::short_conv`) and attend nothing, the others plain attention with normed
-    /// queries and keys.
+    /// queries and keys. And LFM3 (`lfm3`; `lfm3.cpp`), the same with seven taps, a window on
+    /// every other attending layer, a gate a head and a norm behind both halves of a layer.
     Lfm2,
     /// Tencent's Hunyuan (`hunyuan-dense`: Hunyuan 0.5B-7B Instruct, and the translation models
     /// Hunyuan-MT and Hy-MT; llama.cpp `hunyuan-dense.cpp`, which is `hunyuan-vl.cpp`'s graph):
@@ -148,7 +149,7 @@ impl ModelArch {
             "qwen3next" => ModelArch::Qwen3Next,
             "qwen4exp" => ModelArch::Qwen4,
             "inkling2" | "inkling2_loop" => ModelArch::Inkling2,
-            "lfm2" | "lfm2moe" => ModelArch::Lfm2,
+            "lfm2" | "lfm2moe" | "lfm3" => ModelArch::Lfm2,
             "hunyuan-dense" => ModelArch::Hunyuan,
             "gpt-oss" => ModelArch::GptOss,
             "muse-glimmer" => ModelArch::MuseGlimmer,
@@ -327,7 +328,8 @@ impl ModelArch {
     ///
     /// **LFM2 passed its own** (2027-01-02): a real 1.2B's weights as plain half precision
     /// score on the card as llama.cpp's do, to six digits at 120 places of 120, and at
-    /// Q4_K_M it stands as near that as llama.cpp's own Q4_K_M does.
+    /// Q4_K_M it stands as near that as llama.cpp's own Q4_K_M does. **LFM3 did too**: the real
+    /// 1.7B in its makers' half precision chooses llama.cpp's next word at 600 places of 600.
     ///
     /// **Hunyuan passed its own** (2027-01-02): the real 1.8B and the translator Hy-MT2 1.8B, as
     /// plain half precision, choose llama.cpp's next word at 600 places of 600 of a long text, and
@@ -432,6 +434,7 @@ impl ModelArch {
             "inkling2_loop",
             "lfm2",
             "lfm2moe",
+            "lfm3",
             "hunyuan-dense",
         ]
     }

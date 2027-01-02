@@ -656,7 +656,7 @@ fn attention_output_bias<R: std::io::Read + std::io::Seek>(
         .map_err(|e| SwarmError::Internal(format!("{name}: {e}")))
 }
 
-/// The gate on the attention's output (`attn_gate.weight`: Muse Glimmer), where
+/// The gate on the attention's output (`attn_gate.weight`: Muse Glimmer, LFM3), where
 /// the file has one. A present tensor that fails to read is an error, never an
 /// absence.
 fn attention_gate<R: std::io::Read + std::io::Seek>(
@@ -2958,7 +2958,7 @@ impl SplitModel {
             )?)
         } else if is_last {
             let name = match model_arch {
-                ModelArch::Lfm2 => lfm2::OUTPUT_NORM,
+                ModelArch::Lfm2 => lfm2::output_norm(ct),
                 _ => "output_norm.weight",
             };
             let norm_tensor = ct

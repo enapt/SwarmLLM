@@ -18,7 +18,9 @@ Usage:
 
 Environment: QUANT=f32 (default), f16 or q8; MOE=0 for the family without experts;
 SMALL=1 for a file small enough to keep (`tests/fixtures/lfm2moe_tiny.gguf` is SMALL=1
-QUANT=f16, read by `split::tests::lfm2`).
+QUANT=f16, read by `split::tests::lfm2`). LFM3=1 makes an `lfm3` (`tests/fixtures/lfm3_tiny.gguf`,
+SMALL=1 QUANT=f16 too): seven taps, every other attending layer over a window of 8, a gate a head,
+norms behind both halves of every layer, a factor list for the other attending layers' rotation.
 """
 import os
 import sys
@@ -28,16 +30,18 @@ import gguf
 
 out = sys.argv[1]
 rng = np.random.default_rng(20270102)
-moe = os.environ.get("MOE", "1") == "1"
+lfm3 = os.environ.get("LFM3") == "1"
+moe = os.environ.get("MOE", "1") == "1" and not lfm3
 small = os.environ.get("SMALL") == "1"
 quant = os.environ.get("QUANT", "f32")
-arch = "lfm2moe" if moe else "lfm2"
+arch = "lfm3" if lfm3 else "lfm2moe" if moe else "lfm2"
 
 n_embd, n_head, n_head_kv = (32, 2, 1) if small else (128, 4, 2)
 n_ff, n_ff_exp = (64, 32) if small else (256, 64)
 n_expert, n_expert_used = (4, 2) if small else (8, 3)
-n_layer, n_dense, taps = 6, 2, 3
-attends = {2, 5}
+n_layer, n_dense, taps = 6, 2, 7 if lfm3 else 3
+attends = {2, 4, 5} if lfm3 else {2, 5}
+windowed = {4} if lfm3 else set()
 head_dim = n_embd // n_head
 kinds = {"f32": gguf.GGMLQuantizationType.F32, "f16": gguf.GGMLQuantizationType.F16, "q8": gguf.GGMLQuantizationType.Q8_0}
 Q = kinds[quant]
@@ -58,7 +62,11 @@ w.add_feed_forward_length(n_ff)
 w.add_head_count(n_head)
 w.add_head_count_kv([n_head_kv if i in attends else 0 for i in range(n_layer)])
 w.add_layer_norm_rms_eps(1e-5)
-w.add_rope_freq_base(1e7)
+w.add_rope_freq_base(1e6 if lfm3 else 1e7)
+if lfm3:
+    w.add_float32("lfm3.rope.freq_base_swa", 1e4)
+    w.add_sliding_window(8)
+    w.add_sliding_window_pattern([i in windowed for i in range(n_layer)])
 w.add_vocab_size(len(pieces))
 w.add_uint32(f"{arch}.shortconv.l_cache", taps)
 if moe:
@@ -93,11 +101,18 @@ def put(name, arr, q=F32):
 
 # numpy shape is ggml's ne reversed.
 put("token_embd.weight", t((len(pieces), n_embd), 0.4), Q)
-put("token_embd_norm.weight", 1.0 + t((n_embd,), 0.1))
+put("output_norm.weight" if lfm3 else "token_embd_norm.weight", 1.0 + t((n_embd,), 0.1))
+if lfm3:
+    put("rope_freqs.weight", np.linspace(1.0, 8.0, head_dim // 2, dtype=np.float32))
 for i in range(n_layer):
     p = f"blk.{i}"
     put(f"{p}.attn_norm.weight", 1.0 + t((n_embd,), 0.1))
     put(f"{p}.ffn_norm.weight", 1.0 + t((n_embd,), 0.1))
+    if lfm3:
+        put(f"{p}.post_attention_norm.weight", 1.0 + t((n_embd,), 0.1))
+        put(f"{p}.post_ffw_norm.weight", 1.0 + t((n_embd,), 0.1))
+    if lfm3 and i in attends:
+        put(f"{p}.attn_gate.weight", t((n_head, n_embd), 0.25), Q)
     if i in attends:
         put(f"{p}.attn_q.weight", t((n_embd, n_embd), 0.25), Q)
         put(f"{p}.attn_k.weight", t((n_head_kv * head_dim, n_embd), 0.25), Q)

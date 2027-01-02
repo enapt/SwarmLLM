@@ -6189,8 +6189,9 @@ pub(crate) struct LayerWeights {
     /// both attention paths project. `None` for most families.
     pub(crate) attention_bo: Option<Tensor>,
     /// `blk.N.attn_gate`: read off the layer's normed INPUT, its sigmoid
-    /// multiplies the attention's output before [`Self::attention_wo`] — Muse
-    /// Glimmer (llama.cpp `muse-glimmer.cpp`, as `afmoe.cpp`). Applied in
+    /// multiplies the attention's output before [`Self::attention_wo`] — a
+    /// number a channel in Muse Glimmer (llama.cpp `muse-glimmer.cpp`, as
+    /// `afmoe.cpp`), one a head in LFM3 (`lfm3.cpp`). Applied in
     /// [`Self::output_projection`]. `None` for every other family here.
     pub(crate) attn_gate: Option<QMatMul>,
     /// The layer's attention sinks ([`AttentionSinks`]: gpt-oss), handed to
@@ -6484,7 +6485,9 @@ impl LayerWeights {
             }
         }
 
-        // Column-parallel too: the gate has one value for each head's output.
+        // Column-parallel too: the gate has one value for each channel of the
+        // output (one a head, LFM3's, never comes here: the scheduler cuts no
+        // model in width that keeps a state beside its caches).
         if let Some(gate) = &self.attn_gate {
             self.attn_gate = Some(gate.narrow_tp(1, head_offset, head_len, device)?);
         }
@@ -9657,6 +9660,18 @@ impl LayerWeights {
         )
     }
 
+    /// The attention's output `y`, as far as its gate is `open`: a number for each channel
+    /// (Muse Glimmer) or one for each head (LFM3).
+    fn opened(&self, y: Tensor, open: Tensor) -> CandleResult<Tensor> {
+        if self.head_dim == 1 || open.dim(2)? != self.n_head {
+            return y * open;
+        }
+        let (requests, rows, width) = y.dims3()?;
+        y.reshape((requests, rows, self.n_head, self.head_dim))?
+            .broadcast_mul(&open.unsqueeze(3)?)?
+            .reshape((requests, rows, width))
+    }
+
     /// The attention's output projection of `y` `[b, seq, n_head * head_dim]`:
     /// the gate `x`, the attention's own input, opens ([`Self::attn_gate`]),
     /// `attention_wo`, any adapter's delta, then the output bias
@@ -9673,7 +9688,7 @@ impl LayerWeights {
             Some(gate) => crate::inference::prof::timed!(P::AttnOut, {
                 gate.forward(x)
                     .and_then(|g| candle_nn::ops::sigmoid(&g))
-                    .and_then(|open| y * open)
+                    .and_then(|open| self.opened(y, open))
             })?,
             None => y,
         };
@@ -10040,6 +10055,15 @@ mod batched_attention_tests {
         let batch =
             |lw: &LayerWeights| in_one_stack(lw, &xb, &[0, 0], &mut [None, None], 64).unwrap();
         close(&batch(&gated), &(batch(&open) * gate(&xb)).unwrap());
+
+        // One number a head (LFM3) opens all of that head's channels.
+        let mut by_head = open.clone();
+        by_head.attn_gate = Some(qmm(64, 2, &dev));
+        let opened = by_head.attn_gate.as_ref().unwrap().forward(&x).unwrap();
+        let opened = candle_nn::ops::sigmoid(&opened).unwrap();
+        let of_head = |h: usize| opened.narrow(2, h, 1).unwrap().repeat((1, 1, 32)).unwrap();
+        let opened = Tensor::cat(&[of_head(0), of_head(1)], 2).unwrap();
+        close(&one(&by_head), &(one(&open) * opened).unwrap());
 
         let count = |lw: LayerWeights| LayerVariant::Dense(lw).projections_mut().len();
         assert_eq!(count(gated.clone()), count(open.clone()) + 1);

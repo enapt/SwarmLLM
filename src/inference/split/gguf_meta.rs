@@ -630,6 +630,8 @@ impl SlidingWindow {
             "muse-glimmer" => (0, 4),
             // Inkling 2 names both, a flag a layer (`inkling2.cpp`).
             "inkling2" | "inkling2_loop" => (0, 6),
+            // LFM3 as well; every other layer that attends, as released.
+            "lfm3" => (0, 4),
             _ => return None,
         };
         let size = ct
@@ -1019,21 +1021,24 @@ fn recurrent_layer_markers(layer_idx: usize) -> [String; 2] {
     ["ssm_conv1d", "shortconv.conv"].map(|what| format!("blk.{layer_idx}.{what}.weight"))
 }
 
-/// The part of an LFM2 file this build does not run, or `None`: llama.cpp's
-/// `lfm2.cpp` reads each of these, and its `lfm2` also carries models that
-/// rank or embed (a head of their own, every row reading both ways).
+/// The part of an LFM2 or LFM3 file this build does not run, or `None`: llama.cpp's
+/// `lfm2.cpp` and `lfm3.cpp` read each of these, and both also carry models that
+/// rank, embed or decide (a head of their own, rows reading both ways).
 fn unbuilt_lfm2_part(ct: &gguf_file::Content) -> Option<&'static str> {
     let arch = gguf_arch_str(ct);
-    if !matches!(arch.as_str(), "lfm2" | "lfm2moe") {
+    if !matches!(arch.as_str(), "lfm2" | "lfm2moe" | "lfm3") {
         return None;
     }
     let value = |key: &str| ct.metadata.get(&format!("{arch}.{key}"));
-    if value("attention.sliding_window")
-        .and_then(count)
-        .unwrap_or(0)
-        > 0
-    {
+    let window = value("attention.sliding_window").and_then(count);
+    if arch != "lfm3" && window.unwrap_or(0) > 0 {
         return Some("a sliding window");
+    }
+    let pattern = value("attention.sliding_window_pattern");
+    if arch == "lfm3"
+        && !(window.unwrap_or(0) > 0 && matches!(pattern, Some(gguf_file::Value::Array(_))))
+    {
+        return Some("windows this build cannot follow");
     }
     if value("attention.causal").and_then(|v| v.to_bool().ok()) == Some(false) {
         return Some("rows that read both ways");
@@ -1058,7 +1063,13 @@ fn unbuilt_lfm2_part(ct: &gguf_file::Content) -> Option<&'static str> {
             None => keeps_kv.get(layer).is_some_and(|s| s.n_kv_head > 0),
         }
     };
-    let whole = (2..=64).contains(&taps) && (0..layers).all(as_said);
+    // LFM3 norms both halves' outputs or neither.
+    let named = |layer: usize, what: &str| {
+        ct.tensor_infos
+            .contains_key(&format!("blk.{layer}.{what}.weight"))
+    };
+    let normed = |layer| named(layer, "post_attention_norm") == named(layer, "post_ffw_norm");
+    let whole = (2..=64).contains(&taps) && (0..layers).all(|l| as_said(l) && normed(l));
     (!whole).then_some("convolutions this build cannot follow")
 }
 
@@ -3978,6 +3989,12 @@ pub(super) mod sliding_window_tests {
                 "attention.causal",
                 Bool(false),
                 "rows that read both ways",
+            ),
+            (
+                "lfm3",
+                "attention.sliding_window",
+                U32(256),
+                "windows this build cannot follow",
             ),
             ("mistral3", "expert_count", U32(8), "experts"),
             ("hunyuan-dense", "expert_count", U32(8), "experts"),

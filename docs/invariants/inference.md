@@ -16071,6 +16071,30 @@ At Q4_K_M the yardstick is the half-precision file: llama.cpp's own Q4_K_M stand
 0.985522 with 117 on the card. So a 4-bit file's spread is the rounding of its products and not the family's arithmetic. **A copy of the file in
 half precision is the quick way to tell the two apart** (`llama-quantize --allow-requantize <file> <out> F16`): no product rounds its input then.
 
+### LFM3: the same with a window, a gate a head and a norm behind every half (2027-01-02)
+
+`lfm3` (LFM3 1.7B) runs as `ModelArch::Lfm2`; what differs is read off the file (prior art: llama.cpp `lfm3.cpp`):
+- **Seven taps** a channel, so six rows are kept a layer. Nothing counted on three.
+- **Every other attending layer sees the last 256 positions** and turns at a base of 10,000; the others at 1,000,000 with the file's factor list, which is theirs
+  alone (`split::rope`, `file_factors`). A file without the pattern is refused.
+- **`attn_gate` opens a whole head** (one number a head, before the output projection: `LayerWeights::opened`); Muse Glimmer's opens a channel.
+- **A norm behind both halves of every layer**, those without attention too (`ShortConv::after`); the last norm has its plain name.
+- A model that decides (`attention.causal` false) is refused. Its prompt opens the scratchpad; its calls are Qwen's XML, read already.
+
+Against llama.cpp on the real 1.7B (132 words' pieces; and 2,792, read 512 at a time, their last 600):
+
+| file | where | against | cosine, median / worst | same first word |
+|---|---|---|---|---|
+| the makers' F16 | processor, full-precision cache | llama.cpp on the same | 1.000000 / 0.999999 | 132 of 132 |
+| the same, 2,792 pieces | the same | the same | 1.000000 / 0.999999 | 600 of 600 |
+| Q4_K_M | our card | the F16 | 0.993558 / 0.921135 | 117 of 132 |
+| the same | our processor | the same | 0.993083 / 0.946141 | 117 of 132 |
+| the same | llama.cpp's processor | the same | 0.992974 / 0.929414 | 118 of 132 |
+| the same, 2,792 pieces | our card | llama.cpp at Q4_K_M | 0.999141 / 0.990489 | 600 of 600 |
+
+The tiny file (`lfm3_tiny.*`) fails with the window or the second rotation left out (0.999685 and 0.999570 where 0.9999 is asked). Through a real node on an 8 GB card: a
+call with its two arguments, a second turn, a word found in a log of 12,433 pieces, 400 tokens in 3.5 s.
+
 ## Mistral 3: Mistral's layers, a lift that is taken back and queries that grow with their place (2027-01-02, FUTURE_WORK #390)
 
 **What it is.** `mistral3` is Ministral 3 (3B, 8B, 14B) and Devstral Small 2 (24B): Mistral's layers as they were, with two lines of the header

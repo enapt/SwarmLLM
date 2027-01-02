@@ -3416,50 +3416,64 @@ fn ministral_3_renders_as_jinja2_renders_it() {
     assert_eq!(render(&messages, Some(&tools)), expected["tools"]);
 }
 
-/// Hunyuan 1.8B Instruct's own template (2027-01-02) against jinja2's render of the same
-/// conversations, byte for byte (`fixtures/hunyuan_dense_renders.json`): bare, with thinking
-/// turned off, with a system turn, and with tools, a call and its answer. Each ends on a turn
-/// whose reply comes inside `<answer>` tags.
+/// Hunyuan 1.8B Instruct's own template and LFM3 1.7B's (2027-01-02) against jinja2's renders of
+/// the same conversations, byte for byte (`fixtures/*_renders.json`): bare, with thinking turned
+/// off, with a system turn, and with tools, a call and its answer. Hunyuan's replies then come
+/// inside `<answer>` tags; LFM3's begin inside a scratchpad the prompt has opened.
 #[test]
-fn hunyuan_renders_as_jinja2_renders_it() {
-    let template = include_str!("fixtures/hunyuan_dense_gguf_shipped.jinja");
-    let expected: std::collections::HashMap<String, String> =
-        serde_json::from_str(include_str!("fixtures/hunyuan_dense_renders.json")).unwrap();
-    let render = |messages: &[ChatMessage], tools: Option<&[serde_json::Value]>, thinks: bool| {
-        let vars = thinking(false);
-        let (bos, eos) = ("<｜hy_begin▁of▁sentence｜>", "<｜hy_place▁holder▁no▁2｜>");
-        let prompt = super::build_prompt_with_model(
-            messages,
-            Some(template),
-            bos,
-            eos,
-            None,
-            tools,
-            (!thinks).then_some(&vars),
-        );
-        let opened = crate::inference::PromptOpened::of(&prompt);
-        assert_eq!(opened, crate::inference::PromptOpened::Answer);
-        prompt
-    };
-    assert_eq!(render(&bare_user(), None, true), expected["plain"]);
-    assert_eq!(render(&bare_user(), None, false), expected["no_thinking"]);
-    let system = ChatMessage {
-        role: Role::System,
-        content: "You are helpful.".into(),
-        images: vec![],
-        tool: Default::default(),
-    };
-    let mut with_system = bare_user();
-    with_system.insert(0, system.clone());
-    assert_eq!(render(&with_system, None, true), expected["system"]);
-    let (mut messages, tools) = weather_tool_conversation();
-    messages.insert(0, system);
-    assert_eq!(render(&messages, Some(&tools), true), expected["tools"]);
-    messages.truncate(4);
-    assert_eq!(
-        render(&messages, Some(&tools), true),
-        expected["tool_answer"]
+fn hunyuan_and_lfm3_render_as_jinja2_renders_them() {
+    use crate::inference::{PromptOpened, REASONING_BLOCKS};
+    let think = PromptOpened::Inside(REASONING_BLOCKS[0]);
+    let hunyuan = (
+        include_str!("fixtures/hunyuan_dense_gguf_shipped.jinja"),
+        include_str!("fixtures/hunyuan_dense_renders.json"),
+        ["<｜hy_begin▁of▁sentence｜>", "<｜hy_place▁holder▁no▁2｜>"],
+        [PromptOpened::Answer, PromptOpened::Answer],
     );
+    let lfm3 = (
+        include_str!("fixtures/lfm3_gguf_shipped.jinja"),
+        include_str!("fixtures/lfm3_renders.json"),
+        ["<|startoftext|>", "<|im_end|>"],
+        [think, PromptOpened::Nothing],
+    );
+    for (template, expected, [bos, eos], [thinking_on, thinking_off]) in [hunyuan, lfm3] {
+        let expected: std::collections::HashMap<String, String> =
+            serde_json::from_str(expected).unwrap();
+        let render = |messages: &[ChatMessage], tools: Option<&[serde_json::Value]>, off: bool| {
+            let vars = thinking(false);
+            let prompt = super::build_prompt_with_model(
+                messages,
+                Some(template),
+                bos,
+                eos,
+                None,
+                tools,
+                off.then_some(&vars),
+            );
+            let opened = if off { thinking_off } else { thinking_on };
+            assert_eq!(PromptOpened::of(&prompt), opened, "{bos}");
+            prompt
+        };
+        assert_eq!(render(&bare_user(), None, false), expected["plain"]);
+        assert_eq!(render(&bare_user(), None, true), expected["no_thinking"]);
+        let system = ChatMessage {
+            role: Role::System,
+            content: "You are helpful.".into(),
+            images: vec![],
+            tool: Default::default(),
+        };
+        let mut with_system = bare_user();
+        with_system.insert(0, system.clone());
+        assert_eq!(render(&with_system, None, false), expected["system"]);
+        let (mut messages, tools) = weather_tool_conversation();
+        messages.insert(0, system);
+        assert_eq!(render(&messages, Some(&tools), false), expected["tools"]);
+        messages.truncate(4);
+        assert_eq!(
+            render(&messages, Some(&tools), false),
+            expected["tool_answer"]
+        );
+    }
 }
 
 /// LFM2.5's own template (LiquidAI's `LFM2.5-24B-A2B-Q4_K_M.gguf`, 2027-01-01) against

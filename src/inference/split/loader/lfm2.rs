@@ -1,4 +1,4 @@
-//! Loading an LFM2 layer that reads the words before it through a short convolution
+//! Loading an LFM2 or LFM3 layer that reads the words before it through a short convolution
 //! (`layers::short_conv`, FUTURE_WORK #390). Its other layers are the standard loops'.
 
 use super::{load_standard_ffn, StandardFfn};
@@ -8,9 +8,15 @@ use crate::inference::layers::{LayerVariant, QMatMul};
 use crate::inference::residual_norm::RmsNorm;
 use candle_core::quantized::{gguf_file, QTensor};
 
-/// `token_embd_norm`: what LFM2's files call the norm behind the LAST layer (llama.cpp
-/// `LLM_TENSOR_OUTPUT_NORM_LFM2`, "fix for wrong tensor name").
-pub(super) const OUTPUT_NORM: &str = "token_embd_norm.weight";
+/// The norm behind the LAST layer: `token_embd_norm` in LFM2's files (llama.cpp
+/// `LLM_TENSOR_OUTPUT_NORM_LFM2`, "fix for wrong tensor name"), every other family's name in LFM3's.
+pub(super) fn output_norm(ct: &gguf_file::Content) -> &'static str {
+    let plain = "output_norm.weight";
+    match ct.tensor_infos.contains_key(plain) {
+        true => plain,
+        false => "token_embd_norm.weight",
+    }
+}
 
 /// Layer `layer_idx`, where it is one without attention.
 pub(super) fn read_layer<R: std::io::Read + std::io::Seek>(
@@ -38,6 +44,16 @@ pub(super) fn read_layer<R: std::io::Read + std::io::Seek>(
             taps.shape()
         )));
     }
+    let after = match ct
+        .tensor_infos
+        .contains_key(&format!("{prefix}.post_ffw_norm.weight"))
+    {
+        true => Some([
+            norm(read("post_attention_norm")?)?,
+            norm(read("post_ffw_norm")?)?,
+        ]),
+        false => None,
+    };
     Ok(LayerVariant::ShortConv(Box::new(ShortConv {
         in_proj: matrix(read("shortconv.in_proj")?)?,
         taps: taps.dequantize(&device).map_err(SwarmError::internal)?,
@@ -45,5 +61,6 @@ pub(super) fn read_layer<R: std::io::Read + std::io::Seek>(
         attention_norm: norm(read("attn_norm")?)?,
         ffn_norm: norm(read("ffn_norm")?)?,
         ffn,
+        after,
     })))
 }

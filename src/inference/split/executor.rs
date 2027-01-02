@@ -3062,11 +3062,16 @@ impl SplitModel {
                     LayerVariant::ShortConv(w) => {
                         let out = (|| {
                             let (residual, x) = hidden.add_norm(&w.attention_norm)?;
+                            let normed = |out: Tensor, half: usize| match &w.after {
+                                Some(norms) => norms[half].forward(&out),
+                                None => Ok(out),
+                            };
                             let mixed =
                                 w.forward(&x, &mut layer_ssm_states[layer_idx], index_pos)?;
+                            let mixed = normed(mixed, 0)?;
                             let (residual, x) =
                                 Residual::pending(mixed, residual).add_norm(&w.ffn_norm)?;
-                            let out = w.ffn.forward(&x, &residual, None)?;
+                            let out = normed(w.ffn.forward(&x, &residual, None)?, 1)?;
                             Ok::<_, candle_core::Error>(Residual::pending(out, residual))
                         })();
                         hidden = out.map_err(|e| {

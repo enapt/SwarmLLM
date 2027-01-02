@@ -388,7 +388,8 @@ impl LayerRope {
                 .get(&format!("{arch}.rope.dimension_count_swa"))
                 .and_then(|v| v.to_u32().ok())
                 .map(|n| n as usize);
-            let file_factors = arch != "gemma4";
+            // The file's factor list is the unwindowed layers' alone in these two.
+            let file_factors = !matches!(arch.as_str(), "gemma4" | "lfm3");
             (base != global_base || windowed_scaling != scaling || dim.is_some() || !file_factors)
                 .then_some(WindowedRope {
                     window,

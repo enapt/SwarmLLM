@@ -1,10 +1,10 @@
-//! Liquid AI's LFM2: a layer that reads the last words through a short gated
+//! Liquid AI's LFM2 and LFM3: a layer that reads the last words through a short gated
 //! convolution in place of attention — three layers in four of it.
 //!
 //! `[b | c | x] = in_proj · row`, then `out_proj · (c ∘ z)`, `z` being `b ∘ x` through a
-//! causal convolution of 3 taps a channel (llama.cpp `src/models/lfm-base.cpp`
+//! causal convolution of 3 taps a channel, LFM3's of 7 (llama.cpp `src/models/lfm-base.cpp`
 //! `build_shortconv_block`; no activation, no bias). What a conversation keeps of it is the
-//! last two rows of `b ∘ x`, 16 KB a layer in the 24B — held as a recurrent layer's state
+//! last rows of `b ∘ x`, one fewer than the taps, 16 KB a layer in the 24B — held as a recurrent layer's state
 //! is ([`SsmState`], its delta rule's half empty), so the rewind into a check, the saved
 //! prompts and the move between devices are the ones every recurrent layer has.
 //! FUTURE_WORK #390.
@@ -12,7 +12,7 @@
 use super::{qwen35, FfnVariant, QMatMul, RmsNorm, SsmRows, SsmSlot, SsmState};
 use candle_core::{DType, Result, Tensor};
 
-/// An LFM2 layer without attention.
+/// An LFM2 or LFM3 layer without attention.
 #[derive(Debug, Clone)]
 pub(crate) struct ShortConv {
     /// `shortconv.in_proj`: a row → its three parts, one after the other.
@@ -23,6 +23,9 @@ pub(crate) struct ShortConv {
     pub(crate) attention_norm: RmsNorm,
     pub(crate) ffn_norm: RmsNorm,
     pub(crate) ffn: FfnVariant,
+    /// LFM3's: what the convolution gives, and what the feed-forward gives, normed before it is
+    /// added (`post_attention_norm`, `post_ffw_norm`).
+    pub(crate) after: Option<[RmsNorm; 2]>,
 }
 
 impl ShortConv {
