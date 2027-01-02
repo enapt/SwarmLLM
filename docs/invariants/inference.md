@@ -9542,8 +9542,9 @@ From the rules file (moved 2026-11-29):
 ## A context that will not fit is shrunk, not refused
 
 `inference::executor::context_retry_ladder` is the answer to "what context size
-will this card actually accept": halve from the capped figure to a floor, serve
-the first size accepted, and log what was granted. `effective_llama_context`
+will this card actually accept": halve the room beside the prompt to a floor, serve
+the first size accepted, and log what was granted (the whole was halved until 2027-01-02, which
+took a long prompt's second try below the prompt itself). `effective_llama_context`
 caps by a CONSTANT, and whether that constant fits is not constant — an 8B's
 weights can leave less room than its 8192-token KV cache needs, which failed
 every request on a 6 GB card.

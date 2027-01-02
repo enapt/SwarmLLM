@@ -1224,7 +1224,8 @@ wrote the page chose the call.
 - **`is_inside_a_call`** is the other half: another family's call (Qwen's JSON, Mistral's list) may hold the marker too. Behind another format's marker, in an object that has begun
   to name a call, or behind an object that is one, whose quotes the model may have got wrong, the reader stands aside. An object that is no call, a file's contents shown before the call
   (`{"name":"app","version":1}`), does not stop it: the first form refused any JSON with a `"name"` and left LFM2's real call in the reply as raw markers (review, 2027-01-02).
-  Nor do words that only name a marker ("Qwen opens calls with <tool_call>"): a marker counts where a call goes on behind it (`begins_a_call`).
+  Nor do words that only name a marker ("Qwen opens calls with <tool_call>"): a marker counts where a call goes on behind it (`begins_a_call`;
+  for Mistral's `[TOOL_CALLS]name[ARGS]` where an object does, or nothing yet: `mistrals_named_call`).
 - **`opens_with_a_marked_call`**: a reply whose first call is Gemma 4's or LFM2's is read by that reader alone. Where it read nothing, a call cut off at the reply's limit or one wrong quote,
   the next readers found what the call was quoting and made that.
 - **The other readers had the same fault.** Qwen's XML, tried first, took `<function=run>` out of a valid JSON call's text (`is_in_a_json_call` asks before a call is accepted); Hermes cut at every

@@ -42,7 +42,7 @@ Heading = rule; read its section
 
 ## A context that will not fit is shrunk, not refused
 
-**`inference::executor::context_retry_ladder`**: halve to a floor, serve the first a card accepts.
+**`inference::executor::context_retry_ladder`**: halve the reply's room, serve the first accepted.
 
 → `docs/invariants/inference.md` § "A context that will not fit"
 

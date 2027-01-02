@@ -2367,10 +2367,25 @@ fn try_template_doubled_braces(text: &str) -> Option<Vec<ParsedToolCall>> {
 /// What opens a call of Mistral's, a list of them ([`try_mistral`]) or one by its name.
 const MISTRAL_CALLS: &str = "[TOOL_CALLS]";
 
-/// Does what follows [`MISTRAL_CALLS`] name a tool there, and not open a list?
-fn names_mistrals_call(opened: &str) -> bool {
-    let named = opened.find(['[', '{']);
-    named.is_some_and(|at| is_a_name(opened[..at].trim()))
+/// The tool that what follows [`MISTRAL_CALLS`] names there, and its arguments on. `None` for a
+/// list, and for a name no arguments follow: a sentence about the format, not a call. A call cut
+/// off in front of them is one still.
+fn mistrals_named_call(opened: &str) -> Option<(&str, &str)> {
+    let (name, given) = opened.split_at(opened.find(['[', '{'])?);
+    let given = match given.strip_prefix("[CALL_ID]") {
+        Some(numbered) => {
+            let (id, given) =
+                numbered.split_at(numbered.find(['[', '{']).unwrap_or(numbered.len()));
+            if id.trim().contains(char::is_whitespace) {
+                return None;
+            }
+            given
+        }
+        None => given,
+    };
+    let given = given.strip_prefix("[ARGS]").unwrap_or(given).trim_start();
+    let called = given.is_empty() || given.starts_with('{');
+    (called && is_a_name(name.trim())).then_some((name.trim(), given))
 }
 
 /// `[TOOL_CALLS]name[ARGS]{…}`, one behind another — Mistral's since Magistral and Devstral,
@@ -2379,19 +2394,11 @@ fn names_mistrals_call(opened: &str) -> bool {
 /// name up to the first bracket or brace; llama.cpp the two with `[ARGS]`.
 fn try_mistrals_named(text: &str) -> Option<Vec<ParsedToolCall>> {
     calls_one_by_one(text, MISTRAL_CALLS, |call| {
-        if !names_mistrals_call(call) {
-            return None;
-        }
-        let (name, given) = call.split_at(call.find(['[', '{'])?);
-        let given = match given.strip_prefix("[CALL_ID]") {
-            Some(numbered) => &numbered[numbered.find(['[', '{'])?..],
-            None => given,
-        };
-        let given = given.strip_prefix("[ARGS]").unwrap_or(given);
+        let (name, given) = mistrals_named_call(call)?;
         let mut objects = serde_json::Deserializer::from_str(given).into_iter();
         let arguments = objects.next()?.ok()?;
         let behind = &given[objects.byte_offset()..];
-        Some((vec![(name.trim().to_string(), arguments)], behind))
+        Some((vec![(name.to_string(), arguments)], behind))
     })
 }
 
@@ -2571,8 +2578,8 @@ fn opens_with_a_marked_call(text: &str) -> bool {
                 // LFM2 also writes JSON between its markers, when told to: the JSON readers' call.
                 let listed = opened.trim_start().trim_start_matches('[').trim_start();
                 let json = *open == PYTHON_CALLS && listed.starts_with('{');
-                let listed = *open == MISTRAL_CALLS && !names_mistrals_call(opened);
-                !json && !listed && !is_inside_a_call(ahead, open)
+                let other = *open == MISTRAL_CALLS && mistrals_named_call(opened).is_none();
+                !json && !other && !is_inside_a_call(ahead, open)
             })
         })
 }
@@ -2635,7 +2642,7 @@ fn begins_a_call(marker: &str, behind: &str) -> bool {
         as_a_call.iter().any(|o| text.starts_with(o))
     };
     if !marker.starts_with("<function") {
-        return opens(behind) || (marker == MISTRAL_CALLS && names_mistrals_call(behind));
+        return opens(behind) || (marker == MISTRAL_CALLS && mistrals_named_call(behind).is_some());
     }
     // Behind the function's name, which is short.
     let name = behind.char_indices().take(200).find(|&(_, c)| c == '>');
@@ -5558,6 +5565,16 @@ mod streaming_reasoning_tests {
             let (out, _, _) =
                 stream_opened(&bits, true, ReasoningOut::Withheld, PromptOpened::Answer);
             assert_eq!(out, "", "nothing goes out in front of a call");
+        }
+        // A sentence about Mistral's format does not hide the call behind it.
+        let call = r#"<tool_call>{"name": "find", "arguments": {}}</tool_call>"#;
+        for told in [
+            "[TOOL_CALLS]name[ARGS] then JSON",
+            "[TOOL_CALLS]name[CALL_ID] and so on",
+        ] {
+            let text = format!("Mistral writes {told}.\n{call}");
+            let read = super::calls_in(&text, CutShort::No, &RequestTools::untyped(true)).unwrap();
+            assert_eq!(read[0].name, "find", "{told}");
         }
         let prose = "<tool_call>get_weather</tool_call> is how a call would open.";
         assert!(super::calls_in(prose, CutShort::No, &RequestTools::untyped(true)).is_none());

@@ -180,25 +180,28 @@ pub(crate) fn read_prompt(
 /// Context sizes to try, largest first, when the card may not hold the one the
 /// model asks for.
 ///
-/// Halving rather than stepping, so a card that is far too small reaches a
-/// workable size in a few tries instead of dozens. The floor is a context short
-/// enough to be nearly free (a 144 KB-a-token model needs 144 MB at 1024) but
-/// long enough to answer an ordinary question — below that, failing with an
-/// explanation is more useful than succeeding with a context that cannot hold
-/// the prompt.
+/// What is halved is the room beside the `prompt`, which has to fit whatever is
+/// tried: the whole halved, a prompt of 10,000 refused at 18,000 was next tried
+/// at 9,000 and called too long. Halving rather than stepping, so a card that is
+/// far too small reaches a workable size in a few tries instead of dozens. The
+/// floor is a room short enough to be nearly free (a 144 KB-a-token model needs
+/// 144 MB at 1024) but long enough to answer an ordinary question — below that,
+/// failing with an explanation is more useful.
 /// Only called from the `llama`-gated inference path, so every default build
 /// reports this as dead and every default build is wrong about it (gotcha #264).
 #[cfg_attr(not(feature = "llama"), allow(dead_code))]
-pub(crate) fn context_retry_ladder(requested: u32) -> Vec<u32> {
+pub(crate) fn context_retry_ladder(requested: u32, prompt: u32) -> Vec<u32> {
     const FLOOR: u32 = 1024;
+    let requested = requested.max(1);
+    let prompt = prompt.min(requested);
     let mut sizes = Vec::new();
-    let mut n = requested.max(1);
+    let mut room = requested - prompt;
     loop {
-        sizes.push(n);
-        if n <= FLOOR {
+        sizes.push(prompt + room);
+        if room <= FLOOR {
             break;
         }
-        n = (n / 2).max(FLOOR);
+        room = (room / 2).max(FLOOR);
     }
     sizes
 }
@@ -629,7 +632,8 @@ impl ModelExecutor {
             "no context size attempted".to_string(),
         ));
         let mut granted = requested;
-        for candidate in context_retry_ladder(requested) {
+        let prompt_tokens = tokens.len() as u32;
+        for candidate in context_retry_ladder(requested, prompt_tokens) {
             let ctx_params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(candidate));
             match model.new_context(backend, ctx_params) {
                 Ok(c) => {
@@ -666,7 +670,6 @@ impl ModelExecutor {
         let mut ctx = attempt?;
         let n_ctx = granted;
 
-        let prompt_tokens = tokens.len() as u32;
         let max_gen = most.min(n_ctx.saturating_sub(prompt_tokens));
 
         tracing::debug!(
@@ -1694,14 +1697,18 @@ mod context_ladder_tests {
     /// down forever or skip the requested size.
     #[test]
     fn the_ladder_halves_from_the_request_down_to_the_floor() {
-        assert_eq!(context_retry_ladder(8192), vec![8192, 4096, 2048, 1024]);
+        assert_eq!(context_retry_ladder(8192, 0), vec![8192, 4096, 2048, 1024]);
         // Already at or below the floor: one attempt, the one asked for.
-        assert_eq!(context_retry_ladder(1024), vec![1024]);
-        assert_eq!(context_retry_ladder(512), vec![512]);
+        assert_eq!(context_retry_ladder(1024, 0), vec![1024]);
+        assert_eq!(context_retry_ladder(512, 0), vec![512]);
         // Never empty, never zero — a zero would be handed to NonZeroU32.
-        assert_eq!(context_retry_ladder(0), vec![1]);
+        assert_eq!(context_retry_ladder(0, 0), vec![1]);
+        // The prompt fits at every size tried; one that fills the window has one size.
+        let long = context_retry_ladder(18_176, 10_000);
+        assert_eq!(long, vec![18_176, 14_088, 12_044, 11_024]);
+        assert_eq!(context_retry_ladder(4096, 5000), vec![4096]);
         for requested in [1u32, 3, 999, 4096, 40_960, u32::MAX] {
-            let ladder = context_retry_ladder(requested);
+            let ladder = context_retry_ladder(requested, 0);
             assert!(!ladder.is_empty(), "empty ladder for {requested}");
             assert_eq!(ladder[0], requested.max(1), "must try what was asked first");
             assert!(ladder.iter().all(|&n| n > 0), "zero size for {requested}");
@@ -1721,7 +1728,7 @@ mod context_ladder_tests {
     /// 144 MB at 1024 tokens, which fits where 1.12 GB at 8192 did not.
     #[test]
     fn the_floor_is_small_enough_to_fit_where_the_cap_did_not() {
-        let ladder = context_retry_ladder(8192);
+        let ladder = context_retry_ladder(8192, 0);
         let floor = *ladder.last().expect("ladder is never empty");
         let kv_per_token_bytes: u64 = 144 * 1024;
         let at_floor = kv_per_token_bytes * u64::from(floor);
