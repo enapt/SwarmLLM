@@ -12620,7 +12620,7 @@ between, and cos/sin are lifted by `1 + 0.1 ln(factor)` (times `rope.scaling.att
 gets the lift as `get_mscale(factor) / (1 + 0.1 ln factor)` in `llama_context` times
 `rope_yarn`'s own `1 + 0.1 ln(1 / freq_scale)`; 0.3.16 as 1 times the same — one product. The
 beta / `ext_factor` / `yarn_attn_factor` keys are read only by families this build does not
-run (grok, mistral3), and DeepSeek-2's `yarn_log_multiplier`, where master and 0.3.16 differ,
+run (grok) or, where they do not hold what it builds, refuses by name (Mistral 3, § "Mistral 3"), and DeepSeek-2's `yarn_log_multiplier`, where master and 0.3.16 differ,
 stays with #116. `RopeScaling::per_pair` turns either into per-pair multipliers and a lift that
 the existing factor-table builder takes; with no scaling it is the old builder, bit for bit.
 Any other type is served unscaled with a warning at load.
@@ -16070,3 +16070,46 @@ tiny file with llama.cpp's own scores beside it found it (`tests/fixtures/lfm2mo
 At Q4_K_M the yardstick is the half-precision file: llama.cpp's own Q4_K_M stands 0.999365 / 0.986027 from it with 116 first words of 120, ours 0.999361 /
 0.985522 with 117 on the card. So a 4-bit file's spread is the rounding of its products and not the family's arithmetic. **A copy of the file in
 half precision is the quick way to tell the two apart** (`llama-quantize --allow-requantize <file> <out> F16`): no product rounds its input then.
+
+## Mistral 3: Mistral's layers, a lift that is taken back and queries that grow with their place (2027-01-02, FUTURE_WORK #390)
+
+**What it is.** `mistral3` is Ministral 3 (3B, 8B, 14B) and Devstral Small 2 (24B): Mistral's layers as they were, with two lines of the header
+that change every score and say nothing when they are left unread:
+- `rope.scaling.yarn_log_multiplier` = 1 beside a YaRN of 16: the lift of the cosines and sines, `1 + 0.1 ln f`, is divided by itself
+  (`split::rope::lift_taken_back`). Left in, the attention's scores are 1.6 times the model's own. Without the scaling at all the first
+  words still look right: 85 of 140.
+- `attention.temperature_scale` = 0.1: a query at place `p` is multiplied by `1 + 0.1 ln(1 + floor(p / original_context_length))`
+  (`layers::QueryScale::ByPlace`; llama.cpp `mistral3.cpp`, `n_attn_temp_floor_scale`). Nothing changes in the first 16,384 places, so **no
+  short test can see it**: a copy of the file with that length written as 32 does, and as 1,024 a long text read in pieces.
+
+**How it runs here.** The rows of one step are multiplied together, as views, and only a forward that crosses a step joins two pieces. A word's
+recorded step on the card is recorded again each word and updated in place, so the number in it is that word's own; where the first step
+begins the recording has one more node, and is made once again. A tree of guesses scales each row by its own position. What `mistral3.cpp`
+reads and this does not is refused by name (`gguf_meta::unbuilt_mistral3_part`): experts, biases, the norm the second half is given by a
+time step, a YaRN whose ramp is not 32 to 1.
+
+**Its calls and its thoughts.** `[TOOL_CALLS]name[ARGS]{…}`, with an optional `[CALL_ID]`, beside the older list (`tool_parse::try_mistrals_named`);
+`[THINK]…[/THINK]` is a third pair of reasoning marks. Its template renders as jinja2 renders it (`fixtures/ministral3_*`).
+
+**Against llama.cpp on the real 3B** (7f5d6806, Q4_K_M; 140 words' pieces, every place's scores; and 2,592, read 512 at a time, their last 600):
+
+| file | where | against | cosine, median / worst | same first word |
+|---|---|---|---|---|
+| made plain half precision | processor | llama.cpp on the same | 0.999997 / 0.999914 | 140 of 140 |
+| the same, a step every 32 places | processor | the same | 0.999997 / 0.999878 | 140 of 140 |
+| the same, the queries' scale left unread | processor | the same | 0.999705 / 0.995385 | 133 of 140 |
+| the same, the rope's scaling left unread | processor | the same | 0.987633 / 0.520217 | 85 of 140 |
+| Q4_K_M | our card | half precision | 0.999930 / 0.995546 | 136 of 140 |
+| Q4_K_M | our processor | half precision | 0.999805 / 0.984583 | 134 of 140 |
+| Q4_K_M | llama.cpp's processor | half precision | 0.999829 / 0.991032 | 135 of 140 |
+| 2,592 pieces, half precision, a step every 1,024 | processor, full-precision cache | llama.cpp on the same | 1.000000 / 0.999964 | 600 of 600 |
+| the same | processor, the cache as it ships | the same | 0.999979 / 0.978530 | 598 of 600 |
+| the same at Q4_K_M, the queries' scale left unread | our card | llama.cpp at Q4_K_M | 0.996441 / 0.229238 | 540 of 600 (583 with it read) |
+
+**What is left at length is our cache, not the family's arithmetic.** llama.cpp reads a batch that fits at once from the rows themselves: its scores are the same bits with
+its cache in half or in full precision, so `REF_KV_F32` says nothing about such a run. Ours reads a prompt in pieces and through the cache, whose half precision on a
+processor is the whole difference (`SWARMLLM_KV_F16_PROCESSOR=0` takes it away).
+
+**Through a real node, the file's parts on an 8 GB card** (2027-01-02, `ministral-3-3b-instruct-2512-q4-k-m`): a plain question, a call with its two arguments, the answer
+after it, a second turn, a translation with two prices, and a fact hidden in a log of 14,435 and of 18,498 pieces, past the real step at 16,384: all right, and the same
+with the recorded steps on and off. The long logs took 5.8 and 8.4 s.

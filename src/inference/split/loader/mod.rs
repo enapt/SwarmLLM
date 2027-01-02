@@ -2624,13 +2624,13 @@ impl SplitModel {
             );
         }
         // A query scale other than 1/sqrt(head_dim) (Gemma 2's 27B, Gemma 4) —
-        // the one reading is `split::query_scale`, per layer since a layer's
+        // the one reading is `split::queries_scaled`, per layer since a layer's
         // head width is its own.
         let shape_of = |layer_idx: usize| attention_shapes[layer_idx];
         let query_scale_of =
-            |layer_idx: usize| super::query_scale(ct, shape_of(layer_idx).head_dim);
+            |layer_idx: usize| super::queries_scaled(ct, shape_of(layer_idx).head_dim);
         if let Some(scale) = query_scale_of(layer_start) {
-            tracing::debug!(scale, "Queries scaled for the family's attention scale");
+            tracing::debug!(?scale, "Queries scaled for the family's attention scale");
         }
         // Gemma 4: V is normalised per head with no weight before it is cached
         // (`ggml_rms_norm(Vcur)`), and a global layer with no V projection uses

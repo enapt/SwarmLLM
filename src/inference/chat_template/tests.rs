@@ -3390,6 +3390,32 @@ fn muse_glimmer_renders_as_jinja2_renders_it() {
     assert!(!extract_stop_strings(Some(template)).contains(&"<|eom|>".to_string()));
 }
 
+/// Ministral 3's own template (mistralai's 8B file, 2027-01-02) against jinja2's render of the
+/// same conversations, byte for byte (`fixtures/ministral3_renders.json`): bare, where it writes a
+/// system turn of its own, with the caller's, and with tools, a call by its name and its answer.
+#[test]
+fn ministral_3_renders_as_jinja2_renders_it() {
+    let template = include_str!("fixtures/ministral3_gguf_shipped.jinja");
+    let expected: std::collections::HashMap<String, String> =
+        serde_json::from_str(include_str!("fixtures/ministral3_renders.json")).unwrap();
+    let render = |messages: &[ChatMessage], tools: Option<&[serde_json::Value]>| {
+        super::build_prompt_with_model(messages, Some(template), "<s>", "</s>", None, tools, None)
+    };
+    let system = ChatMessage {
+        role: Role::System,
+        content: "You are helpful.".into(),
+        images: vec![],
+        tool: Default::default(),
+    };
+    assert_eq!(render(&bare_user(), None), expected["plain"]);
+    let mut with_system = bare_user();
+    with_system.insert(0, system.clone());
+    assert_eq!(render(&with_system, None), expected["system"]);
+    let (mut messages, tools) = weather_tool_conversation();
+    messages.insert(0, system);
+    assert_eq!(render(&messages, Some(&tools)), expected["tools"]);
+}
+
 /// LFM2.5's own template (LiquidAI's `LFM2.5-24B-A2B-Q4_K_M.gguf`, 2027-01-01) against
 /// jinja2's render of the same conversations, byte for byte (`fixtures/lfm25_renders.json`):
 /// bare, with a system turn, and with tools, a call written as Python's and its answer.

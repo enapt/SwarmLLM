@@ -6238,8 +6238,8 @@ pub(crate) struct LayerWeights {
     /// is not `1/sqrt(head_dim)`: the attention's own `1/sqrt(head_dim)` then
     /// leaves the family's. Gemma 2's 27B scales by `1/sqrt(n_embd / n_head)`
     /// — llama.cpp's `ggml_scale(Qcur, f_attention_scale)`, after RoPE as
-    /// there. Set from `split::query_scale`; `None` for every other model.
-    pub(crate) query_scale: Option<f64>,
+    /// there. Set from `split::queries_scaled`; `None` for every other model.
+    pub(crate) query_scale: Option<QueryScale>,
     /// Normalise V over each head by its RMS, with NO weight and this
     /// epsilon, before it is cached — Gemma 4 (`ggml_rms_norm(Vcur)`,
     /// `models/gemma4.cpp`), whose queries and keys are normalised with
@@ -6342,10 +6342,41 @@ impl LayerWeights {
 
     /// `q` times [`Self::query_scale`], untouched (no op, no launch) for a
     /// model without one.
-    fn scaled_queries(&self, q: Tensor) -> CandleResult<Tensor> {
-        match self.query_scale {
-            Some(scale) => q * scale,
-            None => Ok(q),
+    ///
+    /// Scaled by place, the rows of one step are multiplied together, as views: a forward
+    /// crosses from one step to the next once in thousands of positions, and nothing is
+    /// uploaded for it, so a captured step may do it.
+    fn scaled_queries(&self, q: Tensor, index_pos: usize, rows: usize) -> CandleResult<Tensor> {
+        let (by, every) = match self.query_scale {
+            None => return Ok(q),
+            Some(QueryScale::Even(scale)) => return q * scale,
+            Some(QueryScale::ByPlace { by, every }) => (by, every),
+        };
+        let step_of = |place: usize| place / every.max(1);
+        let steps: Vec<usize> = ROW_POSITIONS.with(|p| match p.borrow().as_ref() {
+            Some(tree) => tree
+                .positions
+                .iter()
+                .map(|&p| step_of(p as usize))
+                .collect(),
+            None => (index_pos..index_pos + rows).map(step_of).collect(),
+        });
+        if steps.len() != rows {
+            candle_core::bail!("{rows} queries of {} places", steps.len());
+        }
+        if steps.iter().all(|&step| step == 0) {
+            return Ok(q);
+        }
+        let mut from = 0;
+        let mut pieces = Vec::new();
+        for alike in steps.chunk_by(|a, b| a == b) {
+            let scale = 1.0 + by * ((alike[0] + 1) as f64).ln();
+            pieces.push((q.narrow(2, from, alike.len())? * scale)?);
+            from += alike.len();
+        }
+        match pieces.as_slice() {
+            [all] => Ok(all.clone()),
+            pieces => Tensor::cat(pieces, 2),
         }
     }
 
@@ -9076,6 +9107,17 @@ fn biased(t: Tensor, bias: Option<&Tensor>) -> CandleResult<Tensor> {
     }
 }
 
+/// What [`LayerWeights::query_scale`] multiplies a query by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum QueryScale {
+    /// Every one by the same.
+    Even(f64),
+    /// By its place in the text, a step up for every `every` positions behind it:
+    /// `1 + by * ln(place / every + 1)`, the division whole, so nothing in the first of them
+    /// (Mistral 3; llama.cpp `llm_graph_input_attn_temp::set_input`).
+    ByPlace { by: f64, every: usize },
+}
+
 /// How [`LayerWeights::heads_first`] normalises each head before RoPE.
 enum HeadNorm<'a> {
     None,
@@ -9470,7 +9512,7 @@ impl LayerWeights {
                 seq_len,
             )?,
         };
-        let q = self.scaled_queries(q)?;
+        let q = self.scaled_queries(q, index_pos, seq_len)?;
         let kv = kv
             .filter(|_| written.is_none())
             .map(|(k, v)| {

@@ -878,6 +878,57 @@ pub(crate) fn query_scale(ct: &gguf_file::Content, head_dim: usize) -> Option<f6
     (width != head_dim && width > 0).then(|| (head_dim as f64 / width as f64).sqrt())
 }
 
+/// What a layer's queries are multiplied by ([`query_scale`]), or by their place in the text:
+/// Mistral 3's `attention.temperature_scale`, a step for every original context of its YaRN
+/// (llama.cpp `mistral3.cpp`, `n_attn_temp_floor_scale`). `SWARMLLM_QUERY_SCALE=0` reads
+/// neither.
+pub(crate) fn queries_scaled(
+    ct: &gguf_file::Content,
+    head_dim: usize,
+) -> Option<crate::inference::layers::QueryScale> {
+    use crate::inference::layers::QueryScale;
+    if gguf_arch_str(ct) != "mistral3" {
+        return query_scale(ct, head_dim).map(QueryScale::Even);
+    }
+    if std::env::var("SWARMLLM_QUERY_SCALE").as_deref() == Ok("0") {
+        return None;
+    }
+    let value = |key: &str| ct.metadata.get(&format!("mistral3.{key}"));
+    let by = value("attention.temperature_scale")?.to_f32().ok()?;
+    let every = value("rope.scaling.original_context_length")
+        .or_else(|| value("context_length"))
+        .and_then(count)
+        .filter(|&n| n > 0)?;
+    (by != 0.0).then_some(QueryScale::ByPlace {
+        by: f64::from(by),
+        every,
+    })
+}
+
+/// The part of a Mistral 3 file this build does not run, or `None`. llama.cpp's `mistral3.cpp`
+/// reads each of these: Voxtral's norms told by a delay, biases, experts, and a YaRN ramp
+/// between other counts of turns than [`super::rope::RopeScaling::per_pair`]'s 32 and 1.
+fn unbuilt_mistral3_part(ct: &gguf_file::Content) -> Option<&'static str> {
+    if gguf_arch_str(ct) != "mistral3" {
+        return None;
+    }
+    let value = |key: &str| ct.metadata.get(&format!("mistral3.{key}"));
+    let number = |key: &str| value(key).and_then(|v| v.to_f32().ok());
+    let names = || ct.tensor_infos.keys().filter(|n| n.starts_with("blk."));
+    if names().any(|name| name.contains("ffn_norm_ada")) {
+        return Some("norms told by a delay");
+    }
+    if names().any(|name| name.ends_with(".bias")) {
+        return Some("biases");
+    }
+    if value("expert_count").and_then(count).unwrap_or(0) > 0 {
+        return Some("experts");
+    }
+    let turns = ["rope.scaling.yarn_beta_fast", "rope.scaling.yarn_beta_slow"];
+    (turns.map(number) != [Some(32.0), Some(1.0)] && turns.iter().any(|key| value(key).is_some()))
+        .then_some("another ramp of its rotation")
+}
+
 /// The part of a Qwen4 file this build does not run, or `None`: a table of word
 /// groups it does not read ([`super::word_groups::Described::read`]), or a sparse
 /// index the header does not describe (`layers::IndexShape::read`).
@@ -1893,6 +1944,7 @@ impl GgufTensorMeta {
                 .or_else(|| unbuilt_qwen4_part(ct))
                 .or_else(|| unbuilt_inkling_part(ct))
                 .or_else(|| unbuilt_lfm2_part(ct))
+                .or_else(|| unbuilt_mistral3_part(ct))
                 .map(str::to_string),
             turned: candle_core::quantized::turn::is_said_in(&ct.metadata),
         };
@@ -3758,6 +3810,93 @@ pub(super) mod sliding_window_tests {
             unbuilt_qwen4_part(&ct),
             Some("a table of word groups that is not in this file")
         );
+    }
+
+    /// Ministral 3's own keys are read, and what would change its words in silence is refused.
+    #[test]
+    fn a_mistral_3_part_not_built_is_refused_by_name() {
+        use gguf_file::Value::{F32, U32};
+        let ministral = |extra: Vec<(&str, gguf_file::Value)>| {
+            let mut keys = vec![
+                ("mistral3.attention.temperature_scale", F32(0.1)),
+                ("mistral3.rope.scaling.original_context_length", U32(16_384)),
+                ("mistral3.context_length", U32(262_144)),
+                ("mistral3.rope.scaling.yarn_beta_fast", F32(32.0)),
+                ("mistral3.rope.scaling.yarn_beta_slow", F32(1.0)),
+            ];
+            keys.extend(extra);
+            header("mistral3", keys)
+        };
+        assert_eq!(unbuilt_mistral3_part(&ministral(vec![])), None);
+        assert_eq!(unbuilt_mistral3_part(&header("mistral3", vec![])), None);
+        assert_eq!(
+            queries_scaled(&ministral(vec![]), 128),
+            Some(crate::inference::layers::QueryScale::ByPlace {
+                by: f64::from(0.1f32),
+                every: 16_384
+            })
+        );
+        let refused = |key: &str, value| unbuilt_mistral3_part(&ministral(vec![(key, value)]));
+        assert_eq!(
+            refused("mistral3.rope.scaling.yarn_beta_fast", F32(16.0)),
+            Some("another ramp of its rotation")
+        );
+        assert_eq!(refused("mistral3.expert_count", U32(8)), Some("experts"));
+    }
+
+    /// Every family's own list is asked where a header is read (`GgufTensorMeta::from_content`):
+    /// one that is not would be right in its own test and refuse no file.
+    #[test]
+    fn a_part_not_built_is_asked_about_as_a_header_is_read() {
+        use gguf_file::Value::{Bool, F32, U32};
+        for (arch, key, value, part) in [
+            (
+                "granite",
+                "embedding_scale",
+                F32(12.0),
+                "an embedding multiplier",
+            ),
+            (
+                "qwen4exp",
+                "",
+                U32(0),
+                "a table of word groups that is not in this file",
+            ),
+            (
+                "inkling2",
+                "activation.situ_beta",
+                F32(9.0),
+                "another activation",
+            ),
+            (
+                "lfm2",
+                "attention.causal",
+                Bool(false),
+                "rows that read both ways",
+            ),
+            ("mistral3", "expert_count", U32(8), "experts"),
+        ] {
+            let mut ct = header(arch, vec![]);
+            let mut say = |key: &str, value| ct.metadata.insert(format!("{arch}.{key}"), value);
+            say("block_count", U32(2));
+            say("embedding_length", U32(64));
+            say("attention.head_count", U32(4));
+            say("attention.layer_norm_rms_epsilon", F32(1e-5));
+            say(key, value);
+            if arch == "qwen4exp" {
+                let table = gguf_file::TensorInfo {
+                    ggml_dtype: candle_core::quantized::GgmlDType::F32,
+                    shape: candle_core::Shape::from((16, 128)),
+                    offset: 0,
+                    stored: Default::default(),
+                };
+                ct.tensor_infos
+                    .insert("per_layer_token_embd.weight".to_string(), table);
+            }
+            let meta = GgufTensorMeta::from_content(&ct).unwrap();
+            assert_eq!(meta.unbuilt_part.as_deref(), Some(part), "{arch}");
+            assert!(meta.refusal().is_some(), "{arch}");
+        }
     }
 
     /// A Granite file is refused with the part this build does not run named —

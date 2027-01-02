@@ -936,6 +936,46 @@ fn a_forward_that_only_slides_a_window_is_never_refused_for_room() {
     );
 }
 
+/// Mistral 3's queries grow with their place in the text: a row's factor is its own place's,
+/// whatever forward carries it. Seven rows over steps of three, at once, in pieces that end inside
+/// a step, and a word at a time; nothing is done to those of the first step.
+#[test]
+fn a_query_is_scaled_by_its_place_whatever_forward_carries_it() {
+    use crate::inference::layers::QueryScale;
+    let set = |model: &mut SplitModel, scale| {
+        for layer in model.layers.iter_mut() {
+            if let LayerVariant::Dense(lw) = layer {
+                lw.query_scale = scale;
+            }
+        }
+    };
+    let text = Tensor::randn(0f32, 1.0, (1, 7, 256), &Device::Cpu).unwrap();
+    let rows = |t: &Tensor, from: usize, n: usize| t.narrow(1, from, n).unwrap();
+    // One layer: a row's output is what it is with every query scaled as its own is.
+    let mut one = gemma2_test_model(1);
+    set(&mut one, Some(QueryScale::ByPlace { by: 0.5, every: 3 }));
+    let placed = run_in_chunks(&mut one, &text, 7, "placed");
+    for (from, n, step) in [(0, 3, 1f64), (3, 3, 2.0), (6, 1, 3.0)] {
+        set(&mut one, Some(QueryScale::Even(1.0 + 0.5 * step.ln())));
+        let even = run_in_chunks(&mut one, &text, 7, &format!("even-{from}"));
+        let diff = max_abs_diff(&rows(&placed, from, n), &rows(&even, from, n));
+        assert!(diff < 1e-5, "rows from {from} differ by {diff}");
+        // Never the first row: it sees itself alone, whatever its query is scaled by.
+        let others = if from == 3 { 1 } else { 3 };
+        let moved = max_abs_diff(&rows(&placed, others, 1), &rows(&even, others, 1));
+        assert!(moved > 1e-4, "control: row {others} moved by {moved}");
+    }
+    // Two, and the rows brought by other forwards.
+    let mut model = gemma2_test_model(2);
+    set(&mut model, Some(QueryScale::ByPlace { by: 0.5, every: 3 }));
+    let whole = run_in_chunks(&mut model, &text, 7, "whole");
+    for chunk in [1, 2, 4] {
+        let pieces = run_in_chunks(&mut model, &text, chunk, &format!("by-{chunk}"));
+        let diff = max_abs_diff(&whole, &pieces);
+        assert!(diff < 1e-4, "{chunk} rows a forward differ by {diff}");
+    }
+}
+
 /// A query scale (#279: Gemma 2's 27B) reaches both attention entry points:
 /// the batched forward agrees with the single one, and the scale moves the
 /// output — so the agreement is not two paths both ignoring it.
@@ -948,7 +988,7 @@ fn the_query_scale_reaches_the_batched_path_too() {
     let set_scale = |model: &mut SplitModel, scale: Option<f64>| {
         for layer in model.layers.iter_mut() {
             if let LayerVariant::Dense(lw) = layer {
-                lw.query_scale = scale;
+                lw.query_scale = scale.map(crate::inference::layers::QueryScale::Even);
             }
         }
     };

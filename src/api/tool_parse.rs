@@ -36,7 +36,8 @@
 //!    one block per call. The most common native format in circulating GGUFs.
 //!    Also `<tools>…</tools>`, which is the tag the model was shown its
 //!    DEFINITIONS in and reaches for by mistake — see [`try_hermes`].
-//! 3. **Mistral** — `[TOOL_CALLS][{"name", "arguments"}]`.
+//! 3. **Mistral** — `[TOOL_CALLS][{"name", "arguments"}]`, and since Magistral, Devstral and
+//!    Ministral 3 `[TOOL_CALLS]name[ARGS]{…}`, one behind another ([`try_mistrals_named`]).
 //! 4. **Phi-4** — `functools[{"name", "arguments"}]`, or that array wrapped in
 //!    `<|tool_calls|>…<|/tool_calls|>`.
 //! 5. **Llama 3.x** — a bare `{"name", "parameters"}` object, optionally behind
@@ -889,7 +890,7 @@ fn calls_in(text: &str, cut: CutShort, tools: &RequestTools) -> Option<Vec<Parse
     let looks_like_tool_call = trimmed.contains("tool_call")
         || trimmed.contains(QWEN_XML_FUNCTION)
         || trimmed.contains(FUNCTION_ELEMENT)
-        || trimmed.contains("[TOOL_CALLS]")
+        || trimmed.contains(MISTRAL_CALLS)
         || trimmed.contains("<|python_tag|>")
         || trimmed.contains("functools")
         // Not `starts_with('{')`: a model often prefixes prose before the
@@ -919,7 +920,9 @@ fn calls_in(text: &str, cut: CutShort, tools: &RequestTools) -> Option<Vec<Parse
     // A call no reader takes as JSON may be Python's: Llama 3.1 8B wrote
     // `"background": False` in 3 of 24 calls (2026-12-23).
     let calls = if opens_with_a_marked_call(trimmed) {
-        try_gemma4(trimmed).or_else(|| try_python_calls(trimmed))
+        try_gemma4(trimmed)
+            .or_else(|| try_python_calls(trimmed))
+            .or_else(|| try_mistrals_named(trimmed))
     } else {
         read(trimmed).or_else(|| read(&pythons_json(trimmed)?))
     };
@@ -966,7 +969,7 @@ const CALL_MARKERS: [&str; 10] = [
 /// scratchpads that run longest.
 const FRAMED_CALL_MARKERS: [&str; 9] = [
     "<tool_call>",
-    "[TOOL_CALLS]",
+    MISTRAL_CALLS,
     "<|python_tag|>",
     "<|tool_calls|>",
     // Phi-4's marker sits BEFORE the brace, so without it the streaming
@@ -2362,9 +2365,40 @@ fn try_template_doubled_braces(text: &str) -> Option<Vec<ParsedToolCall>> {
     single_value_call(&v, 0).map(|call| vec![call])
 }
 
+/// What opens a call of Mistral's, a list of them ([`try_mistral`]) or one by its name.
+const MISTRAL_CALLS: &str = "[TOOL_CALLS]";
+
+/// Does what follows [`MISTRAL_CALLS`] name a tool there, and not open a list?
+fn names_mistrals_call(opened: &str) -> bool {
+    let named = opened.find(['[', '{']);
+    named.is_some_and(|at| is_a_name(opened[..at].trim()))
+}
+
+/// `[TOOL_CALLS]name[ARGS]{…}`, one behind another — Mistral's since Magistral and Devstral,
+/// Ministral 3's among them; some number the call between the two (`name[CALL_ID]id[ARGS]`),
+/// and the first of them left `[ARGS]` out. vLLM's `MistralToolParser` reads the three, the
+/// name up to the first bracket or brace; llama.cpp the two with `[ARGS]`.
+fn try_mistrals_named(text: &str) -> Option<Vec<ParsedToolCall>> {
+    calls_one_by_one(text, MISTRAL_CALLS, |call| {
+        if !names_mistrals_call(call) {
+            return None;
+        }
+        let (name, given) = call.split_at(call.find(['[', '{'])?);
+        let given = match given.strip_prefix("[CALL_ID]") {
+            Some(numbered) => &numbered[numbered.find(['[', '{'])?..],
+            None => given,
+        };
+        let given = given.strip_prefix("[ARGS]").unwrap_or(given);
+        let mut objects = serde_json::Deserializer::from_str(given).into_iter();
+        let arguments = objects.next()?.ok()?;
+        let behind = &given[objects.byte_offset()..];
+        Some((vec![(name.trim().to_string(), arguments)], behind))
+    })
+}
+
 /// `[TOOL_CALLS][{"name": ..., "arguments": {...}}]` — Mistral.
 fn try_mistral(text: &str) -> Option<Vec<ParsedToolCall>> {
-    const OPEN: &str = "[TOOL_CALLS]";
+    const OPEN: &str = MISTRAL_CALLS;
     let (_, rest) = text.split_once(OPEN)?;
     let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
     let v = values.next()?.ok()?;
@@ -2507,18 +2541,21 @@ fn try_gemma4(text: &str) -> Option<Vec<ParsedToolCall>> {
 /// What opens a call of Gemma 4's ([`try_gemma4`]).
 const GEMMA4_CALL: &str = "<|tool_call>call:";
 
-/// Does `text` make its first call in Gemma 4's or LFM2's own format? Then only that format's
+/// Does `text` make its first call in Gemma 4's, LFM2's or Mistral's named format? Then only that format's
 /// reader reads it: where it reads nothing, a call cut off or written wrong, what another
 /// reader would find is text the call was quoting.
 fn opens_with_a_marked_call(text: &str) -> bool {
-    [GEMMA4_CALL, PYTHON_CALLS].iter().any(|open| {
-        text.split_once(open).is_some_and(|(ahead, opened)| {
-            // LFM2 also writes JSON between its markers, when told to: the JSON readers' call.
-            let listed = opened.trim_start().trim_start_matches('[').trim_start();
-            let json = *open == PYTHON_CALLS && listed.starts_with('{');
-            !json && !is_inside_a_call(ahead, open)
+    [GEMMA4_CALL, PYTHON_CALLS, MISTRAL_CALLS]
+        .iter()
+        .any(|open| {
+            text.split_once(open).is_some_and(|(ahead, opened)| {
+                // LFM2 also writes JSON between its markers, when told to: the JSON readers' call.
+                let listed = opened.trim_start().trim_start_matches('[').trim_start();
+                let json = *open == PYTHON_CALLS && listed.starts_with('{');
+                let listed = *open == MISTRAL_CALLS && !names_mistrals_call(opened);
+                !json && !listed && !is_inside_a_call(ahead, open)
+            })
         })
-    })
 }
 
 /// A tool's name and its arguments, as a reader rebuilt them.
@@ -2579,7 +2616,7 @@ fn begins_a_call(marker: &str, behind: &str) -> bool {
         as_a_call.iter().any(|o| text.starts_with(o))
     };
     if !marker.starts_with("<function") {
-        return opens(behind);
+        return opens(behind) || (marker == MISTRAL_CALLS && names_mistrals_call(behind));
     }
     // Behind the function's name, which is short.
     let name = behind.char_indices().take(200).find(|&(_, c)| c == '>');
@@ -3707,6 +3744,7 @@ mod tests {
         let wrapped = format!("<tool_call>{xml}</tool_call>");
         let element = "<function name='run' arguments='{}' />";
         let mistral = r#"[TOOL_CALLS][{"name":"run","arguments":{}}]"#;
+        let named = "[TOOL_CALLS]run[ARGS]{}";
         let tools = super::RequestTools::from_definitions(
             Some(&[
                 serde_json::json!({"type": "function", "function": {"name": "run", "parameters": {}}}),
@@ -3719,13 +3757,14 @@ mod tests {
             let calls = super::calls_in(reply, super::CutShort::No, &tools).unwrap_or_default();
             calls.into_iter().map(|c| c.name).collect()
         };
-        for quoted in [hermes, xml, wrapped.as_str(), element, mistral] {
+        for quoted in [hermes, xml, wrapped.as_str(), element, mistral, named] {
             // JSON's quotes escaped as they must be: the call is made, whatever stands around it.
             let call = serde_json::json!({"name": "write", "arguments": {"text": quoted}});
             for own in [
                 format!("<tool_call>{call}</tool_call>"),
                 format!("Saving it.\n<tool_call>\n{call}\n</tool_call>"),
                 format!("[TOOL_CALLS][{call}]"),
+                format!("[TOOL_CALLS]write[ARGS]{}", call["arguments"]),
                 call.to_string(),
             ] {
                 assert_eq!(names(&own), ["write"], "{own}");
@@ -3859,6 +3898,7 @@ mod tests {
         for quoted in [
             format!("<tool_call>{call}</tool_call>"),
             format!("[TOOL_CALLS][{call}]"),
+            format!("[TOOL_CALLS]write[ARGS]{call}"),
             format!("<|python_tag|>{call}"),
             format!("functools[{call}]"),
             call.to_string(),
@@ -3966,6 +4006,7 @@ mod tests {
         for t in [
             "<tool_call>{\"name\": \"f\"}</tool_call>",
             "[TOOL_CALLS][{\"name\": \"f\"}]",
+            "[TOOL_CALLS]f[ARGS]{\"a\": 1}",
             "<|python_tag|>{\"name\": \"f\"}",
             "{\"name\": \"f\", \"arguments\": {}}",
         ] {
@@ -4055,6 +4096,7 @@ mod tests {
     fn a_marker_that_opens_the_reply_never_leaks_a_character() {
         for reply in [
             "[TOOL_CALLS][{\"name\": \"f\", \"arguments\": {}}]",
+            "[TOOL_CALLS]f[ARGS]{}",
             "functools[{\"name\": \"f\", \"arguments\": {}}]",
             "<tool_call>{\"name\": \"f\", \"arguments\": {}}</tool_call>",
             "<|python_tag|>{\"name\": \"f\", \"arguments\": {}}",
@@ -4630,6 +4672,42 @@ mod tests {
     fn parses_mistral_and_llama3_formats() {
         let mistral = r#"[TOOL_CALLS][{"name": "get_weather", "arguments": {"city": "Paris"}}]"#;
         assert_eq!(parse_untyped(mistral).unwrap()[0].name, "get_weather");
+
+        // Ministral 3's, as its template writes them; Mistral Small 3.2's with a number; and
+        // Magistral's first, with nothing between.
+        for (first, second) in [
+            ("get_weather[ARGS]", "get_time[ARGS]"),
+            (
+                "get_weather[CALL_ID]a1b2c3d4e[ARGS]",
+                "get_time[CALL_ID]a1b2c3d4f[ARGS]",
+            ),
+            ("get_weather", "get_time"),
+        ] {
+            let reply = format!(
+                "On it.[TOOL_CALLS]{first}{{\"city\": \"Par[is\"}}[TOOL_CALLS]{second}{{\"name\": \"UTC\", \"arguments\": 1}}"
+            );
+            let calls = parse_untyped(&reply).unwrap();
+            let read: Vec<(&str, &str)> = calls
+                .iter()
+                .map(|c| (c.name.as_str(), c.arguments.as_str()))
+                .collect();
+            assert_eq!(
+                read,
+                [
+                    ("get_weather", r#"{"city":"Par[is"}"#),
+                    ("get_time", r#"{"name":"UTC","arguments":1}"#)
+                ],
+                "{reply}"
+            );
+            assert_eq!(super::leading_content(&reply), Some("On it."));
+        }
+        // Cut off inside its arguments, or words about the marker: no call.
+        for no_call in [
+            "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Pa",
+            "It opens with [TOOL_CALLS], see [1].",
+        ] {
+            assert!(parse_untyped(no_call).is_none(), "{no_call}");
+        }
 
         // Llama 3.x uses "parameters" rather than "arguments".
         let llama = r#"{"name": "get_weather", "parameters": {"city": "Paris"}}"#;

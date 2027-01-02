@@ -666,8 +666,9 @@ pub struct ReasoningBlock {
 /// [`take_leading_reasoning_block`] and `api::tool_parse`'s streaming buffer
 /// both read. `<think>` is Qwen3's, QwQ's and DeepSeek-R1's; Gemma 4 thinks in
 /// a channel, `<|channel>thought` … `<channel|>` (llama.cpp master's
-/// `thinking_start_tag` / `thinking_end_tags`, `common/parsers/gemma4.cpp`).
-pub(crate) const REASONING_BLOCKS: [ReasoningBlock; 2] = [
+/// `thinking_start_tag` / `thinking_end_tags`, `common/parsers/gemma4.cpp`). Mistral's
+/// Magistral and Ministral 3 Reasoning write `[THINK]` (vLLM's `mistral_reasoning_parser`).
+pub(crate) const REASONING_BLOCKS: [ReasoningBlock; 3] = [
     ReasoningBlock {
         open: "<think>",
         close: "</think>",
@@ -675,6 +676,10 @@ pub(crate) const REASONING_BLOCKS: [ReasoningBlock; 2] = [
     ReasoningBlock {
         open: "<|channel>thought",
         close: "<channel|>",
+    },
+    ReasoningBlock {
+        open: "[THINK]",
+        close: "[/THINK]",
     },
 ];
 
@@ -3045,6 +3050,11 @@ mod reasoning_block_tests {
         let mut t = "<|channel>thought\nThe user wants Paris.\n<channel|>It is 14 °C.".to_string();
         take_leading_reasoning_block(&mut t);
         assert_eq!(t, "It is 14 °C.");
+        let mut t = "[THINK]The user wants Paris.[/THINK]It is 14 °C.".to_string();
+        let thought = take_leading_reasoning_block(&mut t);
+        assert_eq!(thought.as_deref(), Some("The user wants Paris."));
+        assert_eq!(t, "It is 14 °C.");
+
         let mut t = "<|channel>thought\n<channel|>Light rain.".to_string();
         take_leading_reasoning_block(&mut t);
         assert_eq!(t, "Light rain.");

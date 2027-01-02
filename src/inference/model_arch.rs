@@ -29,7 +29,7 @@ pub enum ModelArch {
     Gemma4,
     /// Microsoft Phi-3/3.5 — SuRoPE scaling, partial rotary embedding
     Phi3,
-    /// Mistral (when explicitly tagged, most Mistral GGUFs use "llama" arch)
+    /// Mistral (when explicitly tagged, most Mistral GGUFs use "llama" arch), and Mistral 3
     Mistral,
     /// StarCoder2
     Starcoder2,
@@ -129,7 +129,10 @@ impl ModelArch {
             "gemma3" => ModelArch::Gemma3,
             "gemma4" => ModelArch::Gemma4,
             "phi3" => ModelArch::Phi3,
-            "mistral" => ModelArch::Mistral,
+            // Mistral 3 (`mistral3`: Ministral 3, Devstral Small 2) is the same layers (llama.cpp
+            // `mistral3.cpp`, NORM RoPE). Its YaRN lifts nothing (`split::rope::LayerRope`) and
+            // its queries grow with their place in the text (`layers::QueryScale::ByPlace`).
+            "mistral" | "mistral3" => ModelArch::Mistral,
             "starcoder2" => ModelArch::Starcoder2,
             "deepseek2" => ModelArch::DeepSeek2,
             "glm4" => ModelArch::Glm4,
@@ -399,6 +402,7 @@ impl ModelArch {
             "gemma4",
             "phi3",
             "mistral",
+            "mistral3",
             "glm4",
             "llama4",
             "qwen35",

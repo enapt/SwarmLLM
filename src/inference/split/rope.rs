@@ -285,7 +285,7 @@ impl RopeScaling {
     /// YaRN, per `ggml_rope_yarn_corr_dims` and `rope_yarn` with llama.cpp's
     /// defaults for the families here (`beta_fast` 32, `beta_slow` 1,
     /// `ext_factor` 1 — the keys that change them are read only by families
-    /// this build does not run): the pairs that turn fast enough to complete
+    /// this build does not run, or refuses where they say otherwise): the pairs that turn fast enough to complete
     /// many turns inside the original context keep their angle, the slow ones
     /// take `freq_scale`, a linear ramp between. cos/sin are lifted by
     /// `1 + 0.1 ln(factor)`: master's context sets `yarn_attn_factor` to
@@ -352,13 +352,14 @@ impl LayerRope {
                 ("linear", Some(factor)) => RopeScaling::Linear(1.0 / factor),
                 ("yarn", Some(factor)) => RopeScaling::Yarn(Yarn {
                     freq_scale: 1.0 / factor,
+                    attn_factor: number("rope.scaling.attn_factor").unwrap_or(1.0)
+                        / lift_taken_back(&arch, factor, &number),
                     original_context: ct
                         .metadata
                         .get(&format!("{arch}.rope.scaling.original_context_length"))
                         .or_else(|| ct.metadata.get(&format!("{arch}.context_length")))
                         .and_then(|v| v.to_u32().ok())
                         .map_or(4096.0, |n| n as f32),
-                    attn_factor: number("rope.scaling.attn_factor").unwrap_or(1.0),
                 }),
                 (kind, Some(factor)) => {
                     tracing::warn!(
@@ -399,6 +400,18 @@ impl LayerRope {
         });
         Self { scaling, windowed }
     }
+}
+
+/// What the lift of YaRN's cos and sin ([`RopeScaling::per_pair`]) is divided by: the same
+/// lift with `yarn_log_multiplier` as its weight (llama.cpp's `get_yarn_attn_factor`,
+/// `mscale` over `mscale_all_dim`). Mistral 3's is 1, so nothing of the lift is left; read
+/// without it, its attention scores were 1.6 times the model's own. Of the families that run
+/// here llama.cpp reads the key for that one alone.
+fn lift_taken_back(arch: &str, factor: f32, number: &dyn Fn(&str) -> Option<f32>) -> f32 {
+    let weight = (arch == "mistral3")
+        .then(|| number("rope.scaling.yarn_log_multiplier"))
+        .flatten();
+    1.0 + 0.1 * weight.unwrap_or(0.0) * factor.max(1.0).ln()
 }
 
 /// A factor list the rotation can use: one per rotated pair, every one finite
@@ -692,6 +705,33 @@ mod tests {
             ),
             yarn(32_768.0)
         );
+    }
+
+    /// Ministral 3's own keys (the 3B's header, 2027-01-02): its lift is taken back whole, and
+    /// a family llama.cpp does not read the key for keeps its own.
+    #[test]
+    fn mistral_3s_yarn_lifts_nothing() {
+        let of = |arch: &str| {
+            let keys = [
+                ("rope.scaling.type", Value::String("yarn".into())),
+                ("rope.scaling.factor", Value::F32(16.0)),
+                ("rope.scaling.original_context_length", Value::U32(16_384)),
+                ("rope.scaling.yarn_log_multiplier", Value::F32(1.0)),
+            ];
+            let keys: Vec<(String, Value)> = keys
+                .into_iter()
+                .map(|(key, value)| (format!("{arch}.{key}"), value))
+                .collect();
+            let keys = keys.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            let scaling = LayerRope::read(&header(arch, keys), 1_000_000.0).scaling;
+            scaling.per_pair(1_000_000.0, 128)
+        };
+        let (pairs, lift) = of("mistral3");
+        assert!((lift - 1.0).abs() < 1e-6, "{lift}");
+        assert_eq!((pairs[0], pairs[63]), (1.0, 1.0 / 16.0));
+        let (same, llamas) = of("llama");
+        assert_eq!(pairs, same);
+        assert!((llamas - (1.0 + 0.1 * 16f32.ln())).abs() < 1e-6, "{llamas}");
     }
 
     /// YaRN on Qwen3's documented 128K setting (factor 4, original context
