@@ -382,7 +382,7 @@ const RETRACTION_REPEATED_FOR: Duration = Duration::from_secs(60 * 60);
 /// (deadband reporting, as data-change filters in industrial telemetry do it).
 /// 256 MB is under two layers of a 7B at Q4 (~157 MB each), and every peer
 /// reading these already discounts them for staleness (`DELEGATE_VRAM_MARGIN`).
-const CAPABILITY_MEMORY_DEADBAND_MB: u64 = 256;
+pub(crate) const CAPABILITY_MEMORY_DEADBAND_MB: u64 = 256;
 
 /// The same for free disk, which nothing routes a request on — it sizes the
 /// swarm's storage pool and a peer's coverage plan.
@@ -1928,6 +1928,10 @@ impl HealthMonitor {
                         next_repeat_s = repeat.wait.as_secs(),
                         "DIAG: capability published"
                     );
+                    // What a peer plans by, and so what it is let in by.
+                    self.shared_state
+                        .model_process_pool
+                        .note_stated_ram(cap.ram_model_budget_mb);
                     self.last_published_capability = Some((at, cap, repeat));
                 }
                 Err(e) => {

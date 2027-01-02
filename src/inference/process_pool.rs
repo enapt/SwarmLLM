@@ -7120,6 +7120,9 @@ pub struct ModelProcessPool {
     /// weight lands in system RAM. With no ceiling there, the fallback that
     /// keeps a node answering is also what drives a small machine into swap.
     ram_budget_mb: std::sync::atomic::AtomicU64,
+    /// The room for a model the swarm was last told of, MB
+    /// ([`Self::note_stated_ram`]); 0 before.
+    ram_stated_mb: std::sync::atomic::AtomicU64,
     /// How `ram_budget_mb` was arrived at, in one sentence, for the refusal
     /// message — the number alone surprised a user whose `max_ram_mb` was
     /// larger (external report, 2026-08-21).
@@ -7492,6 +7495,7 @@ impl ModelProcessPool {
             card_work_changed: Arc::default(),
             vram_reserved_mb: dashmap::DashMap::new(),
             ram_budget_mb: std::sync::atomic::AtomicU64::new(0),
+            ram_stated_mb: std::sync::atomic::AtomicU64::new(0),
             ram_budget_provider: std::sync::OnceLock::new(),
             fetch_from_host: std::sync::OnceLock::new(),
             worker_gone_hook: std::sync::OnceLock::new(),
@@ -10747,6 +10751,14 @@ impl ModelProcessPool {
             .store(budget_mb, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The swarm was told this computer has `mb` for a model (`None`: it told of no
+    /// system memory). A peer's model that fits it is let in while what is free has
+    /// hardly moved (`RamBudget::allows`).
+    pub(crate) fn note_stated_ram(&self, mb: Option<u64>) {
+        self.ram_stated_mb
+            .store(mb.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Fetch through `fetch` instead of from this machine's host.
     #[cfg(test)]
     fn set_fetch_from_host(&self, fetch: fn(u64) -> u64) {
@@ -10825,7 +10837,13 @@ impl ModelProcessPool {
             return Some(budget.judging(requester));
         }
         if let Some(p) = self.ram_budget_provider.get() {
-            return p().map(|b| b.judging(requester));
+            let budget = p()?.judging(requester);
+            return Some(match requester {
+                Requester::Swarm(_) => {
+                    budget.having_stated(self.ram_stated_mb.load(Ordering::Relaxed))
+                }
+                Requester::Owner => budget,
+            });
         }
         match self
             .ram_budget_mb
@@ -23782,6 +23800,41 @@ mod tests {
                 .await
         );
         assert_eq!(ASKED.load(Ordering::Relaxed), 2);
+    }
+
+    /// What the swarm was told is kept while what is free has hardly moved: 3,590 MB free
+    /// was stated as 2,450 MB, and at 3,489 a model of 2,444 was refused (2027-01-02).
+    #[tokio::test]
+    async fn a_model_that_fits_the_stated_room_is_let_in_while_memory_hardly_moved() {
+        use std::sync::atomic::AtomicU64;
+        static FREE_MB: AtomicU64 = AtomicU64::new(3_489);
+        let pool = ModelProcessPool::new(std::env::temp_dir());
+        pool.set_ram_budget_provider(Box::new(|| {
+            Some(crate::model::auto_manage::vram::RamBudget::from_machine(
+                13_019,
+                0,
+                16_274,
+                FREE_MB.load(Ordering::Relaxed),
+            ))
+        }));
+        let peer = Requester::Swarm(None);
+        let fits = |mb, who| matches!(pool.ram_verdict(mb, who), Verdict::Fits { .. });
+        assert!(!fits(2_444, peer), "nothing was stated");
+        pool.note_stated_ram(Some(2_450));
+        assert!(fits(2_444, peer));
+        assert!(!fits(2_451, peer), "no more than was stated");
+        assert!(!fits(2_444, Requester::Owner), "told to the swarm");
+        // Free memory fell by more than would be told again: a new figure is on its way.
+        FREE_MB.store(3_100, Ordering::Relaxed);
+        assert!(!fits(2_444, peer));
+        // A loaded drafter's room is counted first.
+        FREE_MB.store(3_489, Ordering::Relaxed);
+        assert!(matches!(
+            pool.ram_verdict_of_a_guest(2_000, peer, 1_500),
+            Verdict::Refused { .. }
+        ));
+        pool.note_stated_ram(None);
+        assert!(!fits(2_444, peer));
     }
 
     /// The host is asked, and its memory offered, only while no model runs or

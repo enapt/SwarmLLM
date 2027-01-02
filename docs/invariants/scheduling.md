@@ -3850,6 +3850,14 @@ refused for capacity from being re-offered work — the blacklist fires only for
 missing-shard errors — so the re-plan met the same stale figure and made the
 same mistake.
 
+**What was told is kept while it has hardly moved (2027-01-02).** The figure is told again only once it is 256 MB off
+(`CAPABILITY_MEMORY_DEADBAND_MB`), and admission read the free memory of that instant: a peer that had said 2,450 MB two
+seconds before refused a model of 2,444 for having 2,380, and the plan made in its place took 9 s for one word.
+`RamBudget::kept_word_mb` lets a PEER's model in by the figure last told (`ModelProcessPool::note_stated_ram`, set where the
+capability is published) while the true one is less than that deadband under it, never into the margin a worker leaves free, and not
+where nothing new is taken. The owner's own load is judged by the memory there is. Prior art: a TCP receiver should not take back a
+window it offered (RFC 9293 § 3.8.6). Guard: `a_model_that_fits_the_stated_room_is_let_in_while_memory_hardly_moved`.
+
 **The stated budget is tested BEFORE the card, and that ordering is the
 point.** The figure is computed only on the branch where models load into
 system memory, so its presence carries the placement decision rather than

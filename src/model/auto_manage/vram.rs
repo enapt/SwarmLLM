@@ -725,6 +725,10 @@ pub struct RamBudget {
     pub by_compressing_mb: u64,
     /// The system says it is short of memory: no new model for the swarm.
     pub short: bool,
+    /// What this computer last told the swarm it has for a model
+    /// (`NodeCapability::ram_model_budget_mb`), where a peer's work is judged:
+    /// 0 for its owner's, and before anything was said ([`Self::kept_word_mb`]).
+    pub stated_mb: u64,
 }
 
 /// How much a NEW model may take right now without pushing the machine into
@@ -847,6 +851,7 @@ impl RamBudget {
             from_host_mb: 0,
             by_compressing_mb: 0,
             short: false,
+            stated_mb: 0,
         }
     }
 
@@ -939,6 +944,7 @@ impl RamBudget {
             from_host_mb: 0,
             by_compressing_mb: 0,
             short: false,
+            stated_mb: 0,
         }
     }
 
@@ -982,7 +988,40 @@ impl RamBudget {
     /// is already charged? Both limits must agree.
     pub fn allows(&self, committed_mb: u64, estimate_mb: u64) -> bool {
         committed_mb.saturating_add(estimate_mb) <= self.cap_mb
-            && estimate_mb <= self.live_headroom_mb
+            && estimate_mb <= self.live_headroom_mb.max(self.kept_word_mb())
+    }
+
+    /// This budget, `mb` being what the swarm was last told of it.
+    pub(crate) fn having_stated(self, mb: u64) -> Self {
+        Self {
+            stated_mb: mb,
+            ..self
+        }
+    }
+
+    /// What the swarm was told, while what is free has moved by less than would be
+    /// told again (`health::monitor::CAPABILITY_MEMORY_DEADBAND_MB`); 0 otherwise.
+    ///
+    /// Peers plan by the figure last published, and that one stands until the true one
+    /// is 256 MB away: a computer that had said 2,450 MB two seconds before refused a
+    /// model of 2,444 for having 2,380 (2027-01-02), and the plan made in its place
+    /// took 9 s for one word. The live headroom keeps three tenths of what is free, so
+    /// the difference is there to give; what a worker always leaves free stays free.
+    ///
+    /// Prior art: TCP's window, which a receiver should not take back once offered
+    /// (RFC 9293 § 3.8.6, "shrinking the window").
+    fn kept_word_mb(&self) -> u64 {
+        let moved = self.stated_mb.saturating_sub(self.live_headroom_mb);
+        if moved >= crate::health::monitor::CAPABILITY_MEMORY_DEADBAND_MB
+            || self.takes_nothing_new()
+            || self.available_mb == 0
+        {
+            return 0;
+        }
+        let leaving_the_margin = self
+            .available_mb
+            .saturating_sub(worker_margin_mb(self.total_mb));
+        self.stated_mb.min(leaving_the_margin)
     }
 
     /// This budget as it will read once `loading_mb` more has been loaded
