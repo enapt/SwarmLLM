@@ -20,7 +20,20 @@ use crate::daemon::SharedState;
 /// to the card, the wishlist told a 4 GB card the E2B would not fit (~3,780 MB
 /// against the loader's 1,859) and the quant pick pointed it at a lower quant.
 pub fn estimate_model_vram_mb(manifest: &crate::types::ModelManifest) -> u64 {
-    estimate_card_vram_mb(card_weight_bytes(manifest))
+    estimate_card_vram_mb(held_in_memory(manifest, card_weight_bytes(manifest)))
+}
+
+/// What `bytes` of `manifest`'s weights take once loaded here: as many, but for
+/// a format a processor keeps in a larger layout than the file's
+/// (`repack::bytes_held`: a ternary model on an ARM processor, a fifth more).
+/// The 15% below would not cover it, and a Mac would be offered a model its
+/// loader then refuses.
+fn held_in_memory(manifest: &crate::types::ModelManifest, bytes: u64) -> u64 {
+    use candle_core::quantized::{repack::bytes_held, GgmlDType};
+    match super::quant::parse_quant_from_manifest(manifest) {
+        crate::types::Quantization::PTQ1_0 => bytes_held(GgmlDType::Ptq1_0, bytes),
+        _ => bytes,
+    }
 }
 
 /// The file-size rule for `card_bytes` a card holds: quantized weights are
@@ -1761,7 +1774,7 @@ pub(super) fn estimate_segment_mb(
         crate::daemon::state::MemoryScope::AllResident => manifest.total_size_bytes,
     };
     // The same 15% over the weights either way, as the whole-file figure always had.
-    let full_mb = estimate_card_vram_mb(weight_bytes);
+    let full_mb = estimate_card_vram_mb(held_in_memory(manifest, weight_bytes));
     let total_layers = manifest.num_layers as usize;
     if total_layers == 0 {
         return full_mb;
@@ -2641,6 +2654,11 @@ mod tests {
         assert_eq!(missing.run(&[]), None);
     }
 
+    fn ternary_weights_grow_here() -> bool {
+        use candle_core::quantized::repack::{Kind, KindPtq};
+        KindPtq::PAYS_HERE
+    }
+
     /// #297: a card is charged what it HOLDS. Gemma 4 E2B at Q4_K_M — 3,287 MiB,
     /// of which the per-layer token table the loader keeps in the machine's
     /// memory is 1,837 — reads ~1,667 MB, beside the loader's own 1,859; charged
@@ -2710,6 +2728,19 @@ mod tests {
         assert_eq!(
             estimate_model_vram_mb(&no_table),
             estimate_card_vram_mb(3_287 * MIB)
+        );
+
+        // A ternary model is priced as this build's processor holds it.
+        let mut ternary = manifest(vec![shard(0, 3_287 * MIB, vec![])]);
+        ternary.id = crate::types::ModelId("ternary-bonsai-2-9b-ptq1-0".into());
+        let held = candle_core::quantized::repack::bytes_held(
+            candle_core::quantized::GgmlDType::Ptq1_0,
+            3_287 * MIB,
+        );
+        assert_eq!(held > 3_287 * MIB, ternary_weights_grow_here());
+        assert_eq!(
+            estimate_model_vram_mb(&ternary),
+            estimate_card_vram_mb(held)
         );
 
         // The scan's pre-check weighs a segment against the memory its budget

@@ -1289,7 +1289,7 @@ arithmetic of ik's VNNI branch over `maddubs`: the mins (Q2_K) or the 4 the quan
 the scale) come off through the activation's sums per 16, every sub-block scale is applied as an integer, and the
 block reaches the accumulator in one or two float multiply-adds at every width — ik's non-VNNI branch applies the
 activation's scale another way at one row. The ARM kernels are ik's as they are (no one-row case). Tests: the same
-three for each kind plus `a_repacked_q2k_q3k_q5k_or_q8_0_weight_gives_back_its_bytes_and_joins_as_its_rows_do`, in
+three for each kind plus `a_repacked_q2k_q3k_q5k_q8_0_or_ptq1_0_weight_gives_back_its_bytes_and_joins_as_its_rows_do`, in
 `split::loader`'s `repacked_kernel_tests` (the vendored module's own tests are not run by the workspace); red with a one-row special case, two quant shifts swapped, a mins
 shuffle swapped (Q2_K) or a wrong high-bit shift or offset (Q3_K) planted on x86, and under QEMU `max`
 (`~/swarmllm-ref/armtest-q2`) red with two `SDOT` lanes swapped, a mins lane or a high-bit or scale field wrong;
@@ -1322,7 +1322,7 @@ the activation's four bytes by an in-lane `shuffle_epi32` and ARM the same bytes
 activation's block (`Kind::Act`: Q8_K for a k-quant, our `BlockQ8_0` here — ik's Q8_2 carries a bf16 scale) and
 `Kind::sums` (Q4_K's only; the other kinds no longer pay for sums they never read). A block's integer sum is exact
 and its scales are one multiply and one fused multiply-add in every kernel, so x86, ARM and the scalar reference give
-the SAME bits (`a_repacked_q8_0_product_is_its_scalar_arithmetic_bit_for_bit`). Why: ik converts Q8_0 to its
+the SAME bits (`a_repacked_q8_0_or_ptq1_0_product_is_its_scalar_arithmetic_bit_for_bit`). Why: ik converts Q8_0 to its
 interleaved layout for every product of ≥ 64 rows even without `-rtr` (`iqk_mul_mat.cpp:694-714`, `-rtr 1` adds
 nothing): it read Qwen2.5-1.5B Q8_0's 512-token prompt at 139-143 tok/s against our plain 95 (`n1209/q8_size.sh`).
 Measured (`n1209/q80_ab.sh`: `prefill_bench`, one binary, `=no-q80` vs all, ABBA, 4 threads, live node stopped, 0
@@ -16032,6 +16032,31 @@ after another by multiplying by 3, so unpacking gives the first value of 32 byte
 the weights' order spent more on that than on the product. The input is laid out once in the order the unpacking gives
 (2.6 us for a row of 4,096), and the weights are never put back. Nanoseconds a block of 128 weights, one thread, AVX2 (a Ryzen 7 5800H, 4,096
 columns, before and after): one row 7.7 and 4.8, two 12.6 and 6.0, four 22 and 9.5. At 28 bytes a block that is 3.6 and 5.8 GB/s a thread.
+
+**On an ARM processor they are kept at two bits, four rows interleaved** (2027-01-02, `repack::KindPtq`, `BlockPtq1_0R4`; the store is § "A
+processor weight repacked four rows to a block"). Five values a byte are bound by taking them apart and not by the read: about 60
+instructions for 128 weights, counted in the code. At two bits a value is a mask, a shift and one `SDOT` for sixteen of them. A block of four rows
+is 136 bytes where four plain ones are 112 (two bits a weight where the file has 1.6), so the weight grows by 21%, and whoever plans its memory
+asks `split::tensor_bytes_in_memory` or, with a manifest alone, `vram::held_in_memory` (both `repack::bytes_held`), not the file: a Mac would
+be offered a model its loader then refuses. Not in a build for a graphics card, which holds the file's bytes, so that one price serves both. Prior art: PrismML's llama.cpp pull request 449 does the same on
+Apple chips (its figures: 2.2 times at one row, 2.6 to 4.4 on prompts, an M5 Pro); table lookups (RegLUT, arXiv 2612.08817) pay
+only from four rows on, and a written word is one. On three of GitHub's Macs (an Apple M1 in a virtual machine, `~/swarmllm-gate/n0102d/tern/`, weights
+of 4,096 x 4,096, arms in turn in one process, the best of each, two runs a machine), times as fast as the file's own layout:
+
+| rows at once | one thread | three threads |
+|---|---|---|
+| 1 (a written word) | 3.0-3.8 | 2.7-4.0 |
+| 4 | 2.5-2.6 | 2.4-2.7 |
+| 16 | 3.0-3.1 | 2.9-3.5 |
+| 64 (a prompt) | 2.9-3.8 | 3.1-3.6 |
+
+These are the products alone. The sum of a block is exact and its scales are one multiply and one fused multiply-add, so the kernel gives
+the scalar arithmetic's bits at every number of rows (on those Macs, and under QEMU as `max` and `cortex-a76`). On only where the build may use `SDOT`
+(`Kind::PAYS_HERE`); x86 has no such kernel and keeps the file's layout. A/B `SWARMLLM_CPU_REPACK=no-ptq`.
+
+**Neither layout is nearer the truth.** The old one adds its floats in another order, so the 2B's words part from it on a Mac. Against the same two files on a
+graphics card (400 words, the last 200 places, the 20 highest scores of each, `~/swarmllm-gate/n0102d/tern/yard.py`), the mean distance is 0.02661 in the
+old layout and 0.02649 at two bits for the 2B, 0.02860 and 0.02851 for the 9B; the same first word at 199 and 199 of 200, and at 198 and 199.
 
 ## LFM2: three layers in four read the last words through a convolution (2027-01-02, FUTURE_WORK #390)
 

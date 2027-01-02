@@ -4022,7 +4022,16 @@ recommended a file, and a row the swarm runs read "Runs locally" in the browser)
    since 2027-01-02 (#837). The eight below four bits and NVFP4 run since 2027-01-01 → `docs/invariants/inference.md`
    § "The formats of three bits and less";
    (c) **unmeasured**: from how many rows a card's tile product pays for them (`mmq_fewest_rows_default` gives them a k-quant's line of 4);
-   whether a repacked processor product pays (each unpacks its blocks once a call today).
+   whether a repacked processor product pays (each unpacks its blocks once a call today; for the ternary weights on an ARM processor it
+   does, 2.4-4.0 times, built 2027-01-02);
+   (d) **a ternary prompt on a Mac's graphics** (nothing there reads these weights): worth building for a prompt, not for writing. PrismML's
+   llama.cpp read a 27B's prompt at 79 tokens a second on an M3 Pro and 387 on an M5 Pro, about 2 trillion weights a second on the first where
+   our processor kernel does 0.2-0.33 on an M1 (different chips: a hint only). One written word is bound by the memory there as here:
+   68 GB/s caps an M1 at ~270 billion weights a second at two bits, and the processor does 137-195. Take the processor's own four rows
+   interleaved at two bits, whole-number sums so the answers are its bits. Traps: a scale every 128 weights forbids one large product;
+   activations narrowed to half precision overflowed (llama.cpp #26223). Prior art: PrismML's llama.cpp #452 and #504 (four rows a lane, a
+   table for base 3), llama.cpp #35093 (TQ1_0 on Metal, bound by arithmetic), MLX's two-bit `quantized_matmul` (fields multiplied in place).
+   Measure on a Mac that is no virtual machine.
 Uploads in several files, and files in a repository folder, are taken since 2026-12-27
 (`model::huggingface::several_files`; `docs/invariants/network.md` § "An upload in several files…"). Refused still, by name: a
 folder's file whose own name has no quantisation (`Q8_0/model.gguf`: two builds would be one model id), and files numbered in

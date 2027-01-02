@@ -5819,7 +5819,7 @@ fn geometry_off_the_header(
     let shard_bytes: u64 = ct
         .tensor_infos
         .values()
-        .map(crate::inference::split::tensor_byte_size)
+        .map(crate::inference::split::tensor_bytes_in_memory)
         .sum();
 
     // Is this an UNQUANTIZED checkpoint? Read it off the largest tensor,
@@ -5871,7 +5871,7 @@ fn geometry_off_the_header(
         .map(|(name, info)| {
             (
                 name.as_str(),
-                crate::inference::split::tensor_byte_size(info),
+                crate::inference::split::tensor_bytes_in_memory(info),
             )
         })
         .collect();
@@ -28964,6 +28964,35 @@ mod tests {
         assert_eq!(weights(None), model_bytes, "holding part of the model");
         // A segment is charged its share of the WHOLE model, not of the part.
         assert_eq!(weights(Some((1, 2))), model_bytes / 2);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    /// A weight whose kernel reads a larger layout than the file's is charged
+    /// as it is held, or a Mac loads a ternary model it has no room for (#404).
+    /// Of the two places that read the sizes, one alone would shift the split
+    /// between the ends and the layers.
+    #[test]
+    fn a_weight_that_grows_as_it_is_loaded_is_charged_as_it_is_held() {
+        use candle_core::quantized::{repack::bytes_held, GgmlDType};
+        const PTQ1_0: u32 = 143;
+        let model = ModelId("ternary-grows".into());
+        let names: Vec<String> = (0..8).map(|i| format!("blk.{i}.attn_q.weight")).collect();
+        let mut tensors: Vec<(&str, &[u64], u32)> = names
+            .iter()
+            .map(|n| (n.as_str(), &[8192u64, 8192][..], PTQ1_0))
+            .collect();
+        tensors.push(("token_embd.weight", &[8192, 1024], PTQ1_0));
+        tensors.push(("output.weight", &[8192, 1024], PTQ1_0));
+        let data_dir = header_only_model("ternary-grows", &model, &tensors);
+        let pool = ModelProcessPool::new(data_dir.clone());
+        let charged = |segment| {
+            pool.footprint_inputs(&model, segment)
+                .expect("the header alone is enough")
+                .quantized_weight_bytes
+        };
+        let held = |rows: u64| bytes_held(GgmlDType::Ptq1_0, rows * 8192 / 128 * 28);
+        assert_eq!(charged(None), held(8 * 8192 + 2 * 1024));
+        assert_eq!(charged(Some((2, 4))), held(2 * 8192));
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 

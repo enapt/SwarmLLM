@@ -672,7 +672,7 @@ pub(crate) fn block_bytes(
             matches!(super::segment_tensor(name), super::SegmentTensor::Layer(i) if i == block)
         })
         .fold((0, 0), |(here, beside), (name, info)| {
-            let bytes = super::tensor_byte_size(info);
+            let bytes = super::tensor_bytes_in_memory(info);
             if experts_beside && name.contains("_exps.") {
                 (here, beside + bytes)
             } else {

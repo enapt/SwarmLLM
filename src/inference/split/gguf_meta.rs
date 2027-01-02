@@ -1599,6 +1599,14 @@ pub struct TensorLocation {
     pub size: u64,
 }
 
+/// What a header's entry takes of the machine's memory once its weight is read
+/// for products: more than its bytes in the file where a processor's kernel
+/// reads another layout (`repack::bytes_held`). A shared token table, which
+/// stays as the file has it, is charged a little too much.
+pub(crate) fn tensor_bytes_in_memory(info: &candle_core::quantized::gguf_file::TensorInfo) -> u64 {
+    candle_core::quantized::repack::bytes_held(info.ggml_dtype, tensor_byte_size(info))
+}
+
 /// How many bytes of tensor data a header's entry describes — the size every
 /// tensor table is cut by (`TensorLocation::size`, and through it
 /// `compute_layer_shard_layouts`), so the shard loader compares a table
