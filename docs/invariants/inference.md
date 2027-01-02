@@ -16113,3 +16113,24 @@ processor is the whole difference (`SWARMLLM_KV_F16_PROCESSOR=0` takes it away).
 **Through a real node, the file's parts on an 8 GB card** (2027-01-02, `ministral-3-3b-instruct-2512-q4-k-m`): a plain question, a call with its two arguments, the answer
 after it, a second turn, a translation with two prices, and a fact hidden in a log of 14,435 and of 18,498 pieces, past the real step at 16,384: all right, and the same
 with the recorded steps on and off. The long logs took 5.8 and 8.4 s.
+
+## The bundled llama.cpp: a prompt in pieces, and a context as long as the reply needs (2027-01-02, FUTURE_WORK #840)
+
+A card build answers a file opened with `--model` (and a full file fetched from the dashboard's API) with its bundled llama.cpp,
+`inference::executor::ModelExecutor`. Two things about it cost more than they look:
+
+- **`llama_decode` takes at most `n_batch` tokens a call, 2,048 unless asked otherwise, and ends the PROCESS on more**
+  (`GGML_ASSERT(n_tokens_all <= cparams.n_batch)`), whatever the context holds. Every prompt goes through `executor::read_prompt`, which cuts it as
+  llama.cpp's own server does; nothing else may hand that engine a prompt whole. It was three copies of the same loop, all of them whole.
+- **A context holds its whole cache from its first moment, and one is made for every request.** Since v0.3.346 its length was the window's, 65,536 tokens:
+  6.8 GB for a 3B. An 8 GB card under Windows takes that without a word and keeps half of it in the computer's own memory, so nothing is refused and
+  `context_retry_ladder` never runs. `context_one_reply_needs` asks for the prompt and the reply's budget; our own default budget (32,768) gives way to what the card has
+  free (`most_a_reply_writes`), a caller's never does.
+
+| Ministral 3 3B Q4_K_M, RTX 3070 Laptop 8 GB | before | after |
+|---|---|---|
+| a one-word reply, 561 tokens of prompt | 2.2 s | 0.2 s |
+| 400 words | 7.6 s | 3.9 s |
+| 14,436 tokens of prompt, 81 words | the node ended; with the prompt cut, 74 s | 6.1 s |
+
+It also stops at every token the file's vocabulary ends a turn with (`is_eog_token`), not only at the one the header declares.

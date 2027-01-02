@@ -51,6 +51,9 @@ pub struct ModelExecutor {
     backend: Option<llama_cpp_2::llama_backend::LlamaBackend>,
     #[cfg(feature = "llama")]
     model: Option<llama_cpp_2::model::LlamaModel>,
+    /// How many of the model's layers were asked onto the card, 999 for all of them.
+    #[cfg(feature = "llama")]
+    layers_on_card: u32,
 }
 
 // LlamaModel is Send but not Sync by default — we protect it with Mutex so this is safe.
@@ -81,6 +84,97 @@ pub fn effective_llama_context(n_ctx_train: u32) -> u32 {
     // The cap only ever lowers the figure, so this cannot widen past the u32 it
     // came from; clamped rather than cast so a future change cannot make it.
     effective.min(n_ctx_train as usize) as u32
+}
+
+/// The context one reply needs: its prompt and the most it may write, within `window`
+/// ([`effective_llama_context`]). This engine makes a context for every request and a context holds its
+/// whole cache from its first moment, so one of the window's full length cost what the longest
+/// conversation would: 6.8 GB for a 3B at 65,536, which an 8 GB card under Windows takes without a
+/// word and keeps half of in the computer's own memory (found 2027-01-02: 2.2 s for a one-word reply,
+/// 74 s to read 14,400 tokens). llama.cpp's own `examples/simple` sizes its context this way.
+#[cfg_attr(not(feature = "llama"), allow(dead_code))]
+pub(crate) fn context_one_reply_needs(prompt: usize, most: u32, window: u32) -> u32 {
+    /// llama.cpp rounds a context up to this many.
+    const STEP: u32 = 256;
+    let needs = u32::try_from(prompt)
+        .unwrap_or(u32::MAX)
+        .saturating_add(most);
+    needs
+        .checked_next_multiple_of(STEP)
+        .unwrap_or(u32::MAX)
+        .min(window)
+}
+
+/// The most a reply may write after a prompt of `prompt` tokens, where a card `holds` so many tokens
+/// of conversation beside the weights (`tokens_a_card_holds`). What the caller asked for is what it
+/// gets; only our own default (32,768, which most replies never come near) gives way to the card.
+#[cfg_attr(not(feature = "llama"), allow(dead_code))]
+fn most_a_reply_writes(
+    params: &crate::types::SamplingParams,
+    prompt: usize,
+    holds: Option<u32>,
+) -> u32 {
+    /// Room enough for a long answer, whatever the card has free.
+    const LEAST: u32 = 4096;
+    match holds {
+        Some(holds) if !params.max_tokens_explicit => {
+            let left = holds.saturating_sub(u32::try_from(prompt).unwrap_or(u32::MAX));
+            params.max_tokens.min(left.max(LEAST))
+        }
+        _ => params.max_tokens,
+    }
+}
+
+/// How many tokens of conversation fit beside `model` on the card with `layers_on_card` of its layers,
+/// by llama.cpp's own count of the memory free now: a cache in half precision, and room for the
+/// graph's buffers. `None` where nothing is on a card.
+#[cfg(feature = "llama")]
+fn tokens_a_card_holds(model: &llama_cpp_2::model::LlamaModel, layers_on_card: u32) -> Option<u32> {
+    use llama_cpp_2::LlamaBackendDeviceType::{Gpu, IntegratedGpu};
+    const GRAPH_BYTES: usize = 640 << 20;
+    let free = llama_cpp_2::list_llama_ggml_backend_devices()
+        .into_iter()
+        .filter(|d| matches!(d.device_type, Gpu | IntegratedGpu))
+        .map(|d| d.memory_free)
+        .max()?;
+    let arch = model.meta_val_str("general.architecture").ok()?;
+    let width = |of: &str| {
+        let said = model.meta_val_str(&format!("{arch}.attention.{of}_length"));
+        let said = said.ok().and_then(|w| w.parse::<u32>().ok());
+        said.unwrap_or(model.n_embd().unsigned_abs() / model.n_head().max(1))
+    };
+    let heads = layers_on_card.min(model.n_layer()) * model.n_head_kv();
+    let a_token = (heads * (width("key") + width("value")) * 2) as usize;
+    let tokens = free.saturating_sub(GRAPH_BYTES).checked_div(a_token)?;
+    Some(u32::try_from(tokens).unwrap_or(u32::MAX))
+}
+
+/// Read a prompt into `ctx`, the last of its tokens leaving its scores: the one way a prompt
+/// reaches the bundled llama.cpp, which takes at most `n_batch` tokens a call (2,048 unless asked
+/// otherwise) and ENDS THE PROCESS on more, whatever its context holds. Found 2027-01-02: a
+/// prompt of 17,000 to a file opened with `--model` took the whole node down. Cut as llama.cpp's own
+/// server cuts it (`update_slots`).
+#[cfg(feature = "llama")]
+pub(crate) fn read_prompt(
+    ctx: &mut llama_cpp_2::context::LlamaContext<'_>,
+    batch: &mut llama_cpp_2::llama_batch::LlamaBatch,
+    tokens: &[llama_cpp_2::token::LlamaToken],
+) -> Result<(), SwarmError> {
+    let failed = |e: String| SwarmError::Inference(format!("Could not read the prompt: {e}"));
+    let most = ctx.n_batch().max(1) as usize;
+    let pieces = tokens.chunks(most).enumerate();
+    for (i, piece) in pieces {
+        batch.clear();
+        for (j, token) in piece.iter().enumerate() {
+            let place = i * most + j;
+            let last = place + 1 == tokens.len();
+            batch
+                .add(*token, place as i32, &[0], last)
+                .map_err(|e| failed(e.to_string()))?;
+        }
+        ctx.decode(batch).map_err(|e| failed(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Context sizes to try, largest first, when the card may not hold the one the
@@ -179,6 +273,8 @@ impl ModelExecutor {
             backend: None,
             #[cfg(feature = "llama")]
             model: None,
+            #[cfg(feature = "llama")]
+            layers_on_card: 0,
         }
     }
 
@@ -325,6 +421,7 @@ impl ModelExecutor {
 
             self.backend = Some(backend);
             self.model = Some(model);
+            self.layers_on_card = n_gpu_layers;
         }
 
         self.model_path = Some(path.to_path_buf());
@@ -521,7 +618,13 @@ impl ModelExecutor {
         // A smaller context that works beats an exact one that does not, and
         // the figure actually granted is logged so a short context is visible
         // rather than mysterious.
-        let requested = effective_llama_context(model.n_ctx_train());
+        let tokens = model
+            .str_to_token(prompt, AddBos::Always)
+            .map_err(|e| SwarmError::Inference(format!("Tokenization failed: {e}")))?;
+        let window = effective_llama_context(model.n_ctx_train());
+        let holds = tokens_a_card_holds(model, self.layers_on_card);
+        let most = most_a_reply_writes(params, tokens.len(), holds);
+        let requested = context_one_reply_needs(tokens.len(), most, window);
         let mut attempt = Err(SwarmError::Inference(
             "no context size attempted".to_string(),
         ));
@@ -563,13 +666,8 @@ impl ModelExecutor {
         let mut ctx = attempt?;
         let n_ctx = granted;
 
-        // Tokenize the prompt
-        let tokens = model
-            .str_to_token(prompt, AddBos::Always)
-            .map_err(|e| SwarmError::Inference(format!("Tokenization failed: {e}")))?;
-
         let prompt_tokens = tokens.len() as u32;
-        let max_gen = params.max_tokens.min(n_ctx.saturating_sub(prompt_tokens));
+        let max_gen = most.min(n_ctx.saturating_sub(prompt_tokens));
 
         tracing::debug!(
             n_ctx,
@@ -585,26 +683,8 @@ impl ModelExecutor {
             )));
         }
 
-        // Create batch and add prompt tokens
         let mut batch = LlamaBatch::new(n_ctx as usize, 1);
-        batch
-            .add_sequence(&tokens, 0, false)
-            .map_err(|e| SwarmError::Inference(format!("Failed to add tokens to batch: {e}")))?;
-
-        // Set logits for last token
-        // The batch's add_sequence with logits_all=false doesn't set logits on any token,
-        // so we need to manually set the last one. We'll re-add with logits on last.
-        batch.clear();
-        for (i, token) in tokens.iter().enumerate() {
-            let is_last = i == tokens.len() - 1;
-            batch
-                .add(*token, i as i32, &[0], is_last)
-                .map_err(|e| SwarmError::Inference(format!("Batch add failed: {e}")))?;
-        }
-
-        // Process the prompt (prefill)
-        ctx.decode(&mut batch)
-            .map_err(|e| SwarmError::Inference(format!("Decode failed during prefill: {e}")))?;
+        read_prompt(&mut ctx, &mut batch, &tokens)?;
 
         // Build sampler chain: top-k → top-p → temperature → dist
         let sampler = LlamaSampler::chain_simple([
@@ -621,7 +701,6 @@ impl ModelExecutor {
         // Auto-regressive generation loop
         let mut completion_tokens = 0u32;
         let mut cur_pos = tokens.len();
-        let eos = model.token_eos();
         let stop_sequences = &params.stop;
         let mut accumulated_text = String::new();
         let mut matched_stop_sequence: Option<String> = None;
@@ -635,8 +714,9 @@ impl ModelExecutor {
             let new_token = sampler.sample(&ctx, -1);
             sampler.accept(new_token);
 
-            // Check for end of sequence
-            if new_token == eos {
+            // Any token that ends a turn, not only the one the file declares (Phi declares
+            // another than the one it writes).
+            if model.is_eog_token(new_token) {
                 break;
             }
 
@@ -876,7 +956,15 @@ impl ModelExecutor {
             .as_ref()
             .ok_or_else(|| SwarmError::Inference("Target model not loaded".into()))?;
 
-        let t_n_ctx = effective_llama_context(target_model.n_ctx_train());
+        // Tokenize prompt for both models
+        let target_tokens = target_model
+            .str_to_token(prompt, AddBos::Always)
+            .map_err(|e| SwarmError::Inference(format!("Target tokenization failed: {e}")))?;
+        let t_n_ctx = context_one_reply_needs(
+            target_tokens.len(),
+            params.max_tokens,
+            effective_llama_context(target_model.n_ctx_train()),
+        );
         let t_ctx_params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(t_n_ctx));
         let mut target_ctx = target_model
             .new_context(target_backend, t_ctx_params)
@@ -892,19 +980,19 @@ impl ModelExecutor {
             .as_ref()
             .ok_or_else(|| SwarmError::Inference("Draft model not loaded".into()))?;
 
-        let d_n_ctx = effective_llama_context(draft_model.n_ctx_train());
+        let draft_tokens_prompt = draft_model
+            .str_to_token(prompt, AddBos::Always)
+            .map_err(|e| SwarmError::Inference(format!("Draft tokenization failed: {e}")))?;
+        // It holds the guesses past the reply's last word too.
+        let d_n_ctx = context_one_reply_needs(
+            draft_tokens_prompt.len(),
+            params.max_tokens.saturating_add(gamma),
+            effective_llama_context(draft_model.n_ctx_train()),
+        );
         let d_ctx_params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(d_n_ctx));
         let mut draft_ctx = draft_model
             .new_context(draft_backend, d_ctx_params)
             .map_err(|e| SwarmError::Inference(format!("Draft context failed: {e}")))?;
-
-        // Tokenize prompt for both models
-        let target_tokens = target_model
-            .str_to_token(prompt, AddBos::Always)
-            .map_err(|e| SwarmError::Inference(format!("Target tokenization failed: {e}")))?;
-        let draft_tokens_prompt = draft_model
-            .str_to_token(prompt, AddBos::Always)
-            .map_err(|e| SwarmError::Inference(format!("Draft tokenization failed: {e}")))?;
 
         let prompt_tokens = target_tokens.len() as u32;
         let max_gen = params.max_tokens.min(t_n_ctx.saturating_sub(prompt_tokens));
@@ -917,15 +1005,7 @@ impl ModelExecutor {
 
         // --- Prefill target model ---
         let mut target_batch = LlamaBatch::new(t_n_ctx as usize, 1);
-        for (i, token) in target_tokens.iter().enumerate() {
-            let is_last = i == target_tokens.len() - 1;
-            target_batch
-                .add(*token, i as i32, &[0], is_last)
-                .map_err(|e| SwarmError::Inference(format!("Target batch add failed: {e}")))?;
-        }
-        target_ctx
-            .decode(&mut target_batch)
-            .map_err(|e| SwarmError::Inference(format!("Target prefill failed: {e}")))?;
+        read_prompt(&mut target_ctx, &mut target_batch, &target_tokens)?;
 
         // Save initial target logits (predict first generated token)
         let target_n_vocab = target_model.n_vocab() as usize;
@@ -937,17 +1017,8 @@ impl ModelExecutor {
 
         // --- Prefill draft model ---
         let mut draft_batch = LlamaBatch::new(d_n_ctx as usize, 1);
-        for (i, token) in draft_tokens_prompt.iter().enumerate() {
-            let is_last = i == draft_tokens_prompt.len() - 1;
-            draft_batch
-                .add(*token, i as i32, &[0], is_last)
-                .map_err(|e| SwarmError::Inference(format!("Draft batch add failed: {e}")))?;
-        }
-        draft_ctx
-            .decode(&mut draft_batch)
-            .map_err(|e| SwarmError::Inference(format!("Draft prefill failed: {e}")))?;
+        read_prompt(&mut draft_ctx, &mut draft_batch, &draft_tokens_prompt)?;
 
-        let target_eos = target_model.token_eos();
         let mut decoder = encoding_rs::UTF_8.new_decoder();
 
         let mut completion_tokens = 0u32;
@@ -980,7 +1051,7 @@ impl ModelExecutor {
                 draft_candidates.push(draft_token);
                 draft_probs_list.push(probs);
 
-                if LlamaToken(draft_token as i32) == target_eos {
+                if target_model.is_eog_token(LlamaToken(draft_token as i32)) {
                     break;
                 }
 
@@ -1049,7 +1120,7 @@ impl ModelExecutor {
 
             // Emit accepted tokens
             for &token in &spec_result.accepted_tokens {
-                if LlamaToken(token as i32) == target_eos {
+                if target_model.is_eog_token(LlamaToken(token as i32)) {
                     hit_eos = true;
                     break;
                 }
@@ -1067,7 +1138,7 @@ impl ModelExecutor {
             // Emit bonus token
             if !hit_eos && !user_stopped {
                 if let Some(bonus) = spec_result.bonus_token {
-                    if LlamaToken(bonus as i32) == target_eos {
+                    if target_model.is_eog_token(LlamaToken(bonus as i32)) {
                         hit_eos = true;
                     } else {
                         let piece = target_model
@@ -1579,7 +1650,45 @@ mod runtime_starvation_tests {
 
 #[cfg(test)]
 mod context_ladder_tests {
-    use super::context_retry_ladder;
+    use super::{context_one_reply_needs, context_retry_ladder, most_a_reply_writes};
+
+    /// A context holds its whole cache from the start, so it is as long as the prompt and the reply
+    /// it is made for, and never as long as the longest conversation unless they are.
+    #[test]
+    fn a_context_is_as_long_as_its_reply_needs() {
+        const WINDOW: u32 = 65_536;
+        assert_eq!(context_one_reply_needs(550, 400, WINDOW), 1024);
+        assert_eq!(context_one_reply_needs(14_436, 300, WINDOW), 14_848);
+        assert_eq!(context_one_reply_needs(60_000, 32_768, WINDOW), WINDOW);
+        assert_eq!(
+            context_one_reply_needs(usize::MAX, u32::MAX, WINDOW),
+            WINDOW
+        );
+    }
+
+    /// What a card has free bounds our own default, never what the caller asked for, and never below
+    /// a long answer.
+    #[test]
+    fn only_a_reply_nobody_sized_gives_way_to_the_card() {
+        let sized = |max_tokens, max_tokens_explicit| crate::types::SamplingParams {
+            max_tokens,
+            max_tokens_explicit,
+            ..Default::default()
+        };
+        let ours = sized(32_768, false);
+        assert_eq!(most_a_reply_writes(&ours, 500, None), 32_768);
+        assert_eq!(most_a_reply_writes(&ours, 500, Some(100_000)), 32_768);
+        assert_eq!(most_a_reply_writes(&ours, 500, Some(20_500)), 20_000);
+        assert_eq!(most_a_reply_writes(&ours, 9_000, Some(8_000)), 4_096);
+        assert_eq!(
+            most_a_reply_writes(&sized(512, false), 9_000, Some(8_000)),
+            512
+        );
+        assert_eq!(
+            most_a_reply_writes(&sized(32_000, true), 500, Some(8_000)),
+            32_000
+        );
+    }
 
     /// The ladder must reach a workable size in a few tries and stop, not walk
     /// down forever or skip the requested size.

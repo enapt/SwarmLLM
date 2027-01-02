@@ -272,7 +272,9 @@ impl PipelineExecutor {
         // Use the existing generate_stream helper wouldn't work — we need
         // precise token-by-token control. Prefill by directly tokenizing and
         // stepping the draft context.
-        let draft_prefill = tokio::task::block_in_place(|| draft_prefill(&mut draft, &prompt));
+        let most = self.request.sampling_params.max_tokens;
+        let draft_prefill =
+            tokio::task::block_in_place(|| draft_prefill(&mut draft, &prompt, most));
         let mut draft_state = match draft_prefill {
             Ok(s) => s,
             Err(e) => {
@@ -879,16 +881,21 @@ pub(crate) struct DraftState {
 unsafe impl Send for DraftState {}
 
 /// Prefill the draft model with `prompt`. Returns a `DraftState` holding the
-/// llama-cpp context positioned at `prompt_tokens.len()`.
+/// llama-cpp context positioned at `prompt_tokens.len()`, with room for a reply of `most` tokens.
 #[cfg(feature = "llama")]
 pub(super) fn draft_prefill(
     draft: &mut crate::inference::executor::ModelExecutor,
     prompt: &str,
+    most: u32,
 ) -> Result<DraftState, SwarmError> {
+    use crate::inference::executor::{context_one_reply_needs, effective_llama_context};
     use llama_cpp_2::context::params::LlamaContextParams;
     use llama_cpp_2::llama_batch::LlamaBatch;
     use llama_cpp_2::model::AddBos;
     use std::num::NonZeroU32;
+
+    /// The guesses a round holds past the reply's last word.
+    const GUESSES: u32 = 256;
 
     let model = draft
         .raw_model()
@@ -897,7 +904,14 @@ pub(super) fn draft_prefill(
         .raw_backend()
         .ok_or_else(|| SwarmError::Inference("draft backend not initialized".into()))?;
 
-    let n_ctx = crate::inference::executor::effective_llama_context(model.n_ctx_train());
+    let tokens = model
+        .str_to_token(prompt, AddBos::Always)
+        .map_err(|e| SwarmError::Inference(format!("draft tokenize: {e}")))?;
+    let n_ctx = context_one_reply_needs(
+        tokens.len(),
+        most.saturating_add(GUESSES),
+        effective_llama_context(model.n_ctx_train()),
+    );
     let ctx_params = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(n_ctx));
     // SAFETY: We cast the context's lifetime to 'static. The real lifetime is
     // bounded by the backend+model references inside the locked ModelExecutor.
@@ -908,20 +922,9 @@ pub(super) fn draft_prefill(
         .new_context(backend, ctx_params)
         .map_err(|e| SwarmError::Inference(format!("draft ctx: {e}")))?;
     let ctx: llama_cpp_2::context::LlamaContext<'static> = unsafe { std::mem::transmute(ctx) };
-
-    let tokens = model
-        .str_to_token(prompt, AddBos::Always)
-        .map_err(|e| SwarmError::Inference(format!("draft tokenize: {e}")))?;
     let mut batch = LlamaBatch::new(n_ctx as usize, 1);
-    for (i, token) in tokens.iter().enumerate() {
-        let is_last = i == tokens.len() - 1;
-        batch
-            .add(*token, i as i32, &[0], is_last)
-            .map_err(|e| SwarmError::Inference(format!("draft batch add: {e}")))?;
-    }
     let mut ctx = ctx;
-    ctx.decode(&mut batch)
-        .map_err(|e| SwarmError::Inference(format!("draft prefill decode: {e}")))?;
+    crate::inference::executor::read_prompt(&mut ctx, &mut batch, &tokens)?;
 
     let n_vocab = model.n_vocab() as usize;
     let prompt_tokens: Vec<u32> = tokens.iter().map(|t| t.0 as u32).collect();
@@ -938,6 +941,7 @@ pub(super) fn draft_prefill(
 pub(super) fn draft_prefill(
     _draft: &mut crate::inference::executor::ModelExecutor,
     _prompt: &str,
+    _most: u32,
 ) -> Result<DraftState, SwarmError> {
     Err(SwarmError::Inference(
         "speculative requires llama feature".into(),

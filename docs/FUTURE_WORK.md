@@ -8,7 +8,7 @@ long since shipped without their entries being updated.
 ## How to use this file
 
 - **Numbers are stable.** An item keeps its `#NNN` for life; a new item takes the next free
-  number (**next free: #840**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
+  number (**next free: #842**; #505 was reserved for the carry ask, which shipped as #550, and is unused). Numbers
   below #165 come from the old triage index; #165 and
   up were given on 2026-10-02 to open items that had no number. Several old entries were
   merged into one — the entry says which numbers it absorbed, and § "Closed" lists every
@@ -3144,6 +3144,20 @@ into free room and the room of models worth less, and keeps it while people run 
   (13.8-16.2 / 7.8-9.0 at 126 ms). Availability, not yet the 20-30 bar; gpt-oss needs a second day and has no pinned drafter.
 - *Not built*: a second advertised figure (it reads what this owner runs, #389 (a)), giving a lower build of a model back
   because a better one stands complete elsewhere, whole-model restores, a global rebalancer.
+
+#### #841 — A file opened with `--model` is answered by the bundled llama.cpp, not by this engine
+
+`P3` · perf-local · **OPEN** — 2027-01-02
+
+Only the card builds have it (the others refuse `--model` and say what to do instead), and the full-file download of
+`/api/admin/hf/download` loads into it too. It answers one request at a time, makes its context anew for each (a chat's second turn reads the
+whole conversation again), guesses nothing and records no steps: 400 words in 3.9 s where the same file's parts take 3.5 s here, a
+second turn 0.2 s against 0.1 s on a short chat and far more on a long one.
+
+**Next:** serve an opened file through this engine where its family is supported. Its manifest, its header and a `source_path` are
+written at the start already (`daemon/manifest.rs`), and `--shards` loads from that path (`daemon/shard_loader.rs`); what is missing is
+`local_executor_serves` giving way to it and the registry naming this node a holder of every part. The bundled engine then stays for the
+families this one does not read. Prior art: none needed, a routing change.
 
 #### #839 — The largest card of the swarm was offered as none: NVIDIA's library gave no reading, and nothing said so
 `P1` · placement / split speed · **BUILT — field read left** — 2027-01-02 · related: #490, #481, #836; evidence: `docs/invariants/memory.md` "A card that works and that the library does not read"
@@ -6660,6 +6674,8 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #840 — A file opened with `--model` on a graphics card build: a prompt past 2,048 tokens ended the whole node, and every reply waited for a cache as long as the longest conversation — FIXED 2027-01-02 (a one-word reply 2.2 s → 0.2, a 14,400-token question from a crash, then 74 s, to 6.1 s) → `docs/invariants/inference.md` § "The bundled llama.cpp"
+- #577 (a part of it) — A node restarted twice within ten minutes forgot what its own user asks for — FIXED 2027-01-02 → `docs/invariants/memory.md`
 - #838 — Questions sent back to back never got the card's recorded steps, and a mixture wrote a third slower for it — BUILT 2027-01-02 (the first question after the load's waits for the recording, 0.8 s, then 70-72 tok/s where it was 41-49; a dense model gains too little for the wait) → `docs/invariants/inference.md` "A mixture's shapes are recorded ahead of a question that waits"
 - #837 — The most downloaded low-bit models, prism-ml's Ternary Bonsai (2B, 4B, 9B, 27B; 9 million downloads a month), hold their weights in another basis, which only the header says: read as an ordinary file the 2B answered with word salad and no error — BUILT 2027-01-02 (llama.cpp's scores; the 27B whole on an 8 GB card at 31-59 tokens a second). A Mac's graphics chip leaves these products to its processor → `docs/invariants/inference.md` § "Weights stored turned"
 - #138 (1k) — A Qwen 3.5 or 3.8 model kept partly on the processor read a long question with its recurrence and norms on the processor, a layer's products crossing to the card one by one — BUILT 2027-01-01 (each such layer is read whole on the card; 1.6x) → `docs/invariants/inference.md` § "A split's processor-held layers read a prompt whole on the card"

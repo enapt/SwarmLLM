@@ -710,7 +710,9 @@ impl PipelineExecutor {
             }
             None => {
                 let mut exec = self.shared_state.draft_executor.clone().lock_owned().await;
-                let prefilled = tokio::task::block_in_place(|| draft_prefill(&mut exec, &prompt));
+                let most = self.request.sampling_params.max_tokens;
+                let prefilled =
+                    tokio::task::block_in_place(|| draft_prefill(&mut exec, &prompt, most));
                 match prefilled {
                     Ok(state) => {
                         let prompt_tokens = state.prompt_tokens.clone();
