@@ -6576,6 +6576,22 @@ the carrier is chosen by FREE room alone (`RoomTaken::FreeOnly`, as an unasked c
 counts only replicas on DataNodes able to serve a block when it decides one is under-replicated. Guard:
 `a_popular_model_a_few_layers_short_is_carried_though_nobody_asked`; A/B `SWARMLLM_POPULAR_CARRYING=0`.
 
+**And a small model fetched whole to a computer that cannot run it (2027-01-02, `coverage/runner.rs`).** A tester fetched Ternary
+Bonsai 2 9B, 2 GB, to a virtual machine with 349 MB to give a model. The request made there was refused with the right figures, and a Mac
+two computers away with 5 GB to give never fetched a part. Every part had a holder, and an owner's own requests are told to nobody
+(#389 (a)), so no computer knew that anybody wanted it run. What is public is that one computer holds EVERY part: parts are handed out a few at
+a time, so a model whole where there is no memory for it was fetched there by hand. Such a model is carried
+(`AutoShardManager::waits_for_a_runner`) by one computer that runs ALL of it in the room it has had lately; nobody asked for a slow split.
+It is the one door in the trust gate, and it costs somebody else's disk and connection on a stranger's word, so:
+- it opens for the chosen computer alone (`this_computer_is_its_runner`); demand that peers gossip still opens it for nobody;
+- at most 8 GiB, one such model a day a computer (`RunnersGiven`), into free room only (`asks_room` is `None`);
+- only an upload this computer checked on HuggingFace itself (`canonical_build`);
+- as a trial: `unused_verdict` reads it as worth trying, so where nobody runs it in the quiet window it is given back and not tried again.
+Without the model's header here "cannot run it" is read from the weights alone, and the header is then learned with a near chain's
+(`models_a_near_chain_needs_a_header_for`). Prior art: HDFS, as above; Petals and exo place only what their operator names, so neither has the
+case. Tests `a_model_fetched_where_it_cannot_run_is_given_a_computer_that_can`, `no_runner_is_given_where_a_reason_for_it_is_missing`,
+`a_computer_gives_one_model_a_runner_a_day`. Not yet seen on the real swarm. A/B `SWARMLLM_GIVE_A_RUNNER=0`.
+
 **The first ask starts the carriers' turns anew (2026-12-22, review of #668).** The carrier of a popular model nobody
 asked for is elected from public figures, but its own use rule refuses the parts where nobody ran the model lately
 (`Verdict::Cooled`, #630; it reads the owner's use, so the election cannot ask it, #389 (a)). Such a machine fetches
@@ -6612,8 +6628,8 @@ the wrong reason, caught only by the mechanism check** (the carry line in C's lo
 asserts it.
 
 **A change must keep**: a new rule about which copies matter goes in `coverage.rs` and is asked by
-BOTH passes; carrying never bypasses the trust gate, the storage budget or `would_shed_copy`, and
-never asks a machine for more than the shortfall.
+BOTH passes; carrying never bypasses the storage budget or `would_shed_copy`, nor the trust gate but for the one
+small model a day of `coverage/runner.rs`, and never asks a machine for more than the shortfall.
 
 ## Nearby machines hold complementary parts of a model none of them can run whole (2026-10-21, Stage 3)
 

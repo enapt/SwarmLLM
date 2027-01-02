@@ -457,6 +457,8 @@ pub struct AutoShardManager {
     /// only by `select_within_budget`, for a part
     /// `repairs_a_hole_in_a_popular_model` names.
     pub(super) hole_repairs: std::sync::Mutex<super::coverage::HoleRepairs>,
+    /// The model this computer last became the runner of (`coverage::runner`).
+    pub(super) runners_given: std::sync::Mutex<super::coverage::RunnersGiven>,
     /// The models this computer's card took a run of for what people run
     /// outside the swarm, kept across restarts (`outside_runs`, #669).
     pub(super) outside_runs: super::outside_runs::OutsideRuns,
@@ -760,6 +762,7 @@ impl AutoShardManager {
             swarm_card_mb: Default::default(),
             most_beside_a_card: Default::default(),
             hole_repairs: Default::default(),
+            runners_given: Default::default(),
             outside_runs,
             runs_here: Default::default(),
             last_outside_run_report: std::sync::Mutex::new(None),

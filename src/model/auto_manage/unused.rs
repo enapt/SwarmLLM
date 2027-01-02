@@ -1115,7 +1115,12 @@ impl AutoShardManager {
         let window = quiet_window_secs(disk_pressure);
         let verdict = judge(
             record,
-            || self.worth_trying(model_id, || self.need_of(model_id)),
+            // Somebody fetched it to a computer that cannot run it: worth one
+            // trial where it can be run (`coverage::runner`).
+            || match self.model_waits_for_a_runner(model_id) {
+                true => Some(true),
+                false => self.worth_trying(model_id, || self.need_of(model_id)),
+            },
             || self.swarm_use(model_id, now, window),
             now,
             window,

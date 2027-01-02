@@ -33,7 +33,8 @@
 //!
 //! Only for a model somebody has ASKED for (regional demand or this node's own
 //! requests) — or one people run outside the swarm whose holders fall a FEW
-//! layers short, into free room (#572, `carrying_wanted`) — and only when the
+//! layers short, into free room (#572, `carrying_wanted`), or a small one somebody
+//! fetched whole to a computer that cannot run it ([`runner`]) — and only when the
 //! connected swarm's ceilings could carry it at all: a model nobody can run
 //! must not pull a copy onto every machine. A model
 //! only a split can run is placed by a CHAIN instead (`near_chain`, near
@@ -51,11 +52,13 @@ use super::AutoShardManager;
 mod card_ranges;
 mod drafter;
 mod near_chain;
+mod runner;
 pub(super) use card_ranges::whole_mixtures_on;
 pub(crate) use card_ranges::{card_ranges_by_use_on, card_ranges_on, processor_runs_on};
 pub(super) use card_ranges::{CardRangeBook, CardRangeCopy};
 pub(super) use drafter::DrafterBook;
 pub(super) use near_chain::{ChainPart, NearChainBook, Reach};
+pub(super) use runner::RunnersGiven;
 
 /// How long a model's cost curve is kept. It changes only with the node's own
 /// context override; the header behind it never changes.
@@ -838,7 +841,8 @@ impl AutoShardManager {
     /// people run it outside the swarm (`SharedState::popular_outside_the_swarm`,
     /// the PUBLIC reading every computer shares, never one owner's asks:
     /// #389 (a)) and its holders fall short of carrying it by few enough layers
-    /// ([`carry_short_by_few`]).
+    /// ([`carry_short_by_few`]), or a small one was fetched whole to a computer
+    /// that cannot run it ([`Self::waits_for_a_runner`]).
     ///
     /// The popular half is #572: Qwen3.6 35B-A3B, one of the models between,
     /// could not be asked at all on 2026-12-10 — the swarm held every part, but
@@ -860,15 +864,21 @@ impl AutoShardManager {
     /// only copy of a part is kept where it was before the room rule.
     fn carrying_wanted_counting(&self, manifest: &ModelManifest, counting: Counting) -> bool {
         self.asked_for(&manifest.id)
-            || (self.carried_for_its_popularity(&manifest.id)
-                && self
-                    .carried_layers_counting(manifest, None, counting)
-                    .is_some_and(|carried| {
-                        carry_short_by_few(
-                            manifest.num_layers.saturating_sub(carried),
-                            manifest.num_layers,
-                        )
-                    }))
+            || self.popular_and_few_layers_short(manifest, counting)
+            || self.waits_for_a_runner(manifest)
+    }
+
+    /// The popular branch of [`Self::carrying_wanted`] (#572).
+    fn popular_and_few_layers_short(&self, manifest: &ModelManifest, counting: Counting) -> bool {
+        self.carried_for_its_popularity(&manifest.id)
+            && self
+                .carried_layers_counting(manifest, None, counting)
+                .is_some_and(|carried| {
+                    carry_short_by_few(
+                        manifest.num_layers.saturating_sub(carried),
+                        manifest.num_layers,
+                    )
+                })
     }
 
     /// The cheap half of [`Self::carrying_wanted`]'s popular branch: people
@@ -927,9 +937,13 @@ impl AutoShardManager {
             RoomTaken::FreeOnly
         };
         let holdings = self.holdings(manifest);
+        // Nobody was heard asking for it, somebody holds it whole and cannot run
+        // it: a computer that runs all of it, never a slow split nobody asked for.
+        let all_of_it = self.carried_only_for_a_runner(manifest);
         let mut ranked: Vec<NodeId> = self
             .machines_in_scope()
             .into_iter()
+            .filter(|node| !all_of_it || self.runs_all_of(node, manifest, curve))
             .filter(|node| {
                 let plan = self.parts_to_carry(manifest, node, curve, &holdings, shortfall);
                 let bytes: u64 = plan.iter().map(|(_, size)| size).sum();
@@ -1072,7 +1086,8 @@ impl AutoShardManager {
     pub(super) fn copy_carries_model(&self, shard_id: &ShardId, node: &NodeId) -> bool {
         if shard_id.index == MMPROJ_SHARD_INDEX
             || !(self.asked_for(&shard_id.model_id)
-                || self.carried_for_its_popularity(&shard_id.model_id))
+                || self.carried_for_its_popularity(&shard_id.model_id)
+                || self.model_waits_for_a_runner(&shard_id.model_id))
         {
             return false;
         }

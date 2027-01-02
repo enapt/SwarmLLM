@@ -2312,7 +2312,8 @@ impl AutoShardManager {
     /// a part already held by a near machine — whose chain may name this one —
     /// or, for a model whose weights alone outgrow every machine in scope's
     /// ceiling, by any machine in scope: its far chain may name this one
-    /// (#346). A node fetches a header only to route a model or to fetch a
+    /// (#346); or fetched whole to a computer that cannot run it
+    /// ([`Self::waits_for_a_runner`]), which this one might. A node fetches a header only to route a model or to fetch a
     /// part of it, so a machine holding none of the model never computed the
     /// plan naming it, never fetched, and was passed over. Only where
     /// HuggingFace can give it (`ensure_model_geometry`'s source).
@@ -2332,7 +2333,8 @@ impl AutoShardManager {
             if wanted.len() >= MOST_HEADERS_A_PASS {
                 break;
             }
-            if !self.may_plan_a_near_chain(&manifest.id)
+            let waits_for_a_runner = self.waits_for_a_runner(&manifest);
+            if !(waits_for_a_runner || self.may_plan_a_near_chain(&manifest.id))
                 || !self
                     .shared_state
                     .models
@@ -2361,7 +2363,8 @@ impl AutoShardManager {
             };
             let weights_mb = layer_parts().map(|s| s.size_bytes).sum::<u64>() / (1024 * 1024);
             let only_a_split_runs_it = largest_ceiling_mb.is_some_and(|c| weights_mb > c);
-            if held_by(&near) || (only_a_split_runs_it && held_by(&in_scope)) {
+            if waits_for_a_runner || held_by(&near) || (only_a_split_runs_it && held_by(&in_scope))
+            {
                 wanted.push(manifest.id.clone());
             }
         }

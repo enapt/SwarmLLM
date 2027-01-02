@@ -236,7 +236,10 @@ impl AutoShardManager {
             // Exception: if this node already hosts at least one shard, always
             // allow gap-filling regardless of trust level. Only new-model adoption
             // (zero local shards) requires explicit trust / user pinning.
-            {
+            // Second exception: this computer was chosen to run a small model
+            // somebody fetched to one that cannot (`coverage::runner`), into
+            // free room, one a day.
+            let let_in_as_its_runner = {
                 let trust = self.shared_state.models.model_trust.get(&manifest.id);
                 let trust_level = trust
                     .as_ref()
@@ -253,10 +256,10 @@ impl AutoShardManager {
                         .shard_holders(&sid)
                         .contains(local_node_id)
                 });
-                if *trust_level < crate::types::ModelTrustLevel::DemandVerified
-                    && !is_pinned
-                    && !already_hosting
-                {
+                let below_the_gate =
+                    *trust_level < crate::types::ModelTrustLevel::DemandVerified && !is_pinned;
+                let its_runner = below_the_gate && self.this_computer_is_its_runner(&manifest);
+                if below_the_gate && !already_hosting && !its_runner {
                     tracing::debug!(
                         model = %manifest.id,
                         trust = %trust_level,
@@ -264,7 +267,8 @@ impl AutoShardManager {
                     );
                     continue;
                 }
-            }
+                its_runner
+            };
 
             // -- Per-model cap: count local shards, skip if at cap --
             let local_shard_count = manifest
@@ -899,6 +903,10 @@ impl AutoShardManager {
                 // card run, then a part too few computers hold.
                 let asks_room = if fills_a_hole {
                     Some(RoomFor::Hole)
+                } else if carried_part
+                    && (let_in_as_its_runner || self.carried_only_for_a_runner(&manifest))
+                {
+                    None
                 } else if carried_part && super::coverage::carry_takes_promised() {
                     Some(RoomFor::Carried)
                 } else if carried_part || near_part || card_run_part {
@@ -1257,6 +1265,28 @@ impl AutoShardManager {
                                     "DIAG: fetching a part no computer holds of a model people \
                                      run outside the swarm, whose other parts other computers \
                                      hold (#491)"
+                                );
+                            }
+                            if self.gives_a_runner(candidate) {
+                                let now = chrono::Utc::now().timestamp();
+                                let taken = self
+                                    .runners_given
+                                    .lock()
+                                    .is_ok_and(|mut given| given.take(&candidate.model_id, now));
+                                if !taken {
+                                    tracing::debug!(
+                                        model = %candidate.model_id,
+                                        "Not fetching a model for the computer that cannot run it: \
+                                         this computer took one today"
+                                    );
+                                    continue;
+                                }
+                                tracing::info!(
+                                    model = %candidate.model_id,
+                                    shard = candidate.shard_index,
+                                    bytes = candidate.shard_size_bytes,
+                                    "DIAG: fetching a model that somebody fetched to a computer \
+                                     that cannot run it; this one can"
                                 );
                             }
                             if short_of_the_swarm > 0 {

@@ -6675,6 +6675,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- A model fetched whole to a computer that cannot run it never reached one that could (field report 2027-01-02) — BUILT 2027-01-02, not yet seen on the real swarm: one computer that runs all of it takes a copy, at most 8 GiB and one a day → `docs/invariants/memory.md` § "A model its holders cannot run is fetched by a machine that can"
 - A fine-tune whose name does not say what it was made from was written without a drafter — BUILT 2027-01-02: it takes its base's, by the shape it kept (1.06-1.95 times as fast on two fine-tunes of Qwen3.5 9B, one card) → `docs/invariants/inference.md` § "A fine-tune takes its base's drafter"
 - A computer refused a model that fitted the room it had told the swarm of two seconds before, its free memory having moved by 70 MB — FIXED 2027-01-02 (`RamBudget::kept_word_mb`) → `docs/invariants/scheduling.md` § "A peer advertises the memory it will HONOUR"
 - #839 — The swarm's largest card was offered as none, NVIDIA's library giving no reading — FIXED in v0.3.374, read 2027-01-02 14:03Z on that computer: `card_unread` 18 (its owner has to restart it; until then no temperature holds work back there), 10,206 MB offered, 16 of its 21 layers of Qwen4 35B-A3B on the card at 0.77 ms each → `docs/invariants/memory.md` "A card that works and that the library does not read"
