@@ -16010,6 +16010,26 @@ the weights' order spent more on that than on the product. The input is laid out
 (2.6 us for a row of 4,096), and the weights are never put back. Nanoseconds a block of 128 weights, one thread, AVX2 (a Ryzen 7 5800H, 4,096
 columns, before and after): one row 7.7 and 4.8, two 12.6 and 6.0, four 22 and 9.5. At 28 bytes a block that is 3.6 and 5.8 GB/s a thread.
 
+**On an ARM processor they are kept at two bits, four rows interleaved** (2027-01-02, `repack::KindPtq`, `BlockPtq1_0R4`; the store is § "A
+processor weight repacked four rows to a block"). Five values a byte are bound by taking them apart and not by the read: about 60
+instructions for 128 weights, counted in the code. At two bits a value is a mask, a shift and one `SDOT` for sixteen of them. A block of four rows
+is 136 bytes where four plain ones are 112 (the scales are kept as f32), so the weight grows by 21%, and whoever plans its memory asks
+`split::tensor_bytes_in_memory` (`repack::bytes_held`), not the file. Prior art: PrismML's llama.cpp pull request 449 does the same on
+Apple chips (its figures: 2.2 times at one row, 2.6 to 4.4 on prompts, an M5 Pro); table lookups (RegLUT, arXiv 2612.08817) pay
+only from four rows on, and a written word is one. On three of GitHub's Macs (an Apple M1 in a virtual machine, `~/swarmllm-gate/n0102d/tern/`, weights
+of 4,096 x 4,096, arms in turn in one process, the best of each, two runs a machine), times as fast as the file's own layout:
+
+| rows at once | one thread | three threads |
+|---|---|---|
+| 1 (a written word) | 3.0-3.8 | 2.7-4.0 |
+| 4 | 2.5-2.6 | 2.4-2.7 |
+| 16 | 3.0-3.1 | 2.9-3.5 |
+| 64 (a prompt) | 2.9-3.8 | 3.1-3.6 |
+
+These are the products alone. The sum of a block is exact and its scales are one multiply and one fused multiply-add, so the kernel gives
+the scalar arithmetic's bits at every number of rows (on those Macs, and under QEMU as `max` and `cortex-a76`). On only where the build may use `SDOT`
+(`Kind::PAYS_HERE`); x86 has no such kernel and keeps the file's layout. A/B `SWARMLLM_CPU_REPACK=no-ptq`.
+
 ## LFM2: three layers in four read the last words through a convolution (2027-01-02, FUTURE_WORK #390)
 
 **What it is.** Liquid AI's `lfm2` (LFM2, LFM2.5: 350M to 2.6B) and `lfm2moe` (24B-A2B): about one layer in four attends, with normed queries
