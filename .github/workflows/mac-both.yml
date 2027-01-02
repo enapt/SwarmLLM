@@ -1,0 +1,19 @@
+# A prompt read by an Apple chip's graphics and its processor at once (docs/plans/apple_gpu.md): is every product right in every weight layout,
+# and how long does a prompt take against one side at a time and against the processor alone? GitHub's Macs are virtual M1s of three cores:
+# a proof for the answers, a hint for the speed.
+name: Mac both sides at once
+on:
+  push:
+    branches: [bench/mac-both]
+permissions:
+  contents: read
+env:
+  # as macos.yml: `.cargo/config.toml` asks for the build machine's own processor, which ring refuses here
+  RUSTFLAGS: ""
+jobs:
+  right:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo test --locked --no-default-features --features dev --lib apple_graphics -- --nocapture --test-threads=1
