@@ -74,7 +74,7 @@ raw=sys.stdin.read()
 try:
     d=json.loads(raw); t=d["choices"][0]["message"].get("content") or ""
     r=d["choices"][0]["message"].get("reasoning_content") or ""
-    print(json.dumps({"model":m,"prompt":p[:24],"content":t,"reasoning":r,"tokens":d.get("usage",{}).get("completion_tokens")}))
+    print(json.dumps({"model":m,"prompt":p[:24],"content":t,"reasoning":r,"tokens":d.get("usage",{}).get("completion_tokens"),"prompt_tokens":d.get("usage",{}).get("prompt_tokens")}))
 except Exception as e:
     print(json.dumps({"model":m,"prompt":p[:24],"error":str(e),"raw":raw[:600]}))' "$M" "$P" >> "$OUT"
   done

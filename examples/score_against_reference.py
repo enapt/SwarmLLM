@@ -25,7 +25,8 @@ usage: score_against_reference.py [--lora adapter.gguf] [--system TEXT] [--n-ctx
                  2026-10-16 it gave TinyLlama, Phi-3.5, Phi-4-mini, GLM-4, Qwen3 and
                  Gemma 4 "You are a helpful assistant.", so score a reply from an
                  older build with `--system "You are a helpful assistant."`).
-                 Check: "prompt tokens" must equal the node's `usage.prompt_tokens`.
+                 "prompt tokens" must equal the node's `usage.prompt_tokens`: checked
+                 where a reply's line carries it ("prompt_tokens", `reply_ab.sh`).
   --n-ctx        llama.cpp's context size, default 8192 — the node's default
                  served window. NOT only a capacity: for a LongRoPE model (Phi-3.5,
                  Phi-4-mini — `phi3` arch) llama.cpp picks the SHORT rotary factors
@@ -43,7 +44,8 @@ and word splits: on TinyLlama it splits "Yellow" into " Ye"+"ll"+"ow" and puts a
 leading space marker on the first word, so those positions rank in the hundreds
 for ANY reply, correct or not (measured 2026-09-25). Judge a SentencePiece
 family by rank-2 near-ties only, or use a BPE model (Llama-3.x, Qwen) where the
-re-tokenization is exact.
+re-tokenization is exact. Its PROMPT is read as the model's own tokenizer reads
+it (`without_llama_cpps_own_space`).
   replies.jsonl  one JSON object per line with a "content" field (what
                  `split_rig.sh` writes); labels default to the line number. A
                  "reasoning" field (`reply_ab.sh`) is scored too, ahead of the
@@ -62,9 +64,21 @@ import json
 import re
 import sys
 
+import llama_cpp
 import numpy as np
 from jinja2 import Environment
 from llama_cpp import Llama
+
+
+def without_llama_cpps_own_space(tokens, is_marker, is_lone_space):
+    """A SentencePiece prompt's tokens as Mistral's own tokenizer, Hugging Face's
+    and the node's make them. llama.cpp puts a space of its own before every text
+    that follows a marker, so `[INST] Write` comes out as `[INST]`, `▁`, `▁Write`
+    for their `[INST]`, `▁Write`. Scored with that token in front, a near tie of
+    0.19 read as "rank 3, 1.31 behind" and was looked into as an error of the
+    card's (2027-01-02). The same difference: llama.cpp issue 23840."""
+    return [t for i, t in enumerate(tokens)
+            if not (i and is_lone_space(t) and is_marker(tokens[i - 1]))]
 
 
 def written_before_a_reply(asked, answered):
@@ -143,6 +157,13 @@ def main():
     if llm.metadata.get("general.architecture") == "phi3":
         rendered = re.sub(r"(<\|(?:system|user|assistant|end)\|>)\s+", r"\1", rendered)
     ptoks = llm.tokenize(rendered.encode(), add_bos=False, special=True)
+    if (llm.metadata.get("tokenizer.ggml.model") == "llama"
+            and llm.metadata.get("general.architecture") != "phi3"):
+        vocab = llm._model.vocab
+        ptoks = without_llama_cpps_own_space(
+            ptoks,
+            lambda t: llama_cpp.llama_vocab_is_control(vocab, t),
+            lambda t: llama_cpp.llama_vocab_get_text(vocab, t) == "▁".encode())
     print(f"prompt tokens: {len(ptoks)}")
 
     def text(s):
@@ -164,6 +185,9 @@ def main():
     thinks = "<think>" in llm.metadata["tokenizer.chat_template"]
 
     for label, row in zip(labels, rows):
+        if row.get("prompt_tokens") not in (None, len(ptoks)):
+            print(f"!!! {label}: the node read {row['prompt_tokens']} prompt tokens, "
+                  f"llama.cpp is given {len(ptoks)}: its ranks say nothing of the node's sums")
         reply = row.get("content") or ""
         reasoning = row.get("reasoning") or ""
         if thinks and reasoning:
