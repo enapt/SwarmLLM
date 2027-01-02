@@ -3,7 +3,7 @@
 //! error are read here; whether an answer is RIGHT is asked in `mod.rs`.
 
 use super::attention::{Asked, Attends};
-use super::{Fault, Multiplier, Shape};
+use super::{Fault, Multiplier, Shape, READ};
 use crate::inference::attn_rows;
 use candle_core::quantized::{GgmlDType, QTensor};
 use objc2::rc::{autoreleasepool, Retained};
@@ -72,6 +72,8 @@ pub(crate) struct Laid {
     pages: Buffer,
     from: usize,
     kernel: Kernel,
+    /// A row's weights in one of its blocks: a row's length is a multiple of it.
+    wide: usize,
 }
 // SAFETY: Metal's buffers and pipelines may be used from any thread (Apple,
 // "Metal Programming Guide": only encoders and command buffers may not); this one
@@ -82,8 +84,8 @@ unsafe impl Sync for Laid {}
 pub(crate) struct Metal {
     device: Device,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    q4k: Kernel,
-    q6k: Kernel,
+    /// The product's for each type of weight, [`READ`]'s.
+    products: Vec<(GgmlDType, Kernel)>,
     /// A prompt's attention, for each width of head there is a kernel for.
     attention: Vec<(usize, Kernel)>,
     /// The rows' buffer, then an answer's for each weight of a command, kept from
@@ -133,7 +135,7 @@ impl Metal {
                         ))
                     })
             };
-            let products = compiled(include_str!("product.metal"))?;
+            let library = compiled(include_str!("product.metal"))?;
             let attention = compiled(include_str!("attention.metal"))?;
             let kernel = |library: &ProtocolObject<dyn MTLLibrary>, name: &str| {
                 let function = library
@@ -154,10 +156,10 @@ impl Metal {
                 }
                 Ok(kernel)
             };
-            let (q4k, q6k) = (
-                kernel(&products, "product_q4k")?,
-                kernel(&products, "product_q6k")?,
-            );
+            let products = READ
+                .iter()
+                .map(|(dtype, name)| Ok((*dtype, kernel(&library, name)?)))
+                .collect::<Result<_, Fault>>()?;
             // A width this chip has no room for stays the processor's.
             let attention = HEADS
                 .iter()
@@ -166,8 +168,7 @@ impl Metal {
             Ok(Self {
                 device,
                 queue,
-                q4k,
-                q6k,
+                products,
                 attention,
                 kept: Vec::new(),
             })
@@ -195,19 +196,13 @@ impl Metal {
 impl Multiplier for Metal {
     type Weight = Laid;
 
-    fn reads(&self, dtype: GgmlDType) -> bool {
-        matches!(dtype, GgmlDType::Q4K | GgmlDType::Q6K)
-    }
-
     fn weight(&self, q: &QTensor) -> Result<Laid, Fault> {
         let four = q
             .four_rows()
             .ok_or_else(|| Fault::Refused("a weight in the file's layout".into()))?;
-        let kernel = match four.dtype {
-            GgmlDType::Q4K => &self.q4k,
-            GgmlDType::Q6K => &self.q6k,
-            other => return Err(Fault::Refused(format!("no kernel reads {other:?}"))),
-        };
+        let kernel = self.products.iter().find(|(read, _)| *read == four.dtype);
+        let (_, kernel) =
+            kernel.ok_or_else(|| Fault::Refused(format!("no kernel reads {:?}", four.dtype)))?;
         let at = four.bytes.as_ptr() as usize;
         let from = at % PAGE;
         let bytes = (from + four.bytes.len()).next_multiple_of(PAGE);
@@ -232,6 +227,7 @@ impl Multiplier for Metal {
             pages,
             from,
             kernel: kernel.clone(),
+            wide: four.dtype.block_size(),
         })
     }
 
@@ -240,11 +236,12 @@ impl Multiplier for Metal {
         asked: &[(&Laid, Shape)],
         lhs: &[f32],
         limit: Duration,
-    ) -> Result<Vec<&[f32]>, Fault> {
+        meanwhile: &mut dyn FnMut(),
+    ) -> Result<(Vec<&[f32]>, Duration), Fault> {
         self.keep(0, std::mem::size_of_val(lhs))?;
-        for (i, (_, shape)) in asked.iter().enumerate() {
+        for (i, (weight, shape)) in asked.iter().enumerate() {
             if lhs.len() != shape.rows * shape.inputs
-                || shape.inputs % 256 != 0
+                || shape.inputs % weight.wide != 0
                 || shape.outputs % 4 != 0
             {
                 return Err(Fault::Refused(format!(
@@ -257,16 +254,17 @@ impl Multiplier for Metal {
                 shape.rows * shape.outputs * std::mem::size_of::<f32>(),
             )?;
         }
-        // SAFETY: the buffer is at least that long and shared, and no command of
-        // ours runs: each was waited for, or was the last ever made.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                lhs.as_ptr(),
-                self.kept[0].contents().as_ptr().cast(),
-                lhs.len(),
-            );
-        }
-        autoreleasepool(|_| {
+        // SAFETY: the buffer is at least that long and shared, any bytes are floats, and
+        // no command of ours runs: each was waited for, or was the last ever made.
+        let to = unsafe {
+            std::slice::from_raw_parts_mut(self.kept[0].contents().as_ptr() as *mut f32, lhs.len())
+        };
+        // On every core: a feed-forward's way down brings 19 MB for 512 rows.
+        const A_PIECE: usize = 64 * 1024;
+        to.par_chunks_mut(A_PIECE)
+            .zip(lhs.par_chunks(A_PIECE))
+            .for_each(|(to, from)| to.copy_from_slice(from));
+        let took = autoreleasepool(|_| {
             let refused = |what: &str| Fault::Refused(what.to_string());
             let commands = self
                 .queue
@@ -316,9 +314,9 @@ impl Multiplier for Metal {
                 );
             }
             encoder.endEncoding();
-            to_its_end(&commands, limit)
+            to_its_end(&commands, limit, meanwhile)
         })?;
-        Ok(asked
+        let answers = asked
             .iter()
             .zip(&self.kept[1..])
             // SAFETY: the command ended, so nothing writes the buffer until the
@@ -330,7 +328,8 @@ impl Multiplier for Metal {
                     shape.rows * shape.outputs,
                 )
             })
-            .collect())
+            .collect();
+        Ok((answers, took))
     }
 }
 
@@ -343,16 +342,26 @@ pub(super) fn system_version() -> (u16, String) {
     )
 }
 
-/// Send `commands` and wait until they ended, or longer than `limit`.
+/// Send `commands`, do what is to be done `meanwhile`, and wait until they ended, or
+/// longer than `limit` after that. How long the chip took: to the end of the wait, or where they
+/// had ended before it, by the chip's own clock.
 fn to_its_end(
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
     limit: Duration,
-) -> Result<(), Fault> {
+    meanwhile: &mut dyn FnMut(),
+) -> Result<Duration, Fault> {
     let began = Instant::now();
     commands.commit();
+    meanwhile();
+    let ended_before = commands.status() == MTLCommandBufferStatus::Completed;
+    let waiting = Instant::now();
     loop {
         match commands.status() {
-            MTLCommandBufferStatus::Completed => return Ok(()),
+            MTLCommandBufferStatus::Completed if ended_before => {
+                let seconds = commands.GPUEndTime() - commands.GPUStartTime();
+                return Ok(Duration::try_from_secs_f64(seconds).unwrap_or_default());
+            }
+            MTLCommandBufferStatus::Completed => return Ok(began.elapsed()),
             MTLCommandBufferStatus::Error => {
                 let why = commands
                     .error()
@@ -361,8 +370,8 @@ fn to_its_end(
                     why.unwrap_or_else(|| "no reason given".into()),
                 ));
             }
-            _ if began.elapsed() > limit => return Err(Fault::TooLong(limit)),
-            _ if began.elapsed() < Duration::from_micros(100) => std::hint::spin_loop(),
+            _ if waiting.elapsed() > limit => return Err(Fault::TooLong(limit)),
+            _ if waiting.elapsed() < Duration::from_micros(100) => std::hint::spin_loop(),
             _ => std::thread::sleep(Duration::from_micros(20)),
         }
     }
@@ -484,7 +493,7 @@ impl Attends for Metal {
                 },
             );
             encoder.endEncoding();
-            to_its_end(&commands, limit)
+            to_its_end(&commands, limit, &mut || {})
         })?;
         // SAFETY: the command ended, so nothing writes the buffer until the next answer, which the borrow of `self`
         // keeps off; it is at least that long, and any bytes are floats.

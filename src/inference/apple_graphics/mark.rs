@@ -500,12 +500,21 @@ mod tests {
             (libc::SIGKILL, true),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
                 .args(["--exact", me, "--test-threads=1"])
                 .env(CHILD, dir.path())
-                .stdout(std::process::Stdio::null())
-                .spawn()
-                .unwrap();
+                .stdout(std::process::Stdio::null());
+            // A test run that a shell holds in the background ignores Ctrl-C, its children with
+            // it, and one that is ignored is left so (`forget_when_stopped`).
+            // SAFETY: `signal` may be called between `fork` and `exec`.
+            unsafe {
+                std::os::unix::process::CommandExt::pre_exec(&mut child, move || {
+                    libc::signal(signal, libc::SIG_DFL);
+                    Ok(())
+                })
+            };
+            let mut child = child.spawn().unwrap();
             let began = Instant::now();
             while !dir.path().join("inside").exists() {
                 assert!(began.elapsed() < Duration::from_secs(30), "no child");

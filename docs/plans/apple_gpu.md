@@ -103,7 +103,7 @@ Good for: does it compile, is it right, does a failure fall back. Not for: speed
 
 1. **Where:** a branch in `layers::QMatMul::forward` / `forward_shared_as`, ahead of the processor's product, for a
    prompt's rows. Not `prompt_card`: that copies the weight, un-interleaving it for each call.
-2. **The weight stays where it is, in the layout the processor's kernels read** (`BlockQ4KR4`, `BlockQ6KR4`), wrapped by
+2. **The weight stays where it is, in the layout the processor's kernels read** (every `repack::Kind`, `apple_graphics::READ`), wrapped by
    Metal without a copy (`newBufferWithBytesNoCopy`: whole pages, so the pages a weight lies in, bound where it starts in the
    first, as llama.cpp's `ggml_metal_buffer_map` does; no allocation of our own). Only ggml's dequantize function changes; its tile code stays (`kernels/mul_mm.metal`, simdgroup matrices).
    Holding a second plain copy would double a model's memory; giving up the repacked one slows every short check.
@@ -123,6 +123,21 @@ Good for: does it compile, is it right, does a failure fall back. Not for: speed
   the line in rows depends on the chip and the shape, and a model's layers ask for the same few again and again;
 - one miss: that product is done again on the processor and the graphics are off for the process, and a mark keeps them off
   for later ones (§ 6).
+
+**Every layout of four rows has a kernel (2027-01-02).** A file called Q4_K_M holds more than Q4_K: of a Qwen3.5 4B the weights
+of `attn_k` and `attn_output` are Q5_K, `ssm_out` of 12 layers Q8_0. One weight without a kernel keeps its whole group (q, k and
+v are one call) on the processor, and nothing says so but `processor_products`. Guard: `every_layout_of_four_rows_has_a_kernel`.
+
+**Both sides on one product (2027-01-02, `AtOnce`).** The graphics and the processor share the memory, not the arithmetic, and
+took turns: one waited while the other worked. Now the first rows of a product go to the graphics, in whole tiles, and the
+processor multiplies the rest as the command runs, each as many as it does in the same time. The share starts from the two
+timed alone and is then moved half way, each time, to what both did BESIDE each other, since each is slower then (FusionML,
+arXiv 2607.22785: 1.15-1.38 times as fast on five Apple chips, and the same trap). After three tries it stays where it takes
+at most 85 in 100 of the faster side's time (`AtOnce::AT_MOST`). The rows the processor did are its own and need no check; the graphics' are checked as ever, and
+where one fails the whole product is done again. A/B `SWARMLLM_APPLE_AT_ONCE=0`. *Measured 2027-01-02 on GitHub's Macs (virtual
+M1s, three cores)*: products 0 to 20 in 100 faster, whole prompts of 1,500 tokens no faster than one side at a time (Llama 3.2 3B 11.8-15.7 s
+against 11.5-15.6, Qwen3.5 4B 32-43 against 30-39), so there it stays off by that rule. A real chip has more cores beside its graphics:
+where the processor takes 1.7 times as long as they do, the sum of the two rates is 1.6 times the faster one. Not measured on one yet.
 
 ## 4. The order
 

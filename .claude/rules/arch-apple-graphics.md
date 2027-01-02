@@ -20,6 +20,17 @@ by `Asked::by_the_processor`, two rows of each head of a later one. The error is
 (`apart`): values that cancel are no fault. The kernel does not check a bound: `Asked::holds_together` does. The cache is copied in, never lent.
 **One `off` for products and attention**: they share buffers a command that did not end may still use.
 
+## A product's rows are shared by both sides, as measured while both work
+
+**`AtOnce`** says how many rows the graphics get of a product (`Turn::Both`), from what each side took beside the other; `here` does the
+rest meanwhile, so it must be callable for any run of rows. Tried only once both are timed alone, kept only where it takes at most
+85 in 100 of the faster side's time (`AT_MOST`). A/B `SWARMLLM_APPLE_AT_ONCE=0`. → `docs/plans/apple_gpu.md` § 3
+
+## Every layout of four rows has a kernel
+
+**`READ`** pairs a weight type with its kernel; a `repack::Kind` left out keeps its weight, and those that share its rows, on the
+processor without a word. Guard `every_layout_of_four_rows_has_a_kernel`.
+
 ## The weight stays where the processor's kernels read it
 
 `QTensor::four_rows` lends the interleaved blocks; `metal::Laid` binds the pages they lie in at an offset. Never a second copy

@@ -240,6 +240,8 @@ impl Attention {
             asked.rows,
             asked.multiplications(),
             [graphics_ms, processor_ms],
+            // Attention goes to one side whole.
+            0.0,
         );
         true
     }

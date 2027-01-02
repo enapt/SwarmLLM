@@ -19,12 +19,19 @@
 //! number of rows, so both are timed on the prompt itself ([`Times`]): a model's
 //! layers ask for the same few shapes again and again.
 //!
+//! **Both at once** ([`AtOnce`]): the two share the memory and not the arithmetic, so
+//! the first rows of a product go to the graphics while the processor multiplies the
+//! rest, each as many as it does in the same time. They took turns
+//! before (2027-01-02), one waiting for the other.
+//!
 //! This file is the part that is plain arithmetic and decisions, tested on every
 //! system with graphics that are made to fail ([`tests`]); `metal.rs` is the chip.
 //!
 //! Prior art: Freivalds (1977) for the check, and Slalom (Tramèr and Boneh, ICLR
 //! 2019), where a trusted processor so checks the matrix products a graphics card
-//! did for it; llama.cpp's `ggml-metal` for the tile product and for a buffer
+//! did for it; FusionML (arXiv 2607.22785) for the rows shared by both sides of an
+//! Apple chip, 1.15-1.38 times as fast on five of them, and for its trap: how many
+//! each side takes is measured while both work, since each is slower then; llama.cpp's `ggml-metal` for the tile product and for a buffer
 //! laid over memory that starts in the middle of a page.
 
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
@@ -32,6 +39,7 @@ use candle_core::{Device, Result as CandleResult, Storage, Tensor};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -50,6 +58,11 @@ pub(crate) const ASKED: &str = "SWARMLLM_APPLE_GRAPHICS";
 
 /// The fewest rows ever sent there: below a tile of them no chip gains.
 const FEWEST_ROWS: usize = 32;
+
+/// The rows of a tile there (`product.metal`), and the fewest left to the processor
+/// beside it: what its widest kernels take at a time.
+const TILE_ROWS: usize = 32;
+const FEWEST_BESIDE: usize = 8;
 
 /// What these files are, for what is remembered of them ([`mark::Build`]): a
 /// release that changes none of them would only do the same again.
@@ -111,6 +124,20 @@ impl Fault {
     }
 }
 
+/// The weights `product.metal` reads, and its kernel for each: every layout of four rows
+/// there is (`repack::Kind`). A file called Q4_K_M holds four of them, and one weight of a
+/// kind not read kept those that share its rows with the processor too: 673 of a Qwen3.5
+/// 4B's 1,472 products (2027-01-02).
+const READ: [(GgmlDType, &str); 7] = [
+    (GgmlDType::Q4K, "product_q4k"),
+    (GgmlDType::Q6K, "product_q6k"),
+    (GgmlDType::Q5K, "product_q5k"),
+    (GgmlDType::Q3K, "product_q3k"),
+    (GgmlDType::Q2K, "product_q2k"),
+    (GgmlDType::Q8_0, "product_q80"),
+    (GgmlDType::Ptq1_0, "product_ptq"),
+];
+
 /// One weight's product: `rows` of `inputs` numbers become `rows` of `outputs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Shape {
@@ -126,18 +153,23 @@ pub(crate) trait Multiplier: Send {
     type Weight: Send + Sync + 'static;
 
     /// Can it read this type of weight?
-    fn reads(&self, dtype: GgmlDType) -> bool;
+    fn reads(&self, dtype: GgmlDType) -> bool {
+        READ.iter().any(|(read, _)| *read == dtype)
+    }
 
     fn weight(&self, q: &QTensor) -> Result<Self::Weight, Fault>;
 
     /// `lhs` times each weight, row by row; the answers are the chip's own
-    /// memory until its next product. After an error it is not asked again.
+    /// memory until its next product, and the time is what the chip took
+    /// (nothing where it does not say). `meanwhile` is called once it is at work.
+    /// After an error it is not asked again.
     fn multiply(
         &mut self,
         asked: &[(&Self::Weight, Shape)],
         lhs: &[f32],
         limit: Duration,
-    ) -> Result<Vec<&[f32]>, Fault>;
+        meanwhile: &mut dyn FnMut(),
+    ) -> Result<(Vec<&[f32]>, Duration), Fault>;
 }
 
 /// What a weight's products are checked by: a number an output, and the weight's
@@ -234,8 +266,15 @@ impl Seen {
         self.longest_ms.fetch_max(ms, Ordering::Relaxed);
     }
 
-    /// Both sides are known at a kind of `rows` and `products` multiplications.
-    fn timed(&self, rows: usize, products: usize, [graphics_ms, processor_ms]: [f64; 2]) {
+    /// Both sides are known at a kind of `rows` and `products` multiplications, or what
+    /// they take at once (0: not known).
+    fn timed(
+        &self,
+        rows: usize,
+        products: usize,
+        [graphics_ms, processor_ms]: [f64; 2],
+        at_once_ms: f64,
+    ) {
         let millions = u32::try_from(products / 1_000_000).unwrap_or(u32::MAX);
         let mut largest = lock(&self.largest);
         if largest.is_none_or(|l| l.millions <= millions) {
@@ -244,6 +283,7 @@ impl Seen {
                 millions,
                 graphics_us: (graphics_ms * 1e3) as u32,
                 processor_us: (processor_ms * 1e3) as u32,
+                at_once_us: (at_once_ms * 1e3) as u32,
                 ..Default::default()
             });
         }
@@ -271,7 +311,7 @@ struct Reading {
     in_this_forward: AtomicBool,
     /// Products of the reply's own model are of a kind the chip reads.
     it_reads_them: AtomicBool,
-    did: Mutex<[Did; 2]>,
+    did: Mutex<[Did; 3]>,
     /// Tokens read, and the most in one forward.
     read: Mutex<[u32; 2]>,
     last: Mutex<Option<SidesShared>>,
@@ -315,7 +355,7 @@ impl Reading {
         {
             return false;
         }
-        let [graphics, processor] = std::mem::take(&mut *lock(&self.did));
+        let [graphics, processor, at_once] = std::mem::take(&mut *lock(&self.did));
         let [tokens, piece] = std::mem::take(&mut *lock(&self.read));
         let ms = |d: Did| u32::try_from(d.took.as_millis()).unwrap_or(u32::MAX);
         tracing::info!(
@@ -327,6 +367,8 @@ impl Reading {
             processor_products = processor.products,
             processor_attentions = processor.attentions,
             processor_ms = ms(processor),
+            at_once_products = at_once.products,
+            at_once_ms = ms(at_once),
             "A prompt was read: what this Mac's graphics did of it, and its processor"
         );
         *lock(&self.last) = Some(SidesShared {
@@ -334,6 +376,8 @@ impl Reading {
             processor_calls: processor.products + processor.attentions,
             graphics_ms: ms(graphics),
             processor_ms: ms(processor),
+            at_once_calls: at_once.products,
+            at_once_ms: ms(at_once),
             tokens,
             piece,
         });
@@ -361,6 +405,8 @@ struct Times {
 
 const GRAPHICS: usize = 0;
 const PROCESSOR: usize = 1;
+/// Where [`Reading::did`] counts what both did at once.
+const BOTH: usize = 2;
 
 impl Times {
     /// Enough to pass over a first product that met cold caches.
@@ -428,9 +474,124 @@ impl Default for Times {
     }
 }
 
+/// How long products of one kind took with their rows shared by both sides, working at the
+/// same time, and how they are shared.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct AtOnce {
+    tried: u32,
+    /// Least nanoseconds a row.
+    least: f64,
+    /// The share of the rows that goes to the graphics. From each side's own time at
+    /// first, then from what each took beside the other.
+    share: Option<f64>,
+    late: u32,
+}
+
+impl AtOnce {
+    /// Sharing takes at most this much of the faster side's time alone, or it is not
+    /// kept: on GitHub's virtual M1s of three cores it won 0 to 20 in 100 of a product
+    /// and nothing of a prompt (2027-01-02), and while it runs the Mac has no side free.
+    const AT_MOST: f64 = 0.85;
+
+    /// The rows the graphics get, where sharing them is to be tried, or known to be worth
+    /// it: whole tiles. `None` too where one side's part would be too small.
+    fn rows_there(&self, alone: &Times, rows: usize) -> Option<usize> {
+        alone.known?;
+        let [graphics, processor] = alone.least;
+        if self.tried >= Times::TRIES && self.least > Self::AT_MOST * graphics.min(processor) {
+            return None;
+        }
+        // A side's speed is one over its time.
+        let share = self.share.unwrap_or(processor / (graphics + processor));
+        let there = (share * rows as f64 / TILE_ROWS as f64).round() as usize * TILE_ROWS;
+        (there >= TILE_ROWS && there + FEWEST_BESIDE <= rows).then_some(there)
+    }
+
+    /// `rows` were shared, `there` of them the graphics', in `took`; each side had its
+    /// part done after `sides`. `true` as the last try is in.
+    fn note(
+        &mut self,
+        alone: &Times,
+        took: Duration,
+        rows: usize,
+        there: usize,
+        sides: [Duration; 2],
+    ) -> bool {
+        let a_row = took.as_nanos() as f64 / rows as f64;
+        let late = self.tried >= Times::TRIES && a_row > 2.0 * alone.least[0].min(alone.least[1]);
+        self.late = if late { self.late + 1 } else { 0 };
+        let [graphics, processor] = sides.map(|d| d.as_secs_f64());
+        if graphics > 0.0 && processor > 0.0 {
+            let (a, b) = (there as f64 / graphics, (rows - there) as f64 / processor);
+            let (found, had) = (a / (a + b), there as f64 / rows as f64);
+            self.share = Some((found + had) / 2.0);
+        }
+        self.tried += 1;
+        self.least = self.least.min(a_row);
+        self.tried == Times::TRIES
+    }
+}
+
+impl Default for AtOnce {
+    fn default() -> Self {
+        Self {
+            tried: 0,
+            least: f64::MAX,
+            share: None,
+            late: 0,
+        }
+    }
+}
+
+/// Who does a product: one side, or the graphics that many of its rows and the processor the rest.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Turn {
+    Graphics,
+    Processor,
+    Both(usize),
+}
+
+/// What is known of one kind of product.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+struct Kind {
+    alone: Times,
+    at_once: AtOnce,
+}
+
+impl Kind {
+    fn turn(&mut self, rows: usize, at_once: bool, now: Instant) -> Turn {
+        self.alone.forget_what_is_old(now);
+        if self.alone.known.is_none() {
+            self.at_once = AtOnce::default();
+        }
+        match self.at_once.rows_there(&self.alone, rows) {
+            Some(there) if at_once => Turn::Both(there),
+            _ if self.alone.graphics_next() => Turn::Graphics,
+            _ => Turn::Processor,
+        }
+    }
+
+    /// Both did it. `true` where that is known now.
+    fn both(&mut self, took: Duration, rows: usize, there: usize, sides: [Duration; 2]) -> bool {
+        let known = self.at_once.note(&self.alone, took, rows, there, sides);
+        if self.at_once.late >= Times::TRIES {
+            *self = Self::default();
+        }
+        known
+    }
+}
+
 /// Products that cost alike: the rows to within a factor of two, and each
 /// weight's shape and type.
 type AKind = (u32, Vec<(usize, usize, GgmlDType)>);
+
+/// What came of a product there.
+struct Done {
+    out: Vec<Tensor>,
+    took: Duration,
+    /// How long each side was at its part, where both had one.
+    sides: [Duration; 2],
+}
 
 pub(crate) struct Graphics<M: Multiplier> {
     chip: Mutex<M>,
@@ -438,7 +599,9 @@ pub(crate) struct Graphics<M: Multiplier> {
     off: AtomicBool,
     /// What a later worker is told, where one is kept.
     mark: Option<mark::Mark>,
-    times: Mutex<HashMap<AKind, Times>>,
+    times: Mutex<HashMap<AKind, Kind>>,
+    /// May both sides work on a product at once?
+    at_once: bool,
     seen: Seen,
     attention: attention::Attention,
     reading: Reading,
@@ -453,6 +616,8 @@ impl<M: Multiplier> Graphics<M> {
             off: AtomicBool::new(false),
             mark,
             times: Mutex::default(),
+            // `SWARMLLM_APPLE_AT_ONCE=0` leaves each product to one side, for A/B inside one binary.
+            at_once: std::env::var("SWARMLLM_APPLE_AT_ONCE").as_deref() != Ok("0"),
             seen: Seen::default(),
             attention: attention::Attention::default(),
             reading: Reading::default(),
@@ -516,25 +681,25 @@ impl<M: Multiplier> Graphics<M> {
         }
     }
 
-    /// `ws`' products with `xs`, on whichever side is faster; `here` does them
-    /// on the processor.
+    /// `ws`' products with `xs`, on whichever side is faster or on both at once;
+    /// `here` does the rows it is given on the processor.
     pub(crate) fn products(
         &self,
         xs: &Tensor,
         ws: &[&QMatMul],
-        here: impl FnOnce() -> CandleResult<Vec<Tensor>>,
+        here: impl Fn(&Tensor) -> CandleResult<Vec<Tensor>>,
     ) -> CandleResult<Vec<Tensor>> {
         if self.off.load(Ordering::Relaxed) {
-            return here();
+            return here(xs);
         }
         let Some((weights, kind, rows)) = self.asked(xs, ws) else {
             let inputs = xs.dims().last().copied().unwrap_or(1).max(1);
             if xs.elem_count() / inputs < FEWEST_ROWS {
-                return here();
+                return here(xs);
             }
             // A prompt's, and of a kind the chip does not read.
             let began = Instant::now();
-            let out = here()?;
+            let out = here(xs)?;
             self.reading.did(PROCESSOR, 1, 0, began.elapsed());
             return Ok(out);
         };
@@ -544,34 +709,55 @@ impl<M: Multiplier> Graphics<M> {
         let turn = {
             let mut times = lock(&self.times);
             let t = times.entry(kind.clone()).or_default();
-            t.forget_what_is_old(Instant::now());
-            t.graphics_next()
+            t.turn(rows, self.at_once, Instant::now())
         };
-        let note = |side, took| {
+        // Who did it, in how long, and where both did each side's own part of that.
+        let note = |turn, took, sides| {
+            let side = match turn {
+                Turn::Graphics => GRAPHICS,
+                Turn::Processor => PROCESSOR,
+                Turn::Both(_) => BOTH,
+            };
             self.reading.did(side, 1, 0, took);
-            let known = lock(&self.times)
-                .get_mut(&kind)
-                .and_then(|t| t.note(side, took, rows).then(|| t.of(rows)));
-            if let Some([graphics_ms, processor_ms]) = known {
-                tracing::info!(rows, weights = ?kind.1, graphics_ms, processor_ms,
+            let known = lock(&self.times).get_mut(&kind).and_then(|t| {
+                let known = match turn {
+                    Turn::Both(there) => t.both(took, rows, there, sides),
+                    _ => t.alone.note(side, took, rows),
+                };
+                let at_once = (t.at_once.tried > 0).then_some(t.at_once.least * rows as f64 / 1e6);
+                known.then(|| {
+                    (
+                        t.alone.of(rows),
+                        at_once.unwrap_or_default(),
+                        t.at_once.share,
+                    )
+                })
+            });
+            if let Some(([graphics_ms, processor_ms], at_once_ms, share)) = known {
+                tracing::info!(rows, weights = ?kind.1, graphics_ms, processor_ms, at_once_ms, graphics_share = ?share,
                     "A prompt's product, timed on this Mac's graphics and its processor");
                 let products = kind.1.iter().map(|(outputs, inputs, _)| outputs * inputs);
                 self.seen.timed(
                     rows,
                     products.sum::<usize>() * rows,
                     [graphics_ms, processor_ms],
+                    at_once_ms,
                 );
                 self.tell();
             }
         };
-        if !turn {
-            let began = Instant::now();
-            let out = here()?;
-            note(PROCESSOR, began.elapsed());
-            return Ok(out);
-        }
+        let rows_there = match turn {
+            Turn::Processor => {
+                let began = Instant::now();
+                let out = here(xs)?;
+                note(turn, began.elapsed(), [Duration::ZERO; 2]);
+                return Ok(out);
+            }
+            Turn::Graphics => rows,
+            Turn::Both(there) => there,
+        };
         let inside = self.mark.as_ref().map(mark::Mark::inside);
-        let there = self.there(xs, &weights, rows);
+        let there = self.there(xs, &weights, rows, rows_there, &here);
         if let Some(inside) = inside {
             inside.over(match &there {
                 Err(Asked::Graphics(fault)) => Some(fault),
@@ -579,15 +765,15 @@ impl<M: Multiplier> Graphics<M> {
             });
         }
         match there {
-            Ok((out, took)) => {
-                note(GRAPHICS, took);
-                Ok(out)
+            Ok(done) => {
+                note(turn, done.took, done.sides);
+                Ok(done.out)
             }
             Err(Asked::Tensor(e)) => Err(e),
-            Err(Asked::NoNumber) => here(),
+            Err(Asked::NoNumber) => here(xs),
             Err(Asked::Graphics(fault)) => {
                 self.no_more(&fault);
-                here()
+                here(xs)
             }
         }
     }
@@ -660,12 +846,15 @@ impl<M: Multiplier> Graphics<M> {
         Some((weights, (rows.ilog2(), shapes), rows))
     }
 
+    /// The first `rows_there` of the `rows` on the chip, the rest by `here` while it works.
     fn there(
         &self,
         xs: &Tensor,
         ws: &[&QTensor],
         rows: usize,
-    ) -> Result<(Vec<Tensor>, Duration), Asked> {
+        rows_there: usize,
+        here: &dyn Fn(&Tensor) -> CandleResult<Vec<Tensor>>,
+    ) -> Result<Done, Asked> {
         let mut chip = lock(&self.chip);
         let known = ws
             .iter()
@@ -678,6 +867,11 @@ impl<M: Multiplier> Graphics<M> {
         let from = layout.start_offset();
         let lhs = &cpu.as_slice::<f32>()?[from..from + xs.elem_count()];
         let inputs = lhs.len() / rows;
+        let lhs = &lhs[..rows_there * inputs];
+        let rest = match rows - rows_there {
+            0 => None,
+            n => Some(xs.reshape((rows, inputs))?.narrow(0, rows_there, n)?),
+        };
         let asked: Vec<(&M::Weight, Shape)> = known
             .iter()
             .map(|k| {
@@ -687,18 +881,47 @@ impl<M: Multiplier> Graphics<M> {
                     Shape {
                         outputs,
                         inputs,
-                        rows,
+                        rows: rows_there,
                     },
                 )
             })
             .collect();
         // Timed from here: a weight is made known once.
         let began = Instant::now();
-        let answers = chip.multiply(&asked, lhs, limit(&asked))?;
-        self.seen.command(began.elapsed());
+        let (mut beside, mut beside_took) = (Ok(Ok(Vec::new())), Duration::ZERO);
+        let mut meanwhile = || {
+            if let Some(rest) = &rest {
+                let began = Instant::now();
+                // A panic goes on once the chip is done: it reads and writes memory of ours until then
+                // (`std::thread::scope` waits so too).
+                beside = catch_unwind(AssertUnwindSafe(|| here(rest)));
+                beside_took = began.elapsed();
+            }
+        };
+        let (answers, chip_took) = chip.multiply(&asked, lhs, limit(&asked), &mut meanwhile)?;
+        let beside = beside.unwrap_or_else(|panic| resume_unwind(panic));
+        // The chip's own time, where it had to wait for the processor.
+        let chips = if rest.is_some() && !chip_took.is_zero() {
+            chip_took
+        } else {
+            began.elapsed()
+        };
+        self.seen.command(chips);
+        let beside: Vec<Tensor> = beside?;
         let mut out = Vec::with_capacity(ws.len());
-        for ((_, shape), (known, answer)) in asked.iter().zip(known.iter().zip(answers)) {
-            let row = checked_copy(&known.checked, *shape, lhs, answer, &self.seen);
+        for (i, ((_, shape), (known, answer))) in
+            asked.iter().zip(known.iter().zip(answers)).enumerate()
+        {
+            let rest = beside.get(i).map(Tensor::storage_and_layout);
+            let rest: &[f32] = match &rest {
+                None => &[],
+                Some((storage, layout)) => match &**storage {
+                    Storage::Cpu(s) => &s.as_slice::<f32>()?[layout.start_offset()..]
+                        [..layout.shape().elem_count()],
+                    _ => return Err(Fault::Refused("rows that left the processor".into()).into()),
+                },
+            };
+            let row = checked_copy(&known.checked, *shape, lhs, answer, rest, &self.seen);
             let row = match row {
                 Err(Fault::Wrong { row, .. })
                     if lhs[row * inputs..][..inputs].iter().any(|x| !x.is_finite()) =>
@@ -713,7 +936,11 @@ impl<M: Multiplier> Graphics<M> {
             }
             out.push(Tensor::from_vec(row, dims, &Device::Cpu)?);
         }
-        Ok((out, began.elapsed()))
+        Ok(Done {
+            out,
+            took: began.elapsed(),
+            sides: [chip_took, beside_took],
+        })
     }
 }
 
@@ -801,12 +1028,14 @@ fn limit<W>(asked: &[(&W, Shape)]) -> Duration {
     Duration::from_secs(5) + Duration::from_nanos(products as u64 / 10)
 }
 
-/// `answer` copied out of the chip's memory, every row of it checked.
+/// `answer` copied out of the chip's memory, every row of it checked, and after it `rest`,
+/// the rows the processor did.
 fn checked_copy(
     checked: &Checked,
     shape: Shape,
     lhs: &[f32],
     answer: &[f32],
+    rest: &[f32],
     seen: &Seen,
 ) -> Result<Vec<f32>, Fault> {
     let Shape {
@@ -820,8 +1049,18 @@ fn checked_copy(
             answer.len()
         )));
     }
-    let mut out: Vec<f32> = Vec::with_capacity(answer.len());
-    let wrong = out.spare_capacity_mut()[..answer.len()]
+    let all = answer.len() + rest.len();
+    let mut out: Vec<f32> = Vec::with_capacity(all);
+    let (there, beside) = out.spare_capacity_mut()[..all].split_at_mut(answer.len());
+    beside
+        .par_chunks_mut(outputs)
+        .zip(rest.par_chunks(outputs))
+        .for_each(|(out, y)| {
+            for (out, y) in out.iter_mut().zip(y) {
+                out.write(*y);
+            }
+        });
+    let wrong = there
         .par_chunks_mut(outputs)
         .zip(answer.par_chunks(outputs))
         .zip(lhs.par_chunks(inputs))
@@ -835,8 +1074,8 @@ fn checked_copy(
     }
     // SAFETY: `takes` writes every element of the row it is given, whatever it
     // answers, and none was passed over: `position_any` stops early only at a
-    // wrong row, which left above.
-    unsafe { out.set_len(answer.len()) };
+    // wrong row, which left above. What is after them was copied from as many.
+    unsafe { out.set_len(all) };
     Ok(out)
 }
 
@@ -955,17 +1194,17 @@ pub(crate) fn told(data_dir: &std::path::Path) -> Option<AppleGraphics> {
     mark::told(&marks_in(data_dir))
 }
 
-/// `ws`' products with `xs`: on a Mac's graphics where they are open and faster
-/// at it, else as `here` does them.
+/// `ws`' products with `xs`: on a Mac's graphics, alone or beside the processor, where they
+/// are open and that is faster, else as `here` does them.
 #[cfg(target_os = "macos")]
 pub(crate) fn products(
     xs: &Tensor,
     ws: &[&QMatMul],
-    here: impl FnOnce() -> CandleResult<Vec<Tensor>>,
+    here: impl Fn(&Tensor) -> CandleResult<Vec<Tensor>>,
 ) -> CandleResult<Vec<Tensor>> {
     match OURS.get() {
         Some(Some(graphics)) => graphics.products(xs, ws, here),
-        _ => here(),
+        _ => here(xs),
     }
 }
 

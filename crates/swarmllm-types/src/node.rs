@@ -995,6 +995,9 @@ pub struct SidesShared {
     pub processor_calls: u32,
     pub graphics_ms: u32,
     pub processor_ms: u32,
+    /// Done by both at once, each a part of the rows.
+    pub at_once_calls: u32,
+    pub at_once_ms: u32,
     pub tokens: u32,
     pub piece: u32,
 }
@@ -1009,6 +1012,8 @@ pub struct SidesTimed {
     pub millions: u32,
     pub graphics_us: u32,
     pub processor_us: u32,
+    /// The rows shared by both, working at once (0: not tried).
+    pub at_once_us: u32,
     /// The longest a command of any kind kept the graphics.
     pub longest_ms: u32,
     /// The largest error of an answer that was taken, in percent of the one that

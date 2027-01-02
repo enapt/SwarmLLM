@@ -4152,16 +4152,12 @@ impl<K: Kind> QuantizedType for Repacked<K> {
     }
 
     fn four_rows(&self) -> Option<FourRows<'_>> {
-        // Its readers take the block for its four plain ones' bytes.
-        if std::mem::size_of::<K::Block>() != 4 * std::mem::size_of::<K::Plain>() {
-            return None;
-        }
         Some(FourRows {
             dtype: K::DTYPE,
             rows: self.rows,
             blocks_a_row: self.kb,
-            // SAFETY: an interleaved block is its four plain ones' bytes, no padding between
-            // (the sizes are equal), so every byte is initialised.
+            // SAFETY: an interleaved block is its fields' bytes, no padding between (each
+            // `Block*R4`'s size is asserted beside it), so every byte is initialised.
             bytes: unsafe { std::slice::from_raw_parts(self.as_ptr(), self.storage_size_in_bytes()) },
             beside: &self.beside,
         })

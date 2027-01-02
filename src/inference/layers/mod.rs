@@ -25,11 +25,11 @@ use crate::model::lora::LoraAdapter;
 /// `ws`' products with one activation, where the weights are — on a Mac that was
 /// asked to, a prompt's rows on its graphics (`inference::apple_graphics`).
 fn multiplied(xs: &Tensor, ws: &[&candle_core::quantized::QMatMul]) -> CandleResult<Vec<Tensor>> {
-    let here = || candle_core::quantized::QMatMul::forward_shared(xs, ws);
+    let here = |xs: &Tensor| candle_core::quantized::QMatMul::forward_shared(xs, ws);
     #[cfg(target_os = "macos")]
     return crate::inference::apple_graphics::products(xs, ws, here);
     #[cfg(not(target_os = "macos"))]
-    here()
+    here(xs)
 }
 
 /// [`multiplied`] for one weight.
