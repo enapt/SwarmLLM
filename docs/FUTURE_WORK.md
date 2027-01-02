@@ -40,14 +40,15 @@ residual).
 
 ## ▶ PRIORITIES — read this first
 
-**Ranked 2026-12-25, read again at the v0.3.372 cut (2027-01-01).** ONE list, rewritten in place when the order changes; the text it replaces goes
+**Ranked 2026-12-25, read again at the v0.3.373 cut (2027-01-02).** ONE list, rewritten in place when the order changes; the text it replaces goes
 to the archive's § "PRIORITIES as they stood". The order follows the user's standing directions: fast splits of the
 models between (~14B, 27-35B, 70B) at 20-30 tok/s are THE aim, cards first, the load spread thin, new users first,
 and a model-independent speed lever every night that reaches processors and the Mac.
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.372, first**: what the reported virtual machine's host gives back now (#793: `host_asked`, tens of seconds); `expert_banks` of a split's part (#366 (5)).
+- **Owed from v0.3.373, first**: #836 (does Australia take Qwen4 35B-A3B, then the 27B?), the M4's long prompts in pieces of 512 (#1).
+- **Owed from v0.3.372**: what the reported virtual machine's host gives back now (#793: `host_asked`, tens of seconds); `expert_banks` of a split's part (#366 (5)).
 - **Owed from v0.3.370**: on somebody else's computer, a mixture beside a card (#366 (5): `a bank's step timed both ways`), a long question beside one (#829) and a chat's next turn (#830).
 - **Owed from v0.3.369**: #827 on a Windows computer short of memory; a mixture
   beside a card on Linux (#663's log line, #824's `registered_mb`).

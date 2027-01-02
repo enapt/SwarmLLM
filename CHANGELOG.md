@@ -1,5 +1,59 @@
 # Changelog
 
+## [0.3.373-alpha] — 2027-01-02
+
+**A 27B model runs whole on an 8 GB graphics card, at about 60 tokens a second.**
+- PrismML's Ternary Bonsai models now run. They store every weight as -1, 0 or 1, so 27 billion weights fit in 6 GB. By their makers' own tests they come within 2 points of 84 of the full-size model. SwarmLLM takes the smallest of the three files on offer, because all three hold the same weights.
+- On our test laptop (RTX 3070, 8 GB) the 27B writes 49 to 68 tokens a second, and up to 167 where the answer repeats parts of the question. The 9B writes 194 to 252. They also run on a processor.
+- Earlier releases answered with nonsense words where a model stored its weights this way. A question for one now goes only to computers that understand it.
+
+**Qwen3.5 9B writes about twice as fast on an 8 GB graphics card.**
+- It writes 85 to 173 tokens a second on text instead of 45 to 71, and 180 to 210 instead of 53 to 56 on code. Its helper, a small model that guesses the next words, was too large to fit beside it. There is now a smaller one, and it takes half as much memory while it runs. Computers that have the old one fetch the new one by themselves (770 MB).
+
+**Inkling 2 Mini writes up to twice as fast.**
+- It now has its makers' helper too (300 MB). On our test laptop, where the model fills the graphics card and most of the ordinary memory, it writes 20 to 31 tokens a second instead of 14 to 19.
+
+**Every model with such a helper writes faster on a graphics card.**
+- Where the helper is torn between two words, both are now guessed, with what would follow each, and the model checks all of them in one pass. On our test laptop Qwen3.5 4B writes 175 to 219 tokens a second instead of 160 to 177 at a usual temperature (0.7), and PrismML's 9B 172 to 256 instead of 145 to 198.
+- The helper itself takes half the time it did, about 9 thousandths of a second for fifteen words.
+- The helper of Qwen3.5 4B is a download of 381 MB instead of 685 MB, takes 380 MB less of the graphics card, and is as quick. A computer that has the larger one keeps using it.
+- It also helps where replies are random (a temperature above 0), which used to keep fewer guesses.
+
+**A model shared between computers gets more out of every trip.**
+- Where the last computer of a shared model has such a helper, a trip across the line now brings back about a fifth more words: 2.5 instead of 2.1 on a story, 5.2 instead of 4.1 on code (Qwen3.5 4B, measured on one machine).
+- Qwen3.8 27B now has its helper there as well (1.1 GB, fetched by itself where the disk has the room). Between two copies of the program 140 milliseconds apart, a trip brought back 3.1 to 3.6 words instead of 1.3 to 1.7. An answer of 80 tokens took 14 to 18 seconds instead of 22 to 27, with the first part of the model on an ordinary processor.
+
+**More models run.**
+- Liquid AI's LFM2 and LFM2.5, from 1.2B to the 24B, with their tool calls. On our test laptop (8 GB graphics card) LFM2.5 24B writes 41 to 50 tokens a second and the 1.2B about 300.
+- The low-bit Qwen4 builds from ISTA-DASLab (GSQ), which were refused as incomplete. Where the makers recommend one of their files, that is the one fetched.
+
+**A 9B model on an 8 GB graphics card writes 1.4 times as fast.**
+- Ornith 1.5 9B writes 103 to 107 tokens a second on our test laptop instead of 76. Its helper, a small model that guesses the next words, was 100 MB too large to fit beside it. Large models now keep their word table in the computer's ordinary memory, which frees up to 500 MB of the card, and the helper fits.
+- A model without a helper is as fast as before, and has more room on the card for a long conversation.
+
+**Switching to another model is quick at once.**
+- Asked right after the first model's reply, a second one was left mostly to the processor until your next question. Now the first gives up the graphics card straight away. Two models of 7 and 8 billion weights asked in turn on an 8 GB card gave six answers in 22 to 23 seconds instead of 45 to 47. Going back to the first one costs loading it again, 1.7 seconds to its first word.
+
+**Long questions are answered sooner where the helper runs on the processor.**
+- The helper read up to 2,048 tokens of the question before its first guess, which took 2 to 5 seconds on a processor. It now starts from the newest 64. On questions of 1,200 to 1,800 tokens, Qwen3.8 27B in its smallest file (IQ2_XXS) on an 8 GB card writes 10 to 15 tokens a second instead of 8 to 10, and 21 to 29 instead of 15 to 16 where the answer quotes the text. Qwen3 4B on a processor writes about 23 instead of 20.
+- The helper of Qwen3.8 27B is a download of 1.1 GB instead of 2.1 GB and guesses as well. A computer that has the larger one keeps using it.
+
+**Macs with an Apple chip read long questions faster again.** (#1)
+- The graphics chip now takes a question 512 tokens at a time instead of 128. On GitHub's virtual M1, the only Mac we can time it on, Qwen3.5 4B read 1,576 tokens in 27 to 31 seconds instead of 42 to 51, and Llama 3.2 3B 2,246 tokens in 28 to 42 instead of 44 to 58. A model too small for the graphics chip to help with gains nothing.
+
+**The network makes room for the models people use most.**
+- The two most downloaded open models, Qwen4 35B-A3B and Qwen3.8 27B, were refused on the network for lack of room, while its largest graphics card kept models that are downloaded far less. A computer with a graphics card now weighs a model by how much it is downloaded, and one that can run a mixture-of-experts model by itself, with its card and its ordinary memory, fetches all of it where its disk has the room.
+- This takes a few days to show: each computer takes one such model a day, and gives a part up only while another computer still holds it. Models you chose to keep are not touched.
+
+**Fixed.**
+- The model search called several of the most downloaded Qwen3.8 and Qwen4 uploads unsupported, because it judged them by a small extra file beside the model. They can be downloaded now.
+- A reply that ran to the very end of a model's context window could end in an error instead of simply stopping there.
+- An answer that opened bracket after bracket in Gemma 4's tool-call notation, from a model stuck in a loop or from another computer, could end the whole program. Such an answer is now simply text.
+- A model asked to write down a page that itself showed a tool call could have that call made instead of its own, with Gemma 4, Qwen, Hermes and Mistral models. Text inside an argument is now only text.
+- A computer with full storage could delete a part of a model and download it again minutes later, about 1 GB each time. It now waits at least three hours.
+- On a disk that got fuller, a popular model that nobody had asked for in a day was deleted before less popular ones.
+- A question for a model that cannot be answered by some computers, because their version does not read its weights, no longer goes to them.
+
 ## [0.3.372-alpha] — 2027-01-01
 
 **Macs with an Apple chip read your questions on their graphics chip.** (#1)

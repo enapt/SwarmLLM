@@ -17,6 +17,8 @@ Qwen, Gemma, gpt-oss, Mistral and more) on your Windows, Mac or Linux computer.
 - **Faster than llama.cpp.** On an 8 GB laptop graphics card it writes 78–92
   tokens a second to llama.cpp's 61–62; on the processor alone it reads a
   document 1.7× as fast. ([The numbers](#how-fast-is-it))
+- **A 27B model on an 8 GB card.** Ternary Bonsai 2.5 27B fits whole on that
+  laptop card and writes 54–61 tokens a second.
 - **Popular models come with a helper.** On that card Llama 3.1 8B writes code
   at 260–267 tokens a second, 78–79 without the small helper SwarmLLM fetches for it.
 - **Faster together.** A 14B model shared between a laptop in Thailand and a
@@ -240,23 +242,23 @@ For the technically curious — the details are in the
 
 ## How fast is it?
 
-<!-- speeds:begin, reviewed for 0.3.372-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
+<!-- speeds:begin, reviewed for 0.3.373-alpha. Refreshed at every release: .claude/rules/completeness.md § "README speeds" -->
 Speed is in **tokens a second**: a token is a word or part of one, and most
 people read about 5 a second. The figures are from the project's test laptop,
 with an 8 GB NVIDIA RTX 3070 graphics card and an 8-core AMD Ryzen 7 5800H
 processor, on its own or teamed up with volunteers' computers.
 
 <!-- release-check:begin -->
-<!-- from the v0.3.371 release check, timed on the downloaded release -->
+<!-- from the v0.3.372 release check, timed on the downloaded release -->
 **On one computer.** Each model reads a 1,800-token document and writes 128
 tokens about it.
 
 | Model | Runs on | Writing (tokens a second) | Reading (tokens a second) |
 |---|---|---|---|
-| Qwen2.5 Coder 7B | the graphics card | 84–88 | 1,890–2,150 |
-| Qwen2.5 14B | card and processor (too big for the card) | 13.2–13.6 | 630–690 |
-| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 45–46 | 910–960 |
-| Llama 3.2 3B | the processor only | 20.4–20.6 | 120–140 |
+| Qwen2.5 Coder 7B | the graphics card | 94–95 | 2,150 |
+| Qwen2.5 14B | card and processor (too big for the card) | 17.2–18.0 | 730–740 |
+| Qwen3 30B-A3B (2-bit) | card and processor (a mixture of experts, too big for the card) | 49–51 | 1,030–1,040 |
+| Llama 3.2 3B | the processor only | 22.6–22.7 | 150 |
 <!-- release-check:end -->
 
 **With a helper.** For many popular models SwarmLLM also fetches a small helper
@@ -269,8 +271,16 @@ reply to a short question:
 | Llama 3.1 8B, the graphics card | 260–267 | 78–79 | 99–100 | 61–62 |
 | Qwen3 8B, the graphics card | 118–161 | 70–71 | 95–99 | 61–66 |
 | Qwen3 4B, the graphics card | 189–209 | 98–116 | 132–155 | 86–95 |
+| Qwen3.5 9B, the graphics card | 180–210 | 53–56 | 85–90 | 49–50 |
+| Ternary Bonsai 2 9B, the graphics card | 247–252 | 93–96 | 229–250 | 98–111 |
+| Inkling 2 Mini (a mixture of experts), card and processor | 24–27 | 16–18 | 29–31 | 18–19 |
 | Llama 3.1 8B, the processor only | 25–30 | 10 | 12–14 | 8.5–8.8 |
 <!-- measured on: main's CUDA builds of 12-27 (the code v0.3.363 ships), wholecpu.py under iso.sh (~/swarmllm-gate/n1227/end/whole8.sh), greedy, streamed, first to last token, two runs an arm in the order off/on/on/off, live node stopped, Q4_K_M, default context: Llama 3.1 8B on the card again on the published v0.3.366, 12-28 09:48-09:50Z (~/swarmllm-gate/n1228/bench366/l8card.out, DFlash 626 MB, lending its room), Qwen3 8B and 4B 12-26 22:22-22:28Z (batchq3b.sh, DFlash 2; Qwen3 thinks first, so these are mostly its thinking), Llama 3.1 8B on the processor 12-27 (one run an arm: 30.0 / 10.3 / 14.0 / 8.5) and once more on the published v0.3.366, 12-28 10:01-10:06Z (l8cpu.out: 25.4 / 9.9 / 12.1 / 8.8). -->
+
+**A 27B model on an 8 GB card.** Ternary Bonsai 2.5 27B, whose weights are
+stored as -1, 0 or 1, fits whole on the same card: 54–61 tokens a second for a
+story, 58–61 for code.
+<!-- measured on: main's CUDA build of 2027-01-02 (the code v0.3.373 ships), ~/swarmllm-gate/n0102/rows.sh (trees.sh, wholecpu.py), greedy, streamed, 128 tokens, first to last token on the raw clock, two runs an arm in the order on/off/off/on, live node stopped; the same run wrote the rows of Qwen3.5 9B, Ternary Bonsai 2 9B and Inkling 2 Mini in the table above -->
 
 **The first word.** How long a model that is not loaded yet takes to its first
 word, and how long the next question waits, on the same laptop:
@@ -316,15 +326,13 @@ several words.
 | Mistral 7B, a third on this laptop and the rest in Australia | 34.3–35.4 | 23.7–24.4 |
 | GLM-4 9B, a third on this laptop and the rest in Australia | 38.0–39.3 | 12.6–13.0 |
 | Qwen3.8 27B, a third on this laptop and the rest in Australia (too big for either card) | 13.9–18.1 | 8.3–11.5 |
-| Gemma 4 12B, a fifth on a home server without a graphics card, most on this laptop and the end in Australia | 12.3–15.1 | 8.0–9.1 |
 | Gemma 4 26B (a mixture of experts), whole on the computer in Australia | 62.2–68.9 | 55.7–56.8 |
-<!-- measured on: Gemma 4 26B, whole in Australia: the published v0.3.367 on both computers, 12-29 01:20Z, 160 tokens, greedy, two code and two prose questions asked from this laptop, the reply's own reply_tokens_per_s: code 62.2 / 68.9, prose 56.8 / 55.7, first word 0.57-0.67 s once loaded. Qwen2.5 14B, alone and with the rest in Australia: the published v0.3.366 on both computers, 12-28 10:12-10:19Z (~/swarmllm-gate/deep/fr/real_link.sh, TAG=n366a, arms locald / flowwide, one run each, three code and three prose prompts, 160 tokens, greedy, after a warm-up, the 1.5B helper on this card in both, the client's decode_tok_s): alone code 15.53 / 12.65 / 14.19, prose 12.61 / 12.45 / 16.17; split code 52.96 / 39.84 / 36.45, prose 21.33 / 24.15 / 23.25; the means are 3.05x and 1.67x. Its "start and finish" row is described below. Gemma 4 12B: main's CUDA build of 12-26 (the routing v0.3.362 ships) on this laptop, layers 9-44 of 48, the published v0.3.361 on a home server (i5-10500T, no card, 1-2 ms away, layers 0-9) and in Australia (aa3d1e66, layers 44-48, ~146 ms), 12-26 07:05-07:26Z, 100-160 tokens, greedy, a new question every ask, the client's reply_tokens_per_s on the raw clock, the planner's own route (~/swarmllm-gate/n1226day/live777.sh with QSET=q_live2, repro781.sh b): code 13.05 / 14.72 / 12.71 / 15.08 / 12.34, prose 8.16 / 8.01 / 9.01 / 8.99 / 9.05. Mistral 7B without the laptop's card: main `ea16ffb94`'s CUDA build (what v0.3.361 adds to it is storage, planning and lookups) with CUDA_VISIBLE_DEVICES=-1 on this laptop, parts 0-1 of 9 here, the published v0.3.360 in Australia (aa3d1e66), 12-25 19:20-19:28Z, ~150 ms round trip, 160 tokens, greedy, after three warm-ups, the client's decode_tok_s, arms new / off / off / new (~/swarmllm-gate/n1225/link756.sh, TAG=n1225_756_cpu; Qwen2.5 0.5B guessing on the processor): code 12.67 / 12.24 against 5.98 / 6.16 with no guessing, prose 10.27 / 9.98 against 5.31 / 5.51. Mistral 7B and GLM-4 9B with the card: main `958a065f6`'s CUDA build (what v0.3.370 adds to it changes no model split across computers) on this laptop, the published v0.3.369 in Australia (aa3d1e66), 12-30 19:47-19:53Z, 160 tokens, greedy, after three warm-ups, the client's decode_tok_s, two runs (~/swarmllm-gate/n1231/rows_au.sh, link752.sh's shape and its helper arm, TAG=n1231_mistral and _glm; parts 0-2 of 9 and 0-3 of 11 here; Llama 3.2 1B Q8_0 guessing on this card): Mistral code 34.33 / 35.37, prose 24.41 / 23.71; GLM code 39.31 / 37.99, prose 12.56 / 12.96; without the helper 12-24 22:24-22:39Z on v0.3.360's code (link752.sh): Mistral code 7.11 / 7.37, prose 6.43 / 6.42, GLM code 7.98 / 8.02, prose 6.15 / 6.13. Every other across-computer row: main a7af4e41b's CUDA build (the code v0.3.367 ships) on this laptop, the published v0.3.366 in Australia (aa3d1e66, ~150 ms there and back), 12-28 21:48-23:00Z, 160 tokens, greedy, after a warm-up. The 27B: ~/swarmllm-gate/n1229/sides/row27.sh, thinking off, a new question every ask, the client's reply rate on the raw clock, 21 of its 64 layers here: code 13.93 / 14.51 / 18.12 / 14.08, prose 8.34 / 8.42 / 11.49 / 9.88. The 14B set to start and finish: ~/swarmllm-gate/n1229/rows/rows.sh, real_link.sh, real_link_n1229s and real_link_n1229s2, arm dsdwfit (Qwen2.5 0.5B guessing on this card): code 23.38 / 16.86 / 24.13 / 22.43, prose 11.59 / 6.47 / 9.20 / 9.19; the lowest are from 22:00Z, when an answer kept the reply waiting 224 ms against 150. The 9B: real_link9b.sh, arm flowc, real_link_n1229_9b (22:08Z, a poor hour of the link: its waits 2-3x those of 12-22), n1229row9 and, code only, n1229ab_n1 / _n2: code 11.16 / 17.05 / 24.11 / 25.14 / 24.68 / 23.10, prose 9.86 / 14.39 / 15.50 / 16.34; v0.3.366 in the same sitting: code 25.44 / 18.82. -->
+<!-- measured on: Gemma 4 26B, whole in Australia: the published v0.3.367 on both computers, 12-29 01:20Z, 160 tokens, greedy, two code and two prose questions asked from this laptop, the reply's own reply_tokens_per_s: code 62.2 / 68.9, prose 56.8 / 55.7, first word 0.57-0.67 s once loaded. Qwen2.5 14B, alone and with the rest in Australia: the published v0.3.366 on both computers, 12-28 10:12-10:19Z (~/swarmllm-gate/deep/fr/real_link.sh, TAG=n366a, arms locald / flowwide, one run each, three code and three prose prompts, 160 tokens, greedy, after a warm-up, the 1.5B helper on this card in both, the client's decode_tok_s): alone code 15.53 / 12.65 / 14.19, prose 12.61 / 12.45 / 16.17; split code 52.96 / 39.84 / 36.45, prose 21.33 / 24.15 / 23.25; the means are 3.05x and 1.67x. Its "start and finish" row is described below. Mistral 7B and GLM-4 9B with the card: main `958a065f6`'s CUDA build (what v0.3.370 adds to it changes no model split across computers) on this laptop, the published v0.3.369 in Australia (aa3d1e66), 12-30 19:47-19:53Z, 160 tokens, greedy, after three warm-ups, the client's decode_tok_s, two runs (~/swarmllm-gate/n1231/rows_au.sh, link752.sh's shape and its helper arm, TAG=n1231_mistral and _glm; parts 0-2 of 9 and 0-3 of 11 here; Llama 3.2 1B Q8_0 guessing on this card): Mistral code 34.33 / 35.37, prose 24.41 / 23.71; GLM code 39.31 / 37.99, prose 12.56 / 12.96. Every other across-computer row: main a7af4e41b's CUDA build (the code v0.3.367 ships) on this laptop, the published v0.3.366 in Australia (aa3d1e66, ~150 ms there and back), 12-28 21:48-23:00Z, 160 tokens, greedy, after a warm-up. The 27B: ~/swarmllm-gate/n1229/sides/row27.sh, thinking off, a new question every ask, the client's reply rate on the raw clock, 21 of its 64 layers here: code 13.93 / 14.51 / 18.12 / 14.08, prose 8.34 / 8.42 / 11.49 / 9.88. The 14B set to start and finish: ~/swarmllm-gate/n1229/rows/rows.sh, real_link.sh, real_link_n1229s and real_link_n1229s2, arm dsdwfit (Qwen2.5 0.5B guessing on this card): code 23.38 / 16.86 / 24.13 / 22.43, prose 11.59 / 6.47 / 9.20 / 9.19; the lowest are from 22:00Z, when an answer kept the reply waiting 224 ms against 150. The 9B: real_link9b.sh, arm flowc, real_link_n1229_9b (22:08Z, a poor hour of the link: its waits 2-3x those of 12-22), n1229row9 and, code only, n1229ab_n1 / _n2: code 11.16 / 17.05 / 24.11 / 25.14 / 24.68 / 23.10, prose 9.86 / 14.39 / 15.50 / 16.34; v0.3.366 in the same sitting: code 25.44 / 18.82. -->
 
 Mistral and GLM have no small model of their own family: one small Llama guesses
-for both, its words matched to theirs by spelling. Without it they wrote 7 to 8
-tokens a second of code and 6 of prose over the same link (6 and 5 without the
-laptop's graphics card). The lower figures of the 9B and of the 14B set to start
-and finish here are from hours when the long link was poor.
+for both, its words matched to theirs by spelling. The lower figures of the 9B
+and of the 14B set to start and finish here are from hours when the long link was
+poor.
 
 These replies always take the model's likeliest next word. Many chat apps ask
 for some randomness instead (a "temperature" of 0.7 to 1.0): on the 14B split
@@ -591,7 +599,7 @@ SwarmLLM is built by a human developer working with Claude Code, an AI
 programming assistant: the human sets the direction, tests and reviews, and
 Claude writes the code. We say so openly so you can judge the project on its
 merits. Every change is checked by thousands of automated tests
-(6259 lib tests + 81 integration tests) before it ships, and regular
+(6313 lib tests + 81 integration tests) before it ships, and regular
 automated audits are logged in the repository. Scrutiny and contributions are
 welcome.
 
