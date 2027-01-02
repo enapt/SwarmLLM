@@ -13,7 +13,7 @@ paths:
 
 # API surfaces, errors and streaming
 
-Each heading is the rule; read the linked section before changing code it names.
+Read the linked section before changing code a rule names.
 
 ## A reasoning model's scratchpad is not the reply
 
@@ -61,7 +61,7 @@ No default system prompt, ever (tools offered: the section above); a template's 
 
 ## Chat templates render on minijinja, and its settings are part of the contract
 
-`minijinja` + `minijinja-contrib` `pycompat`, never a hand-rolled subset. Keep `trim_blocks`, `lstrip_blocks`, `keep_trailing_newline`, the `pycompat` callback and every Jinja feature jinja2 has (`macros` — Qwen 3.5's template did not PARSE without it, #798); `raise_exception` fails the render, a bad `strftime_now` does not. Where minijinja answers a test differently from jinja2, ours answers as jinja2 does (`is iterable`: `none` is not). A template is untrusted input AND a program: output, instructions and source are bounded.
+`minijinja` + `minijinja-contrib` `pycompat`, never a hand-rolled subset. Keep `trim_blocks`, `lstrip_blocks`, `keep_trailing_newline`, the `pycompat` callback and every Jinja feature jinja2 has (`macros`, #798); `raise_exception` fails the render, a bad `strftime_now` does not. Tests answer as jinja2's do (`none` is not iterable). A template is untrusted input AND a program: output, instructions and source are bounded, and a node parses and renders none itself: `apply_chat_template` asks a child (`chat_template::apart`), which may end. No other minijinja environment.
 
 → `docs/invariants/api-surfaces.md` § "Chat templates render on minijinja, not on a subset of our own"
 
@@ -199,7 +199,7 @@ A failure is `StreamEvent::Error` typed through `classify_error` with no finish 
 
 ## Single-source-of-truth helpers — API surfaces, errors and streaming
 
-A second implementation of any of these is this codebase's most-repeated defect (`architecture.md` § "One invariant, N paths").
+A second implementation of any of these is the defect (`architecture.md` § "One invariant, N paths").
 
 - **`api::metrics::network_traffic_json`** — traffic in every status payload (THREE surfaces; `every_stats_surface_carries_the_traffic_figure`).
 - **`api::openai::max_model_len_for`** — a model's context on `/v1/models`: declared, capped by what its reachable holders serve (`context_reachable_holders_serve` over `scheduler::served_context`: per part the best holder, over parts the least; 2026-12-11, #590), lowered to what this node holds (`ModelProcessPool::context_fits`) only while no connected holder in scope could take part (`context_served_here`, #252 (1)); never raised. → § "A model's context on `/v1/models` is what this node holds".

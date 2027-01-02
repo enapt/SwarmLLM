@@ -61,7 +61,11 @@ pub(super) fn support_of(template: &str) -> ToolTurnSupport {
     if let Some(support) = known.lock().ok().and_then(|k| k.get(&key).copied()) {
         return support;
     }
-    let support = probe(template);
+    let (support, answered) = probe(template);
+    // Of one nobody rendered, a child short of time or memory, nothing is known.
+    if !answered {
+        return support;
+    }
     if let Ok(mut known) = known.lock() {
         if known.len() >= KEPT_TEMPLATES {
             known.clear();
@@ -71,7 +75,8 @@ pub(super) fn support_of(template: &str) -> ToolTurnSupport {
     support
 }
 
-fn probe(template: &str) -> ToolTurnSupport {
+/// What `template` does, and whether every probe was answered.
+fn probe(template: &str) -> (ToolTurnSupport, bool) {
     let turn = |role: Role, content: &str, tool: ToolTurn| ChatMessage {
         role,
         content: content.to_string(),
@@ -111,16 +116,27 @@ fn probe(template: &str) -> ToolTurnSupport {
             ..ToolTurn::default()
         },
     );
-    let renders = |messages: &[ChatMessage], needle: &str| {
-        // A probe of the template, not a request's render: no caller's variables.
-        super::apply_chat_template(template, messages, "", "", false, None, None)
-            .is_some_and(|prompt| prompt.contains(needle))
+    let mut answered = true;
+    let mut renders = |messages: &[ChatMessage], needle: &str| {
+        let prompt = super::render(&super::apart::Asked {
+            template,
+            messages,
+            bos_token: "",
+            eos_token: "",
+            add_generation_prompt: false,
+            tools: None,
+            // A probe of the template, not a request's render: no caller's variables.
+            vars: None,
+        });
+        answered &= !matches!(prompt, Err(super::apart::NoPrompt::Unanswered(_)));
+        prompt.is_ok_and(|prompt| prompt.contains(needle))
     };
-    ToolTurnSupport {
+    let support = ToolTurnSupport {
         calls: renders(&[user.clone(), call.clone()], ARGUMENT_NEEDLE),
         several: renders(&[user.clone(), two_calls], SECOND_NEEDLE),
         responses: renders(&[user, call, answer], RESPONSE_NEEDLE),
-    }
+    };
+    (support, answered)
 }
 
 /// `messages` as a renderer with `support` can show them, or `None` when

@@ -10,11 +10,11 @@ use tokio::sync::mpsc;
 
 use crate::daemon::SharedState;
 use crate::error::SwarmError;
-use crate::inference::chat_template;
 use crate::inference::pipeline::PipelineExecutor;
 use crate::inference::scheduler::{PipelineScheduler, Purpose};
 use crate::types::{InferenceRequest, NetworkCommand, PipelineAssignment};
 
+use super::local_exec::prompt_for_the_loaded_model;
 use super::spot_check::{check_distributed_result, settle_participant_trust, ResultCheck};
 use super::types::{deliver_result, InferenceOutput, QueuedRequest, StreamingTokenTx};
 
@@ -1111,40 +1111,23 @@ pub(super) async fn execute_request(
     // no LoRA adapter, which this executor cannot apply (#110).
     let local_node_id = shared_state.identity.node_id().clone();
     let is_split_mode = shared_state.config.inference.shard_range.is_some();
-    if !is_split_mode && shared_state.local_executor_serves(&request).await {
+    let ready = if !is_split_mode && shared_state.local_executor_serves(&request).await {
+        let (prompt, _) = prompt_for_the_loaded_model(&shared_state, &request).await;
+        let executor = shared_state.executor.lock().await;
+        // Another model may have been loaded while that was waited for: then the
+        // request goes on as if none had been.
+        let serves = shared_state.local_executor_serves(&request).await;
+        serves.then_some((prompt, executor))
+    } else {
+        None
+    };
+    if let Some((prompt, mut executor)) = ready {
         // Local-only inference path (single node has the model loaded)
-        let mut executor = shared_state.executor.lock().await;
         tracing::info!(
             request_id = %request.id,
             model = %model_id,
             "Executing inference locally"
         );
-
-        let prompt = {
-            let info = shared_state.loaded_model_info.read().await;
-            match info.as_ref() {
-                Some(i) => chat_template::build_prompt(
-                    &request.messages,
-                    i.chat_template.as_deref(),
-                    &i.bos_token,
-                    &i.eos_token,
-                    Some(i.name.as_str()),
-                    request.tools.as_deref(),
-                    request.template_vars.as_ref(),
-                ),
-                // See local_exec: the model id alone is enough for the family
-                // fallback, so don't collapse to ChatML.
-                None => chat_template::build_prompt(
-                    &request.messages,
-                    None,
-                    "",
-                    "",
-                    Some(request.model_id.0.as_str()),
-                    request.tools.as_deref(),
-                    request.template_vars.as_ref(),
-                ),
-            }
-        };
 
         // Whether that prompt left the reply inside a reasoning block (#392):
         // this path renders its own prompt, so it says so itself.

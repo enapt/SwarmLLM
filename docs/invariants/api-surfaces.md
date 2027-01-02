@@ -2163,6 +2163,67 @@ new crates, everything else already being in the tree.
   planting the attack, with controls just under each ceiling so a refusal is
   attributable to the cap rather than to any render failure.
 
+### A node renders none itself: a child of its own binary does (2027-01-02)
+
+The three bounds above say nothing about DEPTH. minijinja 2.24 limits its virtual
+machine to 500 levels and part of its parser to 150; what is left recurses on the
+stack: a namespace put inside itself, a list wrapped by a loop (its DROP recurses
+too), operators and brackets in the source. Nobody can catch a stack that ran
+out, so one such template ended the node at the first question, and again after
+each restart. Nor did they bound MEMORY before the output was measured: a text
+doubled thirty times in a loop costs a few hundred instructions.
+
+`chat_template::apart` asks `swarmllm template-renderer`, a child kept running
+with the node, over its pipes (a length, then JSON). What a change must keep:
+
+- **Parsing goes there too**, and every probe render: both are `apply_chat_template`.
+- **A child that ends is a template that failed**, no error of the request's: the
+  fallback chain runs, and the node's log warns. Two within ten minutes and the
+  template is refused until ten minutes after the last, not for good: a computer
+  short of memory ends children as well, and a model must not keep a built-in
+  format because of it. Only time takes a failure back, never a render that went
+  well: a template chooses when it does.
+- **A template is refused for questions at least as long as the second shortest
+  that ended a child** (`Ended`), never for all at once: a caller's own
+  `chat_template_kwargs` can fill a child's memory under any template, and two
+  such requests would have cost every model with that text its own. A first form
+  blamed no template for a question over 256 KB beside it, and a template whose
+  text is long once it is written as JSON (control bytes are six each) was never
+  blamed at all (review, 2027-01-02).
+- **20 s, 512 MB, 32 MB a question.** The child reads its own memory every 20 ms
+  while it renders, which works alike on every system (`RLIMIT_AS` does not on a
+  Mac, and a job object is Windows'), and ends itself after the 20 s too: a node
+  that was killed ends no child.
+- **At most two children on one template and eight in all.** Without it, thirty
+  requests for one hostile model were thirty children of 512 MB. Who waits for a
+  place asks again whether the template is refused by then, and waits 20 s at most
+  and with 255 others: each wait holds one of the runtime's 512 threads, and the
+  node stands still when they are gone.
+- **One child is kept between renders**: in a build for a card each holds 104 MB
+  of its own (`RssAnon`; 170 more are the program's file, which the node shares),
+  and two renders rarely meet: one takes 0.1-3 ms for a conversation of 100 KB.
+- **No lock is held over a render**, which is a wait now: `loaded_model_info` is
+  copied out first (tokio's lock lets no reader past a waiting writer), and the
+  daemon's own executor is locked after it
+  (`router::local_exec::prompt_for_the_loaded_model`), then asked again whether it
+  still serves the model.
+- **A probe nobody answered is not remembered** (`NoPrompt::Unanswered`,
+  `tool_turns::support_of`), or one busy moment would flatten a model's tool
+  turns until the node restarts.
+- **The child makes no crash dump** (`PR_SET_DUMPABLE`): a core limit of 0 is not
+  asked where `core_pattern` is a program, as systemd's and WSL's are, and each
+  dump kept the question waiting two seconds.
+- It ends with the node: its input closes, and Windows' job ends it.
+- A command of the command line's and the unit tests render in their own process;
+  `tests/integration/test_template_renderer.rs` goes through the real binary.
+
+**Prior art:** minijinja's issues on the same failures (#1029, #1074, #1075,
+#1107) are open, with no release that closes them, and neither `stacker`, fuel nor
+its recursion limit does; llama.cpp caps its own template parser at 128 levels;
+jinja2's documentation asks for limits set outside the process. Vendoring
+minijinja with the three open changes was the second choice: each form nobody has
+found yet would still end the node.
+
 ### What this did NOT change
 
 Tool definitions are not passed to the renderer, so `{% if tools %}` is always

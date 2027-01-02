@@ -334,6 +334,9 @@ enum Commands {
     /// [Internal] Say what the graphics card holds (started by the daemon)
     #[command(hide = true)]
     CardMemory,
+    /// [Internal] Render the chat templates of downloaded models (started by the daemon)
+    #[command(hide = true)]
+    TemplateRenderer,
     /// Group your own devices so they serve each other privately
     Pool {
         #[command(subcommand)]
@@ -385,6 +388,10 @@ fn main() -> anyhow::Result<()> {
     }
     if let Some(Commands::CardMemory) = &cli.command {
         return Ok(swarmllm::model::auto_manage::vram::tell_the_cards_memory()?);
+    }
+
+    if let Some(Commands::TemplateRenderer) = &cli.command {
+        return Ok(swarmllm::inference::chat_template::apart::run_the_renderer()?);
     }
 
     // Before any path is read: one given may be relative.
@@ -500,6 +507,7 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
 
     match command {
         Commands::Run { .. } => {
+            swarmllm::inference::chat_template::apart::render_apart();
             let args = cli::run::DaemonArgs {
                 config: cli.config,
                 port: cli.port,
@@ -651,7 +659,10 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<()> {
             .await;
             Ok(())
         }
-        Commands::PictureReader { .. } | Commands::CardMemory => Ok(()), // answered in `main`
+        // answered in `main`
+        Commands::PictureReader { .. } | Commands::TemplateRenderer | Commands::CardMemory => {
+            Ok(())
+        }
         Commands::Pool { action } => {
             let port = resolve_client_port(cli.port);
             let access = cli::client_access(cli.data_dir.as_deref(), port).await;

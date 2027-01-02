@@ -673,7 +673,7 @@ impl RequestTools {
         let Ok(written) = serde_json::from_str::<Value>(&call.arguments) else {
             return;
         };
-        let typed = typed_by(&written, schema, schema);
+        let typed = typed_by(&written, schema, schema, MOST_SPELLED);
         if typed != written {
             call.arguments = typed.to_string();
         }
@@ -3208,16 +3208,18 @@ fn typed_argument(raw: &str, schema: Option<&Value>) -> Value {
 /// `"123"` under `["string", "integer"]` into a number, so ours never touches a
 /// value that may be a string. llama.cpp constrains the call as it is drawn.
 ///
-/// `root` is the tool's whole schema, where a `$ref` looks.
-fn typed_by(value: &Value, schema: &Value, root: &Value) -> Value {
+/// `root` is the tool's whole schema, where a `$ref` looks. `spellings` is how many strings may
+/// still be read as the value they spell, one inside another ([`MOST_SPELLED`]).
+fn typed_by(value: &Value, schema: &Value, root: &Value, spellings: usize) -> Value {
     let Some(schema) = meant_by(schema, root) else {
         return value.clone();
     };
     let types = types_allowed(schema, root);
     let spelled = value
         .as_str()
-        .filter(|_| !types.is_empty() && !types.contains(&"string"))
+        .filter(|_| spellings > 0 && !types.is_empty() && !types.contains(&"string"))
         .and_then(|text| spelled_in(text, &types));
+    let spellings = spellings - usize::from(spelled.is_some());
     let value = spelled.as_ref().unwrap_or(value);
     if let Some(choice) = the_choice_meant(value, schema) {
         return choice.clone();
@@ -3237,22 +3239,30 @@ fn typed_by(value: &Value, schema: &Value, root: &Value) -> Value {
                 members
                     .iter()
                     .map(|(name, member)| {
-                        let typed = named
-                            .and_then(|p| p.get(name))
-                            .or(any_other)
-                            .map_or_else(|| member.clone(), |s| typed_by(member, s, root));
+                        let typed = named.and_then(|p| p.get(name)).or(any_other).map_or_else(
+                            || member.clone(),
+                            |s| typed_by(member, s, root, spellings),
+                        );
                         (name.clone(), typed)
                     })
                     .collect(),
             )
         }
         Value::Array(items) => match schema.get("items") {
-            Some(item) => items.iter().map(|v| typed_by(v, item, root)).collect(),
+            Some(item) => items
+                .iter()
+                .map(|v| typed_by(v, item, root, spellings))
+                .collect(),
             None => value.clone(),
         },
         _ => value.clone(),
     }
 }
+
+/// How many strings that spell a value may hold one another ([`typed_by`]). `serde_json` counts
+/// its 128 levels afresh for each, so under a schema that refers to itself a short reply could
+/// build a value as deep as it liked. A model writes one, and now and then one inside it.
+const MOST_SPELLED: usize = 4;
 
 /// The one value of a choice that `value` names in other capitals (`Celsius`
 /// for `celsius`), where it is none of them itself.
@@ -3759,6 +3769,64 @@ mod tests {
         };
         let small = std::thread::Builder::new().stack_size(2 << 20);
         small.spawn(read).unwrap().join().expect("no overflow");
+    }
+
+    /// A list that may only hold lists, each written as a string that spells the next.
+    #[test]
+    fn values_spelled_inside_one_another_are_read_to_a_limit() {
+        let schema = serde_json::json!({
+            "$defs": {"L": {"type": "array", "items": {"$ref": "#/$defs/L"}}},
+            "type": "object", "properties": {"a": {"$ref": "#/$defs/L"}},
+        });
+        let spelled = |times: usize| {
+            let mut value = serde_json::json!([]);
+            for _ in 0..times {
+                value = serde_json::json!([value.to_string()]);
+            }
+            super::typed_by(
+                &serde_json::json!({ "a": value }),
+                &schema,
+                &schema,
+                super::MOST_SPELLED,
+            )
+        };
+        let depth_read = |typed: &serde_json::Value| {
+            let (mut at, mut depth) = (&typed["a"], 0);
+            while let Some(inner) = at.as_array().and_then(|list| list.first()) {
+                (at, depth) = (inner, depth + 1);
+            }
+            (depth, at.is_array())
+        };
+        assert_eq!(depth_read(&spelled(2)), (2, true));
+        assert_eq!(
+            depth_read(&spelled(super::MOST_SPELLED)),
+            (super::MOST_SPELLED, true)
+        );
+        // The fifth stays the string it was written as.
+        assert_eq!(depth_read(&spelled(7)), (super::MOST_SPELLED + 1, false));
+    }
+
+    /// Each string as deep as `serde_json` reads one, on half the stack of a thread of the
+    /// runtime's, whose handler is on it too: the deepest value this can build.
+    #[test]
+    fn the_deepest_value_strings_can_spell_fits_the_stack() {
+        let read = || {
+            let schema = serde_json::json!({
+                "$defs": {"L": {"type": "array", "items": {"$ref": "#/$defs/L"}}},
+                "type": "object", "properties": {"a": {"$ref": "#/$defs/L"}},
+            });
+            let mut text = "[]".to_string();
+            for _ in 0..=super::MOST_SPELLED {
+                let inside = serde_json::Value::String(text).to_string();
+                text = format!("{}{inside}{}", "[".repeat(126), "]".repeat(126));
+            }
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let value = serde_json::json!({ "a": value });
+            let typed = super::typed_by(&value, &schema, &schema, super::MOST_SPELLED);
+            typed.to_string().len()
+        };
+        let small = std::thread::Builder::new().stack_size(1 << 20);
+        assert!(small.spawn(read).unwrap().join().expect("no overflow") > 1000);
     }
 
     /// A call the model was shown and writes down is that text, in whatever formats the two are,

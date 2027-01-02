@@ -432,7 +432,9 @@ impl PipelineExecutor {
         // When it does not match, the model id alone drives the family fallback
         // — the same choice `local_exec` makes, and always better than a
         // template belonging to a different model.
-        let info = self.shared_state.loaded_model_info.read().await;
+        //
+        // A copy, never its lock: a render is waited for (`chat_template::apart`).
+        let info = self.shared_state.loaded_model_info.read().await.clone();
         let matching = info
             .as_ref()
             .filter(|i| loaded_info_describes(&i.name, &model_id.0));

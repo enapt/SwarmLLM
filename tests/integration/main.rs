@@ -9,4 +9,5 @@ mod test_inference_features;
 mod test_kv_cache;
 mod test_metrics_health;
 mod test_relay_mixed_version;
+mod test_template_renderer;
 mod test_trust;

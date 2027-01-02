@@ -7,6 +7,7 @@
 
 use crate::types::{ChatMessage, Role, TemplateVars};
 
+pub mod apart;
 mod fallbacks;
 mod tojson;
 mod tool_turns;
@@ -59,6 +60,39 @@ pub fn apply_chat_template(
     tools: Option<&[serde_json::Value]>,
     vars: Option<&TemplateVars>,
 ) -> Option<String> {
+    let asked = apart::Asked {
+        template,
+        messages,
+        bos_token,
+        eos_token,
+        add_generation_prompt,
+        tools,
+        vars,
+    };
+    // Not a warning: declining is a supported outcome that the caller handles by falling back, and
+    // Gemma-family templates decline ON PURPOSE via `raise_exception` when handed a system turn.
+    render(&asked)
+        .map_err(|why| tracing::debug!(%why, "chat template did not render"))
+        .ok()
+}
+
+/// [`apply_chat_template`], with why there is no prompt.
+fn render(asked: &apart::Asked<'_>) -> Result<String, apart::NoPrompt> {
+    apart::rendered(asked).unwrap_or_else(|| render_here(asked).map_err(apart::NoPrompt::Declined))
+}
+
+/// [`apply_chat_template`] in the process it is called in: the node's child ([`apart`]), a command
+/// of the command line's, a test. Why there is no prompt is the error.
+fn render_here(asked: &apart::Asked<'_>) -> Result<String, String> {
+    let &apart::Asked {
+        template,
+        messages,
+        bos_token,
+        eos_token,
+        add_generation_prompt,
+        tools,
+        vars,
+    } = asked;
     let mut env = minijinja::Environment::new();
 
     // Chat templates lean on Python string methods — `split`, `lstrip`,
@@ -117,12 +151,10 @@ pub fn apply_chat_template(
     // straight-line template can even contain — 200 KB is already two orders of
     // magnitude above any real chat template (the largest seen here is 4.2 KB).
     if template.len() > MAX_TEMPLATE_BYTES {
-        tracing::warn!(
-            bytes = template.len(),
-            limit = MAX_TEMPLATE_BYTES,
-            "chat template is implausibly large — declining to render it"
-        );
-        return None;
+        return Err(format!(
+            "its source is implausibly large: {} bytes",
+            template.len()
+        ));
     }
     env.set_fuel(Some(TEMPLATE_FUEL));
 
@@ -132,10 +164,9 @@ pub fn apply_chat_template(
     // failed" warning named no cause.
     let source = without_generation_tags(template);
     if let Err(e) = env.add_template("chat", &source) {
-        tracing::debug!(error = %e, "chat template did not parse");
-        return None;
+        return Err(format!("it did not parse: {e}"));
     }
-    let tmpl = env.get_template("chat").ok()?;
+    let tmpl = env.get_template("chat").map_err(|e| e.to_string())?;
     let ours = minijinja::context! {
         messages => messages,
         add_generation_prompt => add_generation_prompt,
@@ -155,32 +186,22 @@ pub fn apply_chat_template(
         Some(theirs) => minijinja::context! { ..ours, ..theirs },
         None => ours,
     };
-    let rendered = tmpl
-        .render(context)
-        .map_err(|e| {
-            // Not a warning: declining is a supported outcome that the caller
-            // handles by falling back, and Gemma-family templates decline ON
-            // PURPOSE via `raise_exception` when handed a system turn.
-            tracing::debug!(error = %e, "chat template did not render");
-        })
-        .ok()?;
+    let rendered = tmpl.render(context).map_err(|e| e.to_string())?;
 
     if rendered.len() > MAX_TEMPLATE_OUTPUT {
-        tracing::warn!(
-            bytes = rendered.len(),
-            limit = MAX_TEMPLATE_OUTPUT,
-            "chat template rendered implausibly large output — discarding it"
-        );
-        return None;
+        let bytes = rendered.len();
+        return Err(format!(
+            "it rendered an implausibly large prompt: {bytes} bytes"
+        ));
     }
 
     // A template that swallowed a whole conversation is not a render. Kept
     // from the previous engine; `render_kept_the_last_question` in
     // `build_prompt_inner` is the stronger form of the same idea.
     if !messages.is_empty() && rendered.trim().is_empty() {
-        return None;
+        return Err("it rendered nothing".into());
     }
-    Some(rendered)
+    Ok(rendered)
 }
 
 /// `{% generation %}…{% endgeneration %}` as the block it renders as.

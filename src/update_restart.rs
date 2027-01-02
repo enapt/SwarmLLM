@@ -589,6 +589,7 @@ fn exec_into(exe: &std::path::Path) -> std::io::Error {
     {
         // The log's own thread ends at the exec: write what it holds first.
         crate::logging::flush_before_exit();
+        crate::inference::chat_template::apart::let_go();
         close_inherited_at_exec();
         become_the(&replacement_command(exe, &args))
     }

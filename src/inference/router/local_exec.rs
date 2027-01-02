@@ -40,6 +40,45 @@ impl Drop for BatchCleanup {
     }
 }
 
+/// `request` as the model in the daemon's own executor reads it, and what ends that model's reply.
+///
+/// Asked for BEFORE that executor's lock, and takes its one lock for the copy alone: a render is
+/// waited for (`chat_template::apart`), and who loads a model would wait with it. So who takes the
+/// lock afterwards asks `SharedState::local_executor_serves` again.
+pub(super) async fn prompt_for_the_loaded_model(
+    shared_state: &SharedState,
+    request: &crate::types::InferenceRequest,
+) -> (String, Vec<String>) {
+    let info = shared_state.loaded_model_info.read().await.clone();
+    let prompt = match info.as_ref() {
+        Some(i) => chat_template::build_prompt(
+            &request.messages,
+            i.chat_template.as_deref(),
+            &i.bos_token,
+            &i.eos_token,
+            Some(i.name.as_str()),
+            request.tools.as_deref(),
+            request.template_vars.as_ref(),
+        ),
+        // No loaded-model metadata, but we still know WHICH model
+        // was asked for — enough for the family fallback to pick a
+        // format. Going straight to ChatML here would prompt a
+        // Llama-3 or Mistral model in a foreign format.
+        None => chat_template::build_prompt(
+            &request.messages,
+            None,
+            "",
+            "",
+            Some(request.model_id.0.as_str()),
+            request.tools.as_deref(),
+            request.template_vars.as_ref(),
+        ),
+    };
+    let stops =
+        chat_template::extract_stop_strings(info.as_ref().and_then(|i| i.chat_template.as_deref()));
+    (prompt, stops)
+}
+
 /// Execute a batch of requests locally, sharing the model lock.
 ///
 /// Acquires the executor mutex once and processes all requests sequentially.
@@ -50,7 +89,6 @@ pub(super) async fn execute_local_batch(
     active_count: Arc<AtomicUsize>,
     queue_notify: Arc<tokio::sync::Notify>,
 ) {
-    let mut executor = shared_state.executor.lock().await;
     let batch_size = batch.len();
     let mut cleanup = BatchCleanup {
         active_count: active_count.clone(),
@@ -58,9 +96,25 @@ pub(super) async fn execute_local_batch(
         remaining: batch_size,
     };
 
+    let mut prompts = Vec::with_capacity(batch_size);
+    for queued in &batch {
+        prompts.push(if queued.request.is_cancelled() {
+            None
+        } else {
+            Some(prompt_for_the_loaded_model(&shared_state, &queued.request).await)
+        });
+    }
+    let mut executor = shared_state.executor.lock().await;
+    // Another model may have been loaded while those were waited for.
+    for (prompt, queued) in prompts.iter_mut().zip(&batch) {
+        if !shared_state.local_executor_serves(&queued.request).await {
+            *prompt = None;
+        }
+    }
+
     tracing::info!(batch_size, "Executing local inference batch");
 
-    for queued in batch {
+    for (queued, prompt) in batch.into_iter().zip(prompts) {
         let request = queued.request;
         let result_tx = queued.result_tx;
         let token_tx = queued.token_tx;
@@ -104,43 +158,7 @@ pub(super) async fn execute_local_batch(
                 matched_stop_sequence: None,
                 trace: None,
             })
-        } else if executor.is_loaded() {
-            // Hold the loaded_model_info read lock once and derive both the
-            // chat-templated prompt and the stop-string list from a single
-            // guard. Avoids re-acquiring the lock per batch item.
-            let (prompt, local_stop_strings) = {
-                let info = shared_state.loaded_model_info.read().await;
-                let prompt = match info.as_ref() {
-                    Some(i) => chat_template::build_prompt(
-                        &request.messages,
-                        i.chat_template.as_deref(),
-                        &i.bos_token,
-                        &i.eos_token,
-                        Some(i.name.as_str()),
-                        request.tools.as_deref(),
-                        request.template_vars.as_ref(),
-                    ),
-                    // No loaded-model metadata, but we still know WHICH model
-                    // was asked for — enough for the family fallback to pick a
-                    // format. Going straight to ChatML here would prompt a
-                    // Llama-3 or Mistral model in a foreign format, which is the
-                    // failure this release is about.
-                    None => chat_template::build_prompt(
-                        &request.messages,
-                        None,
-                        "",
-                        "",
-                        Some(request.model_id.0.as_str()),
-                        request.tools.as_deref(),
-                        request.template_vars.as_ref(),
-                    ),
-                };
-                let stops = chat_template::extract_stop_strings(
-                    info.as_ref().and_then(|i| i.chat_template.as_deref()),
-                );
-                (prompt, stops)
-            };
-
+        } else if let Some((prompt, local_stop_strings)) = prompt.filter(|_| executor.is_loaded()) {
             tracing::info!(
                 request_id = %request.id,
                 model = %request.model_id,
