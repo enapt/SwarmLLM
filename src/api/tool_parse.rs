@@ -3807,7 +3807,9 @@ mod tests {
     }
 
     /// Each string as deep as `serde_json` reads one, on half the stack of a thread of the
-    /// runtime's, whose handler is on it too: the deepest value this can build.
+    /// runtime's, whose handler is on it too: the deepest value this can build. A release build
+    /// needs 447 KB (463 on ARM); code that is not optimised takes three times as much, and so
+    /// is given three times the stack.
     #[test]
     fn the_deepest_value_strings_can_spell_fits_the_stack() {
         let read = || {
@@ -3825,7 +3827,8 @@ mod tests {
             let typed = super::typed_by(&value, &schema, &schema, super::MOST_SPELLED);
             typed.to_string().len()
         };
-        let small = std::thread::Builder::new().stack_size(1 << 20);
+        let half = if cfg!(debug_assertions) { 3 } else { 1 } << 20;
+        let small = std::thread::Builder::new().stack_size(half);
         assert!(small.spawn(read).unwrap().join().expect("no overflow") > 1000);
     }
 
