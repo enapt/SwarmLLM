@@ -64,12 +64,24 @@
 //! `-rtr` (`iqk_mul_mat.cpp:694`): Qwen2.5-1.5B Q8_0 read a 512-token prompt at 139-143 tok/s
 //! there against 95 here plain (2026-12-09, 4 threads).
 //!
+//! PTQ1_0 (the Ternary Bonsai models: every weight -1, 0 or 1, five of them a byte): two bits a
+//! weight, four rows interleaved ([`BlockPtq1_0R4`]), on ARM alone. Base 3 costs
+//! 60 instructions there for every 128 weights, two bits 19, and a Mac's memory feeds its few fast
+//! cores sooner than they take base 3 apart; an x86 laptop waits for its memory and keeps the
+//! smaller file ([`Kind::PAYS_HERE`]). The one kind that takes MORE memory than its file, a fifth
+//! more ([`bytes_held`]). Prior art: PrismML's llama.cpp (PR 449, `ggml_gemv_pq2_0_4x8_q8_K` in
+//! `ggml-cpu/arch/arm/repack.cpp`), two bits a weight in four rows, its fields masked in place
+//! and the code's offset taken off by the activation's sum: 2.2x a row on an M5 Pro, 2.6-4.4x a
+//! prompt. Table lookups (RegLUT, arXiv 2612.08817; T-MAC) pay from four rows on, and one row is
+//! what a reply is written with.
+//!
 //! Who sees the layout: only this storage. It reports the file's dtype, sizes as the plain weight,
 //! hands out PLAIN bytes through [`QuantizedType::bytes`] (every raw-byte reader — a join,
 //! a re-upload, a row copy — goes through `QStorage::data`) and plain rows through
 //! [`QuantizedType::rows_bytes`], and dequantizes through the plain layout. A weight is
 //! repacked where it becomes a product's weight (`QMatMul::from_arc`) and only when this
 //! process asked for it ([`set_cpu_repack`]) and solely owns it.
+use super::grid_quants::{BlockPtq1_0, BlockQ8Ternary, QK_TERNARY};
 use super::k_quants::{BlockQ2K, BlockQ3K, BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8K, BlockQ8_0, GgmlType, QK_K};
 use super::GgmlDType;
 use super::{QuantizedBlocks, QuantizedType};
@@ -87,7 +99,7 @@ static REPACK: AtomicBool = AtomicBool::new(false);
 /// without a word, so a new `Kind` is added HERE (FUTURE_WORK #559 residual 4).
 macro_rules! every_kind {
     ($m:ident) => {
-        $m!(KindQ4K, KindQ6K, KindQ2K, KindQ3K, KindQ5K, KindQ80)
+        $m!(KindQ4K, KindQ6K, KindQ2K, KindQ3K, KindQ5K, KindQ80, KindPtq)
     };
 }
 
@@ -119,7 +131,24 @@ fn for_kind<F: ForKind>(dtype: GgmlDType, f: F) -> Option<F::Out> {
     None
 }
 
-/// A kind's name as `SWARMLLM_CPU_REPACK` spells it: `q4k`, `q6k`, `q2k`, `q3k`, `q5k`, `q80`.
+/// What `bytes` of a file's weight of this type take in the memory of a process that repacks it:
+/// as many, but for a kind whose block is not its four plain ones' size.
+pub fn bytes_held(dtype: GgmlDType, bytes: u64) -> u64 {
+    struct Held(u64);
+    impl ForKind for Held {
+        type Out = u64;
+        fn run<K: Kind>(self) -> u64 {
+            if !K::PAYS_HERE {
+                return self.0;
+            }
+            let (plain, block) = (4 * std::mem::size_of::<K::Plain>(), std::mem::size_of::<K::Block>());
+            self.0.div_ceil(plain as u64).saturating_mul(block as u64).max(self.0)
+        }
+    }
+    for_kind(dtype, Held(bytes)).unwrap_or(bytes)
+}
+
+/// A kind's name as `SWARMLLM_CPU_REPACK` spells it: `q4k`, `q6k`, `q2k`, `q3k`, `q5k`, `q80`, `ptq`.
 pub fn kind_token(dtype: GgmlDType) -> Option<&'static str> {
     struct Token;
     impl ForKind for Token {
@@ -964,6 +993,36 @@ fn unpack_q80(y: &BlockQ8_0R4, k: usize) -> BlockQ8_0 {
     BlockQ8_0 { d: y.d[k], qs: std::array::from_fn(|i| y.qs[q80_at(k, i)]) }
 }
 
+/// Four PTQ1_0 rows' blocks of 128 at two bits a weight: `d` the rows' scales, and in byte
+/// `16 * c + 4 * r + i` of `qs` row `r`'s weights `16 * c + 4 * f + i`, each plus one, `f` in
+/// bits `2 * f` and up: what 16 activations meet lies in one register, four of them a field.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct BlockPtq1_0R4 {
+    d: [f16; 4],
+    qs: [u8; 128],
+}
+const _: () = assert!(std::mem::size_of::<BlockPtq1_0R4>() == 136 && std::mem::size_of::<BlockPtq1_0>() == 28);
+
+fn pack_ptq(x: [&BlockPtq1_0; 4]) -> BlockPtq1_0R4 {
+    let mut y = BlockPtq1_0R4 { d: [f16::ZERO; 4], qs: [0; 128] };
+    for (r, b) in x.iter().enumerate() {
+        let digits;
+        (y.d[r], digits) = b.digits();
+        for (sixteen, qs) in digits.chunks_exact(16).zip(y.qs.chunks_exact_mut(16)) {
+            for i in 0..4 {
+                qs[4 * r + i] = sixteen[i] | (sixteen[4 + i] << 2) | (sixteen[8 + i] << 4) | (sixteen[12 + i] << 6);
+            }
+        }
+    }
+    y
+}
+
+/// Row `k`'s values plus one, in their order.
+fn digits_ptq(y: &BlockPtq1_0R4, k: usize) -> [u8; QK_TERNARY] {
+    std::array::from_fn(|at| (y.qs[at / 16 * 16 + 4 * k + at % 4] >> (at % 16 / 4 * 2)) & 3)
+}
+
 /// The plain rows back, exactly.
 pub fn unrepack_rows<K: Kind>(kb: usize, y: &[K::Block]) -> Vec<K::Plain> {
     let groups = y.len() / kb;
@@ -1003,6 +1062,8 @@ pub unsafe trait Kind: Send + Sync + Sized + 'static {
     const DTYPE: GgmlDType;
     /// Its name in `SWARMLLM_CPU_REPACK` ([`kind_token`]).
     const TOKEN: &'static str;
+    /// Whether this kind is worth it in this build; where not, no weight is repacked.
+    const PAYS_HERE: bool = true;
     /// Whether this process repacks it ([`set_repacked`]): on by default.
     fn switch() -> &'static AtomicBool;
     /// How many weights of it this process has repacked ([`repacked_of`]).
@@ -1081,6 +1142,8 @@ pub struct KindQ2K;
 pub struct KindQ3K;
 /// Q8_0 ([`BlockQ8_0R4`]).
 pub struct KindQ80;
+/// PTQ1_0 ([`BlockPtq1_0R4`]).
+pub struct KindPtq;
 /// Q5_K ([`BlockQ5KR4`]).
 pub struct KindQ5K;
 
@@ -1398,6 +1461,49 @@ unsafe impl Kind for KindQ5K {
     }
 }
 
+// SAFETY: `BlockPtq1_0` and `BlockPtq1_0R4` are f16s and bytes, sizes asserted beside them.
+unsafe impl Kind for KindPtq {
+    type Plain = BlockPtq1_0;
+    type Block = BlockPtq1_0R4;
+    type Act = BlockQ8Ternary;
+    const DTYPE: GgmlDType = GgmlDType::Ptq1_0;
+    const PAYS_HERE: bool = cfg!(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"));
+    kind_state!("ptq");
+    fn sums(_: &[BlockQ8Ternary]) -> Vec<[f32; 8]> {
+        Vec::new()
+    }
+    fn pack(x: [&BlockPtq1_0; 4]) -> BlockPtq1_0R4 {
+        pack_ptq(x)
+    }
+    /// The same values. The same bytes where the file's were [`BlockPtq1_0::of`]'s: a byte has
+    /// 256 states for 243 of five digits.
+    fn unpack(y: &BlockPtq1_0R4, k: usize) -> BlockPtq1_0 {
+        BlockPtq1_0::of(y.d[k], &digits_ptq(y, k))
+    }
+    #[inline(always)]
+    fn dot<const NY: usize>(x: &[BlockPtq1_0R4], ys: [&[BlockQ8Ternary]; NY], _: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
+        // SAFETY: the build targets these features (the `cfg` above).
+        unsafe {
+            neon::dot_ptq::<NY>(x, ys, out)
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod")))]
+        dot_scalar_ptq::<NY>(x, ys, out)
+    }
+    fn dot_scalar<const NY: usize>(x: &[BlockPtq1_0R4], ys: [&[BlockQ8Ternary]; NY], _: [&[[f32; 8]]; NY], out: &mut [[f32; 4]; NY]) {
+        dot_scalar_ptq::<NY>(x, ys, out)
+    }
+    fn of(r: RepackedRef<'_>) -> Option<&RepackedPtq> {
+        match r {
+            RepackedRef::Ptq(r) => Some(r),
+            _ => None,
+        }
+    }
+    fn to_ref(r: &RepackedPtq) -> RepackedRef<'_> {
+        RepackedRef::Ptq(r)
+    }
+}
+
 // SAFETY: `BlockQ8_0` and `BlockQ8_0R4` are f16s and bytes, sizes asserted beside them.
 unsafe impl Kind for KindQ80 {
     type Plain = BlockQ8_0;
@@ -1493,6 +1599,7 @@ pub enum RepackedRef<'a> {
     Q2K(&'a RepackedQ2K),
     Q3K(&'a RepackedQ3K),
     Q80(&'a RepackedQ80),
+    Ptq(&'a RepackedPtq),
     Q5K(&'a RepackedQ5K),
 }
 
@@ -1658,6 +1765,21 @@ pub fn dot_scalar_q80<const NY: usize>(x: &[BlockQ8_0R4], ys: [&[BlockQ8_0]; NY]
             for (r, a) in acc.iter_mut().enumerate() {
                 let s: i32 = y.qs.iter().enumerate().map(|(i, &v)| b.qs[q80_at(r, i)] as i32 * v as i32).sum();
                 *a = (b.d[r].to_f32() * y.d.to_f32()).mul_add(s as f32, *a);
+            }
+        }
+        *o = acc;
+    }
+}
+
+/// PTQ1_0's products without SIMD — the kernel's arithmetic exactly, so the same bits: a block's
+/// integer sum, then one multiply and one fused multiply-add.
+pub fn dot_scalar_ptq<const NY: usize>(x: &[BlockPtq1_0R4], ys: [&[BlockQ8Ternary]; NY], out: &mut [[f32; 4]; NY]) {
+    for (iy, o) in out.iter_mut().enumerate() {
+        let mut acc = [0f32; 4];
+        for (b, y) in x.iter().zip(ys[iy]) {
+            for (r, a) in acc.iter_mut().enumerate() {
+                let s: i32 = digits_ptq(b, r).iter().zip(&y.qs).map(|(&w, &v)| i32::from(w) * i32::from(v)).sum();
+                *a = (b.d[r].to_f32() * y.d).mul_add((s - y.sum) as f32, *a);
             }
         }
         *o = acc;
@@ -2861,7 +2983,7 @@ mod avx512 {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon", target_feature = "dotprod"))]
 mod neon {
     use super::super::neon::smmla;
-    use super::{BlockQ2KR4, BlockQ3KR4, BlockQ4KR4, BlockQ6KR4, BlockQ8K, BlockQ8_0, BlockQ8_0R4, LowFour, QK_K};
+    use super::{BlockPtq1_0R4, BlockQ2KR4, BlockQ3KR4, BlockQ4KR4, BlockQ6KR4, BlockQ8K, BlockQ8Ternary, BlockQ8_0, BlockQ8_0R4, LowFour, QK_K};
     use rayon::prelude::*;
     use std::arch::aarch64::*;
 
@@ -2908,6 +3030,66 @@ mod neon {
                 s = sdot_lane::<3>(s, w[6], lo);
                 s = sdot_lane::<3>(s, w[7], hi);
                 acc[iy] = vfmaq_f32(acc[iy], vmulq_n_f32(dx, y.d.to_f32()), vcvtq_f32_s32(s));
+            }
+        }
+        for iy in 0..NY {
+            vst1q_f32(out[iy].as_mut_ptr(), acc[iy]);
+        }
+    }
+
+    /// Four rows of ternary weights at two bits (the module doc): 16 bytes hold what 16
+    /// activations meet of each row, a field of two bits for every four of them.
+    ///
+    /// One row masks its fields where they lie, so that their products come out 4, 16 times too
+    /// large in sums of their own, shifted once a block: three instructions in place of five for
+    /// every 64 weights. Several rows share the fields, and one sum each leaves them registers.
+    /// Whole numbers either way, so every `NY` gives the same bits.
+    #[inline(always)]
+    pub(super) unsafe fn dot_ptq<const NY: usize>(x: &[BlockPtq1_0R4], ys: [&[BlockQ8Ternary]; NY], out: &mut [[f32; 4]; NY]) {
+        let (zero, low) = (vdupq_n_s32(0), vdupq_n_u8(0x03));
+        let s8 = |v: uint8x16_t| vreinterpretq_s8_u8(v);
+        let mut acc = [vdupq_n_f32(0.0); NY];
+        for (ib, b) in x.iter().enumerate() {
+            let d = b.d.map(|v| v.to_f32());
+            let d = vld1q_f32(d.as_ptr());
+            let sixteen = |c: usize| vld1q_u8(b.qs.as_ptr().add(16 * c));
+            let mut s = [zero; NY];
+            if NY == 1 {
+                let (fours, sixteens) = (vdupq_n_u8(0x0C), vdupq_n_u8(0x30));
+                let y = &ys[0][ib];
+                let [mut ones, mut by_4, mut by_16] = [zero; 3];
+                for c in 0..8 {
+                    let (w, y) = (sixteen(c), vld1q_s8(y.qs.as_ptr().add(16 * c)));
+                    ones = sdot_lane::<0>(ones, s8(vandq_u8(w, low)), y);
+                    by_4 = sdot_lane::<1>(by_4, s8(vandq_u8(w, fours)), y);
+                    by_16 = sdot_lane::<2>(by_16, s8(vandq_u8(w, sixteens)), y);
+                    // The top field would read as a sign.
+                    ones = sdot_lane::<3>(ones, s8(vshrq_n_u8::<6>(w)), y);
+                }
+                s[0] = vsraq_n_s32::<4>(vsraq_n_s32::<2>(ones, by_4), by_16);
+            } else {
+                for c in 0..8 {
+                    let w = sixteen(c);
+                    let w = [
+                        s8(vandq_u8(w, low)),
+                        s8(vandq_u8(vshrq_n_u8::<2>(w), low)),
+                        s8(vandq_u8(vshrq_n_u8::<4>(w), low)),
+                        s8(vshrq_n_u8::<6>(w)),
+                    ];
+                    for (s, ys) in s.iter_mut().zip(ys) {
+                        let y = vld1q_s8(ys[ib].qs.as_ptr().add(16 * c));
+                        *s = sdot_lane::<0>(*s, w[0], y);
+                        *s = sdot_lane::<1>(*s, w[1], y);
+                        *s = sdot_lane::<2>(*s, w[2], y);
+                        *s = sdot_lane::<3>(*s, w[3], y);
+                    }
+                }
+            }
+            for iy in 0..NY {
+                let y = &ys[iy][ib];
+                // The fields are the weights plus one.
+                let sum = vsubq_s32(s[iy], vdupq_n_s32(y.sum));
+                acc[iy] = vfmaq_f32(acc[iy], vmulq_n_f32(d, y.d), vcvtq_f32_s32(sum));
             }
         }
         for iy in 0..NY {
@@ -3622,6 +3804,8 @@ pub type RepackedQ2K = Repacked<KindQ2K>;
 pub type RepackedQ3K = Repacked<KindQ3K>;
 /// A processor Q8_0 weight, repacked.
 pub type RepackedQ80 = Repacked<KindQ80>;
+/// A processor PTQ1_0 weight, repacked.
+pub type RepackedPtq = Repacked<KindPtq>;
 /// A processor Q5_K weight, repacked.
 pub type RepackedQ5K = Repacked<KindQ5K>;
 
@@ -3757,7 +3941,7 @@ fn repacks(dtype: GgmlDType) -> bool {
     impl ForKind for On {
         type Out = bool;
         fn run<K: Kind>(self) -> bool {
-            K::switch().load(Ordering::Relaxed)
+            K::PAYS_HERE && K::switch().load(Ordering::Relaxed)
         }
     }
     for_kind(dtype, On).unwrap_or(false)
@@ -3961,12 +4145,16 @@ impl<K: Kind> QuantizedType for Repacked<K> {
     }
 
     fn four_rows(&self) -> Option<FourRows<'_>> {
+        // Its readers take the block for its four plain ones' bytes.
+        if std::mem::size_of::<K::Block>() != 4 * std::mem::size_of::<K::Plain>() {
+            return None;
+        }
         Some(FourRows {
             dtype: K::DTYPE,
             rows: self.rows,
             blocks_a_row: self.kb,
             // SAFETY: an interleaved block is its four plain ones' bytes, no padding between
-            // (each kind asserts the sizes equal), so every byte is initialised.
+            // (the sizes are equal), so every byte is initialised.
             bytes: unsafe { std::slice::from_raw_parts(self.as_ptr(), self.storage_size_in_bytes()) },
             beside: &self.beside,
         })
@@ -4221,6 +4409,7 @@ mod tests {
         gives_back::<KindQ5K>(&random_q5k(12 * 2, 8), 12, 2);
         gives_back::<KindQ80>(&weight::<BlockQ8_0>(12, 512, 7), 12, 16);
         gives_back::<KindQ80>(&random_q80(12 * 16, 8), 12, 16);
+        gives_back::<KindPtq>(&weight::<BlockPtq1_0>(12, 512, 7), 12, 4);
     }
 
     /// A file that gives at most so many bytes a call.
@@ -4264,6 +4453,7 @@ mod tests {
         read_as_repacked::<KindQ3K>();
         read_as_repacked::<KindQ5K>();
         read_as_repacked::<KindQ80>();
+        read_as_repacked::<KindPtq>();
     }
 
     /// Repacked parts joined group by group (`QTensor::rows_joined`) are the plain parts'
@@ -4325,6 +4515,7 @@ mod tests {
         joins::<KindQ3K>();
         joins::<KindQ5K>();
         joins::<KindQ80>();
+        joins::<KindPtq>();
         // Parts of two kinds, or a plain part, are not joined here.
         let q4 = RepackedQ4K::new(4, 2, &weight::<BlockQ4K>(4, 512, 1));
         let q6 = RepackedQ6K::new(4, 2, &weight::<BlockQ6K>(4, 512, 1));
@@ -4346,6 +4537,7 @@ mod tests {
             same_bits_at_every_width::<KindQ3K>(&weight::<BlockQ3K>(n, k, 11), n, k);
             same_bits_at_every_width::<KindQ5K>(&weight::<BlockQ5K>(n, k, 11), n, k);
             same_bits_at_every_width::<KindQ80>(&weight::<BlockQ8_0>(n, k, 11), n, k);
+            same_bits_at_every_width::<KindPtq>(&weight::<BlockPtq1_0>(n, k, 11), n, k);
         }
         // Every scale, min and quant, out to the edges of the kernels' integer ranges.
         same_bits_at_every_width::<KindQ4K>(&random_q4k(24 * 4, 12), 24, k);
@@ -4487,6 +4679,7 @@ mod tests {
         one_row::<KindQ2K>(&weight::<BlockQ2K>(24, 1024, 31), 24, 1024);
         one_row::<KindQ3K>(&weight::<BlockQ3K>(24, 1024, 31), 24, 1024);
         one_row::<KindQ80>(&weight::<BlockQ8_0>(24, 1024, 31), 24, 1024);
+        one_row::<KindPtq>(&weight::<BlockPtq1_0>(24, 1024, 31), 24, 1024);
     }
 
     /// `matmul_rows` (the experts' path) gives `matmul_t`'s bits, column-major.
@@ -4517,5 +4710,6 @@ mod tests {
         rows_column_major::<KindQ3K>();
         rows_column_major::<KindQ5K>();
         rows_column_major::<KindQ80>();
+        rows_column_major::<KindPtq>();
     }
 }

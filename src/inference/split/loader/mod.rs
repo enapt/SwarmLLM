@@ -1696,8 +1696,9 @@ static MAY_REPACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// fast, one decoded row 1-4% slower) — from its next load on the processor.
 /// `SWARMLLM_CPU_REPACK=0` is the A/B: the plain layout, as before; `=q4k`
 /// repacks Q4_K weights alone (the A/B of the Q6_K kernel); `=no-q2k`,
-/// `=no-q3k`, `=no-q80`, `=no-q5k` or several, comma-separated, leave that kind
-/// plain (its kernel's A/B).
+/// `=no-q3k`, `=no-q80`, `=no-q5k`, `=no-ptq` or several, comma-separated, leave
+/// that kind plain (its kernel's A/B). PTQ1_0 is repacked on ARM alone
+/// (`repack::Kind::PAYS_HERE`).
 ///
 /// And each is read into large memory pages only while the machine has free
 /// ones (`inference::large_pages`).
@@ -6575,11 +6576,12 @@ mod weight_read_tests {
 /// kernels against the plain ones the same way.
 #[cfg(test)]
 mod repacked_kernel_tests {
+    use candle_core::quantized::grid_quants::BlockPtq1_0;
     use candle_core::quantized::k_quants::{
         matmul, BlockQ2K, BlockQ3K, BlockQ4K, BlockQ5K, BlockQ6K, BlockQ8_0, GgmlType,
     };
     use candle_core::quantized::repack::{
-        Kind, KindQ2K, KindQ3K, KindQ4K, KindQ5K, KindQ6K, KindQ80, Repacked,
+        Kind, KindPtq, KindQ2K, KindQ3K, KindQ4K, KindQ5K, KindQ6K, KindQ80, Repacked,
     };
     use candle_core::quantized::QuantizedType;
 
@@ -6621,7 +6623,7 @@ mod repacked_kernel_tests {
                     let d = half::f16::from_f32(1e-3 * (1.0 + jitter)).to_le_bytes();
                     b[at..at + 2].copy_from_slice(&d);
                 }
-                // SAFETY: BlockQ4K, BlockQ5K, BlockQ6K, BlockQ2K, BlockQ3K and BlockQ8_0 are repr(C) u8 or i8
+                // SAFETY: BlockQ4K, BlockQ5K, BlockQ6K, BlockQ2K, BlockQ3K, BlockQ8_0 and BlockPtq1_0 are repr(C) u8 or i8
                 // arrays and f16s with no padding, so every bit pattern of `size` bytes is a valid block.
                 unsafe { std::ptr::read_unaligned(b.as_ptr() as *const T) }
             })
@@ -6672,10 +6674,11 @@ mod repacked_kernel_tests {
             same_bits_at_every_width::<KindQ3K>(&weight::<BlockQ3K>(n, k, 11), n, k);
             same_bits_at_every_width::<KindQ80>(&weight::<BlockQ8_0>(n, k, 11), n, k);
             same_bits_at_every_width::<KindQ5K>(&weight::<BlockQ5K>(n, k, 11), n, k);
+            same_bits_at_every_width::<KindPtq>(&weight::<BlockPtq1_0>(n, k, 11), n, k);
         }
         // BlockQ4K: d at byte 0, dmin at 2; BlockQ6K: d at 208; BlockQ2K: d at 80, dmin at 82;
         // BlockQ3K: d at 108; BlockQ8_0: d at 0 (its quants every i8, -128 included); BlockQ5K:
-        // d at 0, dmin at 2.
+        // d at 0, dmin at 2; BlockPtq1_0: d at 26.
         same_bits_at_every_width::<KindQ4K>(&random_blocks::<BlockQ4K>(24 * 4, 12, &[0, 2]), 24, k);
         same_bits_at_every_width::<KindQ6K>(&random_blocks::<BlockQ6K>(24 * 4, 12, &[208]), 24, k);
         same_bits_at_every_width::<KindQ2K>(
@@ -6686,32 +6689,42 @@ mod repacked_kernel_tests {
         same_bits_at_every_width::<KindQ3K>(&random_blocks::<BlockQ3K>(24 * 4, 12, &[108]), 24, k);
         same_bits_at_every_width::<KindQ80>(&random_blocks::<BlockQ8_0>(24 * 32, 12, &[0]), 24, k);
         same_bits_at_every_width::<KindQ5K>(&random_blocks::<BlockQ5K>(24 * 4, 12, &[0, 2]), 24, k);
+        same_bits_at_every_width::<KindPtq>(
+            &random_blocks::<BlockPtq1_0>(24 * 8, 12, &[26]),
+            24,
+            k,
+        );
     }
 
-    /// A Q8_0 product is its scalar arithmetic bit for bit — the integer sums are exact and the
-    /// scales are one multiply and one fused multiply-add a block in every kernel — so the
-    /// AVX2 and ARM kernels give the same bits as each other.
+    /// A Q8_0 product, and a PTQ1_0 one, is its scalar arithmetic bit for bit — the integer sums
+    /// are exact and the scales are one multiply and one fused multiply-add a block in every
+    /// kernel — so the AVX2 and ARM kernels give the same bits as each other.
     #[test]
-    fn a_repacked_q8_0_product_is_its_scalar_arithmetic_bit_for_bit() {
+    fn a_repacked_q8_0_or_ptq1_0_product_is_its_scalar_arithmetic_bit_for_bit() {
+        scalar_bit_for_bit::<KindQ80>(0);
+        scalar_bit_for_bit::<KindPtq>(26);
+    }
+
+    fn scalar_bit_for_bit<K: Kind>(scale_at: usize) {
         use candle_core::quantized::repack::repack_rows;
         let (k, n) = (1024, 24);
-        let kb = k / 32;
+        let kb = k / K::Plain::BLCK_SIZE;
         for q in [
-            weight::<BlockQ8_0>(n, k, 11),
-            random_blocks::<BlockQ8_0>(n * kb, 12, &[0]),
+            weight::<K::Plain>(n, k, 11),
+            random_blocks::<K::Plain>(n * kb, 12, &[scale_at]),
         ] {
-            let r = Repacked::<KindQ80>::new(n, kb, &q);
-            let packed = repack_rows::<KindQ80>(n, kb, &q);
+            let r = Repacked::<K>::new(n, kb, &q);
+            let packed = repack_rows::<K>(n, kb, &q);
             let mut rnd = uniform(4);
             let lhs: Vec<f32> = (0..k).map(|_| rnd()).collect();
             let mut got = vec![0f32; n];
             r.matmul_t((1, k, n), &lhs, &mut got).unwrap();
-            let mut ys = vec![BlockQ8_0::zeros(); kb];
-            BlockQ8_0::from_float(&lhs, &mut ys);
+            let mut ys = vec![K::Act::zeros(); kb];
+            K::Act::from_float(&lhs, &mut ys);
             for g in 0..n / 4 {
                 let mut out = [[0f32; 4]; 1];
                 let no_sums: &[[f32; 8]] = &[];
-                KindQ80::dot_scalar::<1>(&packed[g * kb..(g + 1) * kb], [&ys], [no_sums], &mut out);
+                K::dot_scalar::<1>(&packed[g * kb..(g + 1) * kb], [&ys], [no_sums], &mut out);
                 for (kk, v) in out[0].iter().enumerate() {
                     assert_eq!(v.to_bits(), got[4 * g + kk].to_bits(), "row {}", 4 * g + kk);
                 }
@@ -6754,10 +6767,12 @@ mod repacked_kernel_tests {
         }
         let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         let kb = 512 / K::Plain::BLCK_SIZE;
-        for q in [
-            weight::<K::Plain>(12, 512, 7),
-            random_blocks::<K::Plain>(12 * kb, 8, scale_at),
-        ] {
+        let mut plains = vec![weight::<K::Plain>(12, 512, 7)];
+        // PTQ1_0 has several bytes for the same five values: its own come back.
+        if K::DTYPE != candle_core::quantized::GgmlDType::Ptq1_0 {
+            plains.push(random_blocks::<K::Plain>(12 * kb, 8, scale_at));
+        }
+        for q in plains {
             let r = Repacked::<K>::new(12, kb, &q);
             assert_eq!(
                 r.bytes().as_ref(),
@@ -6791,11 +6806,29 @@ mod repacked_kernel_tests {
     }
 
     #[test]
-    fn a_repacked_q2k_q3k_q5k_or_q8_0_weight_gives_back_its_bytes_and_joins_as_its_rows_do() {
+    fn a_repacked_q2k_q3k_q5k_q8_0_or_ptq1_0_weight_gives_back_its_bytes_and_joins_as_its_rows_do()
+    {
         gives_back_and_joins::<KindQ2K>(&[80, 82]);
         gives_back_and_joins::<KindQ3K>(&[108]);
         gives_back_and_joins::<KindQ80>(&[0]);
         gives_back_and_joins::<KindQ5K>(&[0, 2]);
+        gives_back_and_joins::<KindPtq>(&[]);
+    }
+
+    /// Two bits a ternary weight take more than the file's base 3, and the one
+    /// price of a weight in memory says so, where this build repacks it.
+    #[test]
+    fn a_weight_that_grows_in_memory_is_priced_as_it_is_held() {
+        use candle_core::quantized::{repack::bytes_held, GgmlDType};
+        let (rows, kb) = (12usize, 4usize);
+        let q = weight::<BlockPtq1_0>(rows, 128 * kb, 7);
+        let held = Repacked::<KindPtq>::new(rows, kb, &q).storage_size_in_bytes() as u64;
+        let file = std::mem::size_of_val(q.as_slice()) as u64;
+        assert!(held > file);
+        let priced = if KindPtq::PAYS_HERE { held } else { file };
+        assert_eq!(bytes_held(GgmlDType::Ptq1_0, file), priced);
+        assert_eq!(bytes_held(GgmlDType::Q4K, 144), 144);
+        assert_eq!(bytes_held(GgmlDType::F16, 3), 3);
     }
 
     #[test]
@@ -6816,7 +6849,7 @@ mod repacked_kernel_tests {
                 .map(|(d, _)| repack::kind_token(*d).unwrap())
                 .collect()
         };
-        let every = ["q4k", "q6k", "q2k", "q3k", "q5k", "q80"];
+        let every = ["q4k", "q6k", "q2k", "q3k", "q5k", "q80", "ptq"];
         for all in ["", "1", "all"] {
             assert_eq!(on(all), every, "{all:?}");
             assert!(RepackKinds::read(all).any, "{all:?}");
@@ -6831,7 +6864,7 @@ mod repacked_kernel_tests {
             rest.remove(i);
             assert_eq!(on(&format!("no-{kind}")), rest, "no-{kind}");
         }
-        assert_eq!(on("no-q2k, no-q3k"), ["q4k", "q6k", "q5k", "q80"]);
+        assert_eq!(on("no-q2k, no-q3k"), ["q4k", "q6k", "q5k", "q80", "ptq"]);
     }
 
     /// Every kind in the one list (`repack::KINDS`, what `for_products` and `joined` dispatch
@@ -6857,6 +6890,7 @@ mod repacked_kernel_tests {
         rows_column_major::<KindQ3K>();
         rows_column_major::<KindQ80>();
         rows_column_major::<KindQ5K>();
+        rows_column_major::<KindPtq>();
     }
 
     /// The Mac download is built for `aarch64-apple-darwin`, whose default target has

@@ -81,7 +81,6 @@ pub use self::executor::{Capture, SkipBridge};
 #[cfg(any(feature = "candle-cuda", test))]
 #[cfg(test)]
 pub(crate) use self::gguf_meta::table_home_is_the_machine;
-pub(crate) use self::gguf_meta::tensor_byte_size;
 pub(crate) use self::gguf_meta::{
     bank_shape, banked_expert_bytes, host_resident, kv_layers, kv_sources, layer_is_recurrent,
     query_scale, routed_expert_bytes, segment_tensor, token_table_in_system_memory, BankShape,
@@ -93,6 +92,7 @@ pub use self::gguf_meta::{
     ModelRefusal, SidecarSpec, TensorLocation, ROPE_FREQS_FILENAME, TIED_OUTPUT_FILENAME,
     UNREADABLE_GGML_TYPES, UNREADABLE_QUANTIZATION,
 };
+pub(crate) use self::gguf_meta::{tensor_byte_size, tensor_bytes_in_memory};
 pub use self::kv_cache::{KvCacheStore, KvHome, KvOccupancy};
 pub(crate) use self::learned::{LearnedGuesser, LearnedShape};
 pub use self::loader::repack_processor_weights_here;

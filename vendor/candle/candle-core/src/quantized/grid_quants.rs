@@ -1354,6 +1354,69 @@ const fn digit_of(i: usize) -> (usize, usize) {
     }
 }
 
+/// 128 activations at eight bits under one scale, in their order, and that scale.
+fn rounded(xs: &[f32]) -> ([i8; QK_TERNARY], f32) {
+    // Eight at a time, which the compiler makes one register of.
+    let mut most = [0f32; 8];
+    for xs in xs.chunks_exact(8) {
+        for (most, x) in most.iter_mut().zip(xs) {
+            let x = x.abs();
+            *most = if x > *most { x } else { *most };
+        }
+    }
+    let d = most.into_iter().fold(0f32, f32::max) / 127.0;
+    let id = if d > 0.0 { 1.0 / d } else { 0.0 };
+    let mut q = [0i8; QK_TERNARY];
+    for (q, x) in q.iter_mut().zip(xs) {
+        *q = (x * id).round_ties_even() as i32 as i8;
+    }
+    (q, d)
+}
+
+/// The same 128 as they are and their sum: what the repacked kernel reads (`repack::KindPtq`).
+#[derive(Debug, Clone, PartialEq)]
+#[repr(C)]
+pub struct BlockQ8Ternary {
+    pub(super) qs: [i8; QK_TERNARY],
+    pub(super) sum: i32,
+    pub(super) d: f32,
+}
+
+impl GgmlType for BlockQ8Ternary {
+    /// Never stored, as [`BlockQ8Digits`].
+    const DTYPE: GgmlDType = GgmlDType::Q8_0;
+    const BLCK_SIZE: usize = QK_TERNARY;
+    type VecDotType = Self;
+
+    fn to_float(xs: &[Self], ys: &mut [f32]) {
+        for (x, ys) in xs.iter().zip(ys.chunks_exact_mut(QK_TERNARY)) {
+            for (y, &q) in ys.iter_mut().zip(&x.qs) {
+                *y = f32::from(q) * x.d;
+            }
+        }
+    }
+
+    fn from_float(xs: &[f32], ys: &mut [Self]) {
+        debug_assert_eq!(xs.len(), ys.len() * QK_TERNARY);
+        for (xs, y) in xs.chunks_exact(QK_TERNARY).zip(ys) {
+            (y.qs, y.d) = rounded(xs);
+            y.sum = y.qs.iter().map(|&q| i32::from(q)).sum();
+        }
+    }
+
+    fn vec_dot(n: usize, xs: &[Self], ys: &[Self]) -> f32 {
+        Self::vec_dot_unopt(n, xs, ys)
+    }
+
+    fn vec_dot_unopt(n: usize, xs: &[Self], ys: &[Self]) -> f32 {
+        let block = |(x, y): (&Self, &Self)| {
+            let sum: i32 = x.qs.iter().zip(&y.qs).map(|(&a, &b)| i32::from(a) * i32::from(b)).sum();
+            sum as f32 * x.d * y.d
+        };
+        xs.iter().zip(ys).take(n / QK_TERNARY).map(block).sum()
+    }
+}
+
 /// 128 activations at eight bits under one scale, laid where a PTQ1_0 block's digits come out.
 ///
 /// The bytes of a PTQ1_0 block are multiplied by 3 four times over and every byte gives a value
@@ -1394,20 +1457,8 @@ impl GgmlType for BlockQ8Digits {
     fn from_float(xs: &[f32], ys: &mut [Self]) {
         debug_assert_eq!(xs.len(), ys.len() * QK_TERNARY);
         for (xs, y) in xs.chunks_exact(QK_TERNARY).zip(ys) {
-            // Eight at a time, which the compiler makes one register of.
-            let mut most = [0f32; 8];
-            for xs in xs.chunks_exact(8) {
-                for (most, x) in most.iter_mut().zip(xs) {
-                    let x = x.abs();
-                    *most = if x > *most { x } else { *most };
-                }
-            }
-            y.d = most.into_iter().fold(0f32, f32::max) / 127.0;
-            let id = if y.d > 0.0 { 1.0 / y.d } else { 0.0 };
-            let mut q = [0i8; QK_TERNARY];
-            for (q, x) in q.iter_mut().zip(xs) {
-                *q = (x * id).round_ties_even() as i32 as i8;
-            }
+            let q;
+            (q, y.d) = rounded(xs);
             for (digit, laid) in y.qs.iter_mut().enumerate() {
                 *laid = [0; 32];
                 laid[..16].copy_from_slice(&q[16 * digit..][..16]);
@@ -1453,11 +1504,29 @@ impl BlockPtq1_0 {
         ((u16::from(byte.wrapping_mul(POWERS_OF_3[n])) * 3) >> 8) as i8 - 1
     }
 
+    /// Its scale, and its values plus one in their order.
+    pub(super) fn digits(&self) -> (f16, [u8; QK_TERNARY]) {
+        let mut out = [0u8; QK_TERNARY];
+        for (n, power) in POWERS_OF_3.into_iter().enumerate() {
+            let take = |out: &mut [u8], bytes: &[u8]| {
+                for (out, byte) in out.iter_mut().zip(bytes) {
+                    *out = ((u16::from(byte.wrapping_mul(power)) * 3) >> 8) as u8;
+                }
+            };
+            take(&mut out[16 * n..][..16], &self.qs[..16]);
+            take(&mut out[80 + 8 * n..][..8], &self.qs[16..]);
+            if n < 4 {
+                take(&mut out[120 + 2 * n..][..2], &self.qh);
+            }
+        }
+        (self.d, out)
+    }
+
     /// The block whose value `i` is `digit(i)` less one. The first of a byte's digits is its
     /// highest, and the byte a fraction of 256 that rounds up (llama.cpp
     /// `quantize_row_tq1_0_ref`): one of four digits is one of five with none.
     #[inline(always)]
-    fn of(d: f16, digits: &[u8; QK_TERNARY]) -> Self {
+    pub(super) fn of(d: f16, digits: &[u8; QK_TERNARY]) -> Self {
         // Every digit's share, then `ceil(q * 256 / 243)`.
         let whole = |q: u8| q + ((u16::from(q) * 13 + 242) / 243) as u8;
         let share = [81u8, 27, 9, 3, 1];

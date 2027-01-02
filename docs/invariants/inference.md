@@ -1289,7 +1289,7 @@ arithmetic of ik's VNNI branch over `maddubs`: the mins (Q2_K) or the 4 the quan
 the scale) come off through the activation's sums per 16, every sub-block scale is applied as an integer, and the
 block reaches the accumulator in one or two float multiply-adds at every width — ik's non-VNNI branch applies the
 activation's scale another way at one row. The ARM kernels are ik's as they are (no one-row case). Tests: the same
-three for each kind plus `a_repacked_q2k_q3k_q5k_or_q8_0_weight_gives_back_its_bytes_and_joins_as_its_rows_do`, in
+three for each kind plus `a_repacked_q2k_q3k_q5k_q8_0_or_ptq1_0_weight_gives_back_its_bytes_and_joins_as_its_rows_do`, in
 `split::loader`'s `repacked_kernel_tests` (the vendored module's own tests are not run by the workspace); red with a one-row special case, two quant shifts swapped, a mins
 shuffle swapped (Q2_K) or a wrong high-bit shift or offset (Q3_K) planted on x86, and under QEMU `max`
 (`~/swarmllm-ref/armtest-q2`) red with two `SDOT` lanes swapped, a mins lane or a high-bit or scale field wrong;
@@ -1322,7 +1322,7 @@ the activation's four bytes by an in-lane `shuffle_epi32` and ARM the same bytes
 activation's block (`Kind::Act`: Q8_K for a k-quant, our `BlockQ8_0` here — ik's Q8_2 carries a bf16 scale) and
 `Kind::sums` (Q4_K's only; the other kinds no longer pay for sums they never read). A block's integer sum is exact
 and its scales are one multiply and one fused multiply-add in every kernel, so x86, ARM and the scalar reference give
-the SAME bits (`a_repacked_q8_0_product_is_its_scalar_arithmetic_bit_for_bit`). Why: ik converts Q8_0 to its
+the SAME bits (`a_repacked_q8_0_or_ptq1_0_product_is_its_scalar_arithmetic_bit_for_bit`). Why: ik converts Q8_0 to its
 interleaved layout for every product of ≥ 64 rows even without `-rtr` (`iqk_mul_mat.cpp:694-714`, `-rtr 1` adds
 nothing): it read Qwen2.5-1.5B Q8_0's 512-token prompt at 139-143 tok/s against our plain 95 (`n1209/q8_size.sh`).
 Measured (`n1209/q80_ab.sh`: `prefill_bench`, one binary, `=no-q80` vs all, ABBA, 4 threads, live node stopped, 0

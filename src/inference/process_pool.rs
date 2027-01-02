@@ -5819,7 +5819,7 @@ fn geometry_off_the_header(
     let shard_bytes: u64 = ct
         .tensor_infos
         .values()
-        .map(crate::inference::split::tensor_byte_size)
+        .map(crate::inference::split::tensor_bytes_in_memory)
         .sum();
 
     // Is this an UNQUANTIZED checkpoint? Read it off the largest tensor,
@@ -5871,7 +5871,7 @@ fn geometry_off_the_header(
         .map(|(name, info)| {
             (
                 name.as_str(),
-                crate::inference::split::tensor_byte_size(info),
+                crate::inference::split::tensor_bytes_in_memory(info),
             )
         })
         .collect();
