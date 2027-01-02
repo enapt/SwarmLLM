@@ -6675,6 +6675,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- A fine-tune whose name does not say what it was made from was written without a drafter — BUILT 2027-01-02: it takes its base's, by the shape it kept (1.06-1.95 times as fast on two fine-tunes of Qwen3.5 9B, one card) → `docs/invariants/inference.md` § "A fine-tune takes its base's drafter"
 - A computer refused a model that fitted the room it had told the swarm of two seconds before, its free memory having moved by 70 MB — FIXED 2027-01-02 (`RamBudget::kept_word_mb`) → `docs/invariants/scheduling.md` § "A peer advertises the memory it will HONOUR"
 - #839 — The swarm's largest card was offered as none, NVIDIA's library giving no reading — FIXED in v0.3.374, read 2027-01-02 14:03Z on that computer: `card_unread` 18 (its owner has to restart it; until then no temperature holds work back there), 10,206 MB offered, 16 of its 21 layers of Qwen4 35B-A3B on the card at 0.77 ms each → `docs/invariants/memory.md` "A card that works and that the library does not read"
 - #840 — A file opened with `--model` on a graphics card build: a prompt past 2,048 tokens ended the whole node, and every reply waited for a cache as long as the longest conversation — FIXED 2027-01-02 (a one-word reply 2.2 s → 0.2, a 14,400-token question from a crash, then 74 s, to 6.1 s) → `docs/invariants/inference.md` § "The bundled llama.cpp"

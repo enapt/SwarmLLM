@@ -21,7 +21,7 @@ pub(crate) mod room_lost;
 mod scoring;
 mod target_hold;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 pub(crate) mod unused;
 pub mod vram;
 mod whole_runs;

@@ -10526,6 +10526,43 @@ six to nine replies, all gained.
 
 Single questions differ by up to a fifth between two runs of one file, more than the files do. A computer that holds the Q8_0 keeps it: it works, and nothing is downloaded twice.
 
+## A fine-tune takes its base's drafter (2027-01-02)
+
+**What it replaces.** A drafter was found by the model's name alone. Uploads whose name adds only a quantisation or says that refusals were taken out were matched (`the_model_it_is`); every other
+fine-tune found none. Of ten popular fine-tunes of Qwen4 35B A3B whose headers could be read on HuggingFace, seven are called "Merged_Bf16", "Hf", "Export", "Source" or the like, and five of those
+seven name no base model either; one of them has been downloaded 1.15 million times.
+
+**What a fine-tune keeps.** Training further changes no shape, so the header still says which model it was: architecture, width, layers (a next-token block left out) and `rope.freq_base`. Each pin states
+all four, read off a real header of its target the same day. `rope.freq_base` is what parts Llama 3.1 8B (500,000) from Mistral 7B (1,000,000), whose width, layers and architecture are the same.
+Qwen3.6 27B and Qwen3.8 27B are one shape, and so are Qwen3.5 35B, Qwen3.6 35B and Ornith 1.5 35B: there the pin whose words the header's name or the file's name shares the most is taken, then the first
+of the table. A word without a letter does not count, since "2" and "1.5" are versions of anything.
+
+**Measured** (RTX 3070 Laptop, v0.3.374, six questions of 200 words, one run each, tok/s; "none" is the guess head in the file, which both models carry):
+
+| Model, beside it | story | code | explanation | summary of a long text | list from it | question on it |
+|---|---|---|---|---|---|---|
+| DeepSeek V4.1 Flash distilled into Qwen3.5 9B, none | 75.1 | 90.9 | 102.9 | 98.4 | 100.7 | 107.7 |
+| … Qwen3.5 9B's drafter | 79.8 | 177.3 | 157.3 | 119.9 | 126.6 | 137.4 |
+| … gain | 1.06x | 1.95x | 1.53x | 1.22x | 1.26x | 1.28x |
+| Ornith 1.5 9B, none | 77.0 | 81.4 | 66.8 | 73.0 | 91.7 | 76.8 |
+| … Qwen3.5 9B's drafter | 91.8 | 149.2 | 101.3 | 132.8 | 140.5 | 115.9 |
+| … gain | 1.19x | 1.83x | 1.52x | 1.82x | 1.53x | 1.51x |
+| … Ornith's own drafter | 106.1 | 156.2 | 112.8 | 157.4 | 191.8 | 101.6 |
+| … gain | 1.38x | 1.92x | 1.69x | 2.16x | 2.09x | 1.32x |
+
+The base's drafter wrote faster than the file's own head on all twelve. A drafter trained for the fine-tune itself was better on five of Ornith's six, so a pin by name still comes first. Two models of one
+family are all that was measured; the other families rest on the same reasoning and on the rule that sets a bad guesser aside.
+
+**What a wrong match costs.** The download (0.2 to 2 GB, under the same disk reserve and metered hold as any drafter) and its place on the card while the model is loaded. What it guesses is checked like
+any guess, so no reply changes, and one that writes slower than plain steps is set aside.
+
+**Left out.** Weights stored turned (`GgufTensorMeta::turned`): those are a model made over, with drafters of their own. A model with layers taken out has another layer count and matches nothing.
+
+**Prior art.** RelaySpec (arXiv 2612.46444) finds that a drafter not adapted at all still pays on fine-tunes of its target, and that refitting its input map to the fine-tune adds 1.40x; that refit
+is not built. llama.cpp, LM Studio and SGLang leave the pairing to the user.
+
+Test `a_fine_tune_takes_the_drafter_of_the_model_it_kept_the_shape_of`.
+
 ## A block drafter's draft on a card is some thirty launches a layer fewer (2027-01-02)
 
 **Where a draft's time went.** A draft of Ternary Bonsai 2 9B's DFlash 2 took 17-18 ms on an RTX 3070 Laptop, as long as the check of
@@ -14779,7 +14816,7 @@ A DFlash drafter (`block_drafter.gguf` beside a WHOLE model) is loaded by **`spl
 
 - **Split** (stage 3): beside the coordinator's FIRST segment (range starts at layer 0, head part on disk, `loader::shards::drafter_head_info`), fed the rows the segments send back (`arch-network.md` § "A block drafter's rows come back") by the n-gram loop (`pipeline::block_draft::SplitBlockDrafter`, γ 0 included), joined by `model_worker::block_rows_for_the_drafter` (contiguous: `fc` refuses a strided join); a gap or refusal stops it for the reply. **Priced as one computer's**: own step, own line from checks only (`dsd_controller::Step::OverTheChecksRoute`), probed again after `FIRST_PROBE_AFTER` declines (`arch-scheduling.md` § "Speculation that does not pay").
 
-- **Fetched by a PIN** (stage 6, `model::huggingface::block_drafter`): `general.name` folded, architecture and width → one repo, file, size, SHA-256 (`pinned_for`), never a name search; ≤ `MOST_DRAFTER_BYTES` (2 GiB), after `metered_hold` and the disk reserve; only when NEITHER end is held (`Ends::Gone`).
+- **Fetched by a PIN** (stage 6, `model::huggingface::block_drafter`): `general.name` folded, architecture and width → one repo, file, size, SHA-256 (`pinned_for`), or for a fine-tune the shape it kept (§ "A fine-tune takes its base's drafter"), never a name search; ≤ `MOST_DRAFTER_BYTES` (2 GiB), after `metered_hold` and the disk reserve; only when NEITHER end is held (`Ends::Gone`).
 
 ### A drafter file the loader does not wholly read is refused by name (gpt-oss, 2026-12-02)
 

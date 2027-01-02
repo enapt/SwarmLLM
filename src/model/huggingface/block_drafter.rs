@@ -9,12 +9,13 @@
 //! llama.cpp takes `-md`, LM Studio has the user pick one of the same
 //! vocabulary, SGLang `--speculative-draft-model-path` (searched 2026-11-08).
 //! So the pairing is ours, and it is a PIN, never a search: each entry names
-//! its target by the header's `general.name` and width, and the file by its
-//! repository, size and SHA-256 as HuggingFace lists them — a byte that
-//! differs is refused (Ollama's `verifyBlob`, #422's rule). A wrong pairing
-//! costs nothing past the download: the loader refuses a drafter of another
-//! width, layer count or token table, and a drafter that guesses badly is set
-//! aside by what it writes (`arch-scheduling.md` § "Speculation that does not
+//! its target by the header's `general.name` and width, or for a fine-tune by
+//! the shape it kept ([`of_the_same_shape`]), and the file by its repository,
+//! size and SHA-256 as HuggingFace lists them — a byte that differs is refused
+//! (Ollama's `verifyBlob`, #422's rule). A wrong pairing costs nothing past the
+//! download: the loader refuses a drafter of another width, one that reads a
+//! layer the model has not, or whose mask is past the token table, and a
+//! drafter that guesses badly is set aside by what it writes (`arch-scheduling.md` § "Speculation that does not
 //! pay").
 
 use crate::daemon::state::SharedState;
@@ -30,6 +31,11 @@ pub(crate) struct PinnedDrafter {
     pub target_architecture: &'static str,
     /// The target's `embedding_length` — the drafter's own, by construction.
     pub target_width: usize,
+    /// The target's layers, a next-token block left out, and its
+    /// `rope.freq_base`: with the two above, what a fine-tune of it keeps
+    /// ([`of_the_same_shape`]).
+    pub target_blocks: usize,
+    pub target_rope: u32,
     pub repo: &'static str,
     pub file: &'static str,
     pub size_bytes: u64,
@@ -46,6 +52,8 @@ const QWEN36_35B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen3.6 35B A3B",
     target_architecture: "qwen35moe",
     target_width: 2048,
+    target_blocks: 40,
+    target_rope: 10_000_000,
     repo: "Anbeeld/Qwen3.6-35B-A3B-DFlash-GGUF",
     file: "qwen36-35b-a3b-dflash-Q8_0.gguf",
     size_bytes: 421_060_320,
@@ -56,6 +64,8 @@ const QWEN36_27B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen3.6 27B",
     target_architecture: "qwen35",
     target_width: 5120,
+    target_blocks: 64,
+    target_rope: 10_000_000,
     repo: "Anbeeld/Qwen3.6-27B-DFlash-GGUF",
     file: "Qwen3.6-27B-DFlash-Q8_0.gguf",
     size_bytes: 1_849_481_312,
@@ -66,6 +76,8 @@ const QWEN38_27B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen3.8 27B",
     target_architecture: "qwen35",
     target_width: 5120,
+    target_blocks: 64,
+    target_rope: 10_000_000,
     repo: "z-lab/Qwen3.8-27B-DFlash2-GGUF",
     file: "Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
     size_bytes: 1_143_006_816,
@@ -79,6 +91,8 @@ const QWEN35_9B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen3.5 9B",
     target_architecture: "qwen35",
     target_width: 4096,
+    target_blocks: 32,
+    target_rope: 10_000_000,
     repo: "Anbeeld/Qwen3.5-9B-DFlash-GGUF",
     file: "qwen35-9b-dflash-Q4_K_M.gguf",
     size_bytes: 765_959_872,
@@ -91,6 +105,8 @@ const QWEN35_4B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen3.5 4B",
     target_architecture: "qwen35",
     target_width: 2560,
+    target_blocks: 32,
+    target_rope: 10_000_000,
     repo: "Anbeeld/Qwen3.5-4B-DFlash-GGUF",
     file: "qwen35-4b-dflash-Q4_K_M.gguf",
     size_bytes: 381_456_064,
@@ -101,6 +117,8 @@ const QWEN35_35B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen3.5 35B A3B",
     target_architecture: "qwen35moe",
     target_width: 2048,
+    target_blocks: 40,
+    target_rope: 10_000_000,
     repo: "Anbeeld/Qwen3.5-35B-A3B-DFlash-GGUF",
     file: "Qwen3.5-35B-A3B-DFlash-Q8_0.gguf",
     size_bytes: 421_060_928,
@@ -114,6 +132,8 @@ const QWEN3_14B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen3 14B",
     target_architecture: "qwen3",
     target_width: 5120,
+    target_blocks: 40,
+    target_rope: 1_000_000,
     repo: "oneiron-dev/Qwen3-14B-DFlash2-GGUF",
     file: "qwen3-14b-dflash2-Q4_K_M.gguf",
     size_bytes: 1_110_237_248,
@@ -129,6 +149,8 @@ const QWEN3_8B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen3 8B",
     target_architecture: "qwen3",
     target_width: 4096,
+    target_blocks: 36,
+    target_rope: 1_000_000,
     repo: "oneiron-dev/Qwen3-8B-DFlash2-GGUF",
     file: "qwen3-8b-dflash2-Q4_K_M.gguf",
     size_bytes: 692_674_528,
@@ -139,6 +161,8 @@ const QWEN3_4B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen3 4B",
     target_architecture: "qwen3",
     target_width: 2560,
+    target_blocks: 36,
+    target_rope: 1_000_000,
     repo: "oneiron-dev/Qwen3-4B-DFlash2-GGUF",
     file: "qwen3-4b-dflash2-v2-swa-Q4_K_M.gguf",
     size_bytes: 376_295_584,
@@ -158,6 +182,8 @@ const QWEN35_2B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen3.5 2B",
     target_architecture: "qwen35",
     target_width: 2048,
+    target_blocks: 24,
+    target_rope: 10_000_000,
     repo: "oneiron-dev/Qwen3.5-2B-DFlash2-GGUF",
     file: "qwen3.5-2b-dflash2-Q4_K_M.gguf",
     size_bytes: 217_536_448,
@@ -168,6 +194,8 @@ const QWEN3_17B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen3 1.7B",
     target_architecture: "qwen3",
     target_width: 2048,
+    target_blocks: 28,
+    target_rope: 1_000_000,
     repo: "oneiron-dev/Qwen3-1.7B-DFlash2-GGUF",
     file: "qwen3-1.7b-dflash2-Q4_K_M.gguf",
     size_bytes: 185_309_440,
@@ -182,6 +210,8 @@ const MUSE_GLIMMER_15_30B: PinnedDrafter = PinnedDrafter {
     target_name: "Muse Glimmer 1.5 30B",
     target_architecture: "muse-glimmer",
     target_width: 6656,
+    target_blocks: 52,
+    target_rope: 500_000,
     repo: "AtomicChat/Muse-Glimmer-1.5-30B-GGUF",
     file: "dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
     size_bytes: 1_573_620_736,
@@ -197,6 +227,8 @@ const ORNITH_15_9B: PinnedDrafter = PinnedDrafter {
     target_name: "Ornith 1.5 9B",
     target_architecture: "qwen35",
     target_width: 4096,
+    target_blocks: 32,
+    target_rope: 10_000_000,
     repo: "aminya/Ornith-1.5-9B-DFlash-GGUF",
     file: "Ornith-1.5-9B-DFlash-Q4_K_M.gguf",
     size_bytes: 765_960_448,
@@ -211,6 +243,8 @@ const ORNITH_15_35B: PinnedDrafter = PinnedDrafter {
     target_name: "Ornith 1.5 35B",
     target_architecture: "qwen35moe",
     target_width: 2048,
+    target_blocks: 40,
+    target_rope: 10_000_000,
     repo: "oneiron-dev/Ornith-1.5-35B-A3B-DFlash2-GGUF",
     file: "ornith-1.5-35b-a3b-dflash2-Q4_K_M.gguf",
     size_bytes: 314_975_936,
@@ -231,6 +265,8 @@ const INKLING_2_MINI: PinnedDrafter = PinnedDrafter {
     target_name: "Inkling 2 Mini",
     target_architecture: "inkling2_loop",
     target_width: 2304,
+    target_blocks: 24,
+    target_rope: 10_000,
     repo: "maternion/Inkling-2-Mini-DFlash2-GGUF",
     file: "Inkling-2-Mini-DFlash2-Draft-Q4_K_M.gguf",
     size_bytes: 299_939_232,
@@ -244,6 +280,8 @@ const QWEN4_35B: PinnedDrafter = PinnedDrafter {
     target_name: "Qwen4 35B A3B",
     target_architecture: "qwen4exp",
     target_width: 2048,
+    target_blocks: 40,
+    target_rope: 10_000_000,
     repo: "unsloth/Qwen4-35B-A3B-GGUF",
     file: "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf",
     size_bytes: 240_357_440,
@@ -258,6 +296,8 @@ const TERNARY_BONSAI_2_9B: PinnedDrafter = PinnedDrafter {
     target_name: "Ternary Bonsai 2 9B",
     target_architecture: "qwen35",
     target_width: 4096,
+    target_blocks: 32,
+    target_rope: 10_000_000,
     repo: "prism-ml/Ternary-Bonsai-2-9B-gguf",
     file: "Ternary-Bonsai-2-9B-DFlash2-Q8_0.gguf",
     size_bytes: 1_574_233_856,
@@ -271,6 +311,8 @@ const TERNARY_BONSAI_25_27B: PinnedDrafter = PinnedDrafter {
     target_name: "Ternary Bonsai 2.5 27B",
     target_architecture: "qwen35",
     target_width: 5120,
+    target_blocks: 64,
+    target_rope: 10_000_000,
     repo: "I3lueee/Bonsai-2.5-27B-DFlash2-b16-helper-GGUF",
     file: "Bonsai25-DFlash2-b16-r16-Q4_K_M.gguf",
     size_bytes: 1_143_006_144,
@@ -291,8 +333,12 @@ const TERNARY_BONSAI_25_27B: PinnedDrafter = PinnedDrafter {
 /// target's own; the 26B-A4B's and 31B's state neither (converted before
 /// llama.cpp's PR #29802) and are embedded as their target embeds, √hidden —
 /// the scale that PR measured kept more.
+///
+/// Of pins of one shape the first is taken for a fine-tune whose name says nothing
+/// ([`of_the_same_shape`]): the model most are made from, before one that is a fine-tune itself.
 pub(crate) const PINNED: &[PinnedDrafter] = &[
     QWEN36_35B,
+    QWEN38_27B,
     QWEN36_27B,
     QWEN35_9B,
     QWEN35_4B,
@@ -317,6 +363,8 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
         target_name: "Meta Llama 3.1 8B Instruct",
         target_architecture: "llama",
         target_width: 4096,
+        target_blocks: 32,
+        target_rope: 500_000,
         repo: "nerun/Llama-3.1-8B-Instruct-DFlash-GGUF",
         file: "Llama-3.1-8B-Instruct-DFlash-Q4_K_M.gguf",
         size_bytes: 625_968_608,
@@ -326,6 +374,8 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
         target_name: "Qwen3.5 122B A10B",
         target_architecture: "qwen35moe",
         target_width: 3072,
+        target_blocks: 48,
+        target_rope: 10_000_000,
         repo: "Anbeeld/Qwen3.5-122B-A10B-DFlash-GGUF",
         file: "Qwen3.5-122B-A10B-DFlash-Q8_0.gguf",
         size_bytes: 833_339_712,
@@ -335,6 +385,8 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
         target_name: "Qwen3.5 397B A17B",
         target_architecture: "qwen35moe",
         target_width: 4096,
+        target_blocks: 60,
+        target_rope: 10_000_000,
         repo: "Anbeeld/Qwen3.5-397B-A17B-DFlash-GGUF",
         file: "Qwen3.5-397B-A17B-DFlash-Q8_0.gguf",
         size_bytes: 1_383_768_384,
@@ -344,6 +396,8 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
         target_name: "Gemma 4 12B It",
         target_architecture: "gemma4",
         target_width: 3840,
+        target_blocks: 48,
+        target_rope: 1_000_000,
         repo: "Anbeeld/gemma4-12B-it-DFlash-GGUF",
         file: "gemma4-12B-it-DFlash-Q8_0.gguf",
         size_bytes: 788_890_592,
@@ -353,6 +407,8 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
         target_name: "Gemma 4 26B A4B It",
         target_architecture: "gemma4",
         target_width: 2816,
+        target_blocks: 30,
+        target_rope: 1_000_000,
         repo: "Anbeeld/gemma-4-26B-A4B-it-DFlash-GGUF",
         file: "gemma4-26b-a4b-it-dflash-Q8_0.gguf",
         size_bytes: 472_433_632,
@@ -362,12 +418,13 @@ pub(crate) const PINNED: &[PinnedDrafter] = &[
         target_name: "Gemma 4 31B It",
         target_architecture: "gemma4",
         target_width: 5376,
+        target_blocks: 60,
+        target_rope: 1_000_000,
         repo: "Anbeeld/gemma-4-31B-it-DFlash-GGUF",
         file: "gemma4-31b-it-dflash-Q8_0.gguf",
         size_bytes: 1_647_944_672,
         sha256: "703529e40dc132fca3992a151c5e78d7644c377da48f433c5360560764d9b957",
     },
-    QWEN38_27B,
 ];
 
 /// Gemma 4's own helpers (#745, `split::shared_kv_head`), Q8_0 conversions of
@@ -379,6 +436,8 @@ pub(crate) const HELPERS: &[PinnedDrafter] = &[
         target_name: "Gemma 4 12B It",
         target_architecture: "gemma4",
         target_width: 3840,
+        target_blocks: 48,
+        target_rope: 1_000_000,
         repo: "ggufvault/gemma-4-12B-it-assistant-GGUF",
         file: "gemma-4-12B-it-assistant-Q8_0.gguf",
         size_bytes: 465_109_248,
@@ -388,6 +447,8 @@ pub(crate) const HELPERS: &[PinnedDrafter] = &[
         target_name: "Gemma 4 26B A4B It",
         target_architecture: "gemma4",
         target_width: 2816,
+        target_blocks: 30,
+        target_rope: 1_000_000,
         repo: "AtomicChat/gemma-4-26B-A4B-it-assistant-GGUF",
         file: "gemma-4-26B-A4B-it-assistant.Q8_0.gguf",
         size_bytes: 461_766_880,
@@ -397,6 +458,8 @@ pub(crate) const HELPERS: &[PinnedDrafter] = &[
         target_name: "Gemma 4 31B It",
         target_architecture: "gemma4",
         target_width: 5376,
+        target_blocks: 60,
+        target_rope: 1_000_000,
         repo: "AtomicChat/gemma-4-31B-it-assistant-GGUF",
         file: "gemma-4-31B-it-assistant.Q8_0.gguf",
         size_bytes: 514_687_200,
@@ -414,6 +477,8 @@ pub(crate) const AT_THE_END: &[PinnedDrafter] = &[
         target_name: "gpt-oss-20b",
         target_architecture: "gpt-oss",
         target_width: 2880,
+        target_blocks: 24,
+        target_rope: 150_000,
         repo: "EntityDeletr/gpt-oss-20b-DFlash-GGUF",
         file: "gpt-oss-20b-DFlash.gguf",
         size_bytes: 598_561_600,
@@ -421,8 +486,8 @@ pub(crate) const AT_THE_END: &[PinnedDrafter] = &[
     },
     QWEN36_35B,
     QWEN35_35B,
-    QWEN36_27B,
     QWEN38_27B,
+    QWEN36_27B,
     QWEN35_9B,
     QWEN35_4B,
     QWEN3_14B,
@@ -572,6 +637,76 @@ fn pinned_for(
     })
 }
 
+/// Of `pins` the one made for a model of this one's shape — architecture, width, layers and
+/// rotation base — where its name told nothing ([`pinned_for_model`]): a fine-tune keeps all four
+/// and seldom says what it was made from. Of ten popular fine-tunes of Qwen4 35B A3B whose headers
+/// could be read, seven are called "Merged_Bf16", "Hf", "Export" or the like, and five of those
+/// name no base model either (read 2027-01-02). Of several of one shape the one whose name shares
+/// the most words with the model's, then the first. A word without a letter is a version, which
+/// any name may hold: "2" is no sign of Ternary Bonsai 2 9B.
+///
+/// A DeepSeek distillation of Qwen3.5 9B (110,000 downloads) kept 2.6-6.2 words a check with the
+/// 9B's own drafter and wrote 1.06-1.95 times as fast as with the guess head in its file; Ornith
+/// 1.5 9B 1.19-1.83 times (`docs/invariants/inference.md` § "A fine-tune takes its base's
+/// drafter"). One that strayed too far costs the download: its drafter is set aside by what it
+/// writes.
+///
+/// Not a model whose weights are turned: those are another model's, made over, and have their own.
+///
+/// Prior art: RelaySpec (arXiv 2612.46444) finds an unadapted drafter still pays on fine-tunes of
+/// its target; llama.cpp, LM Studio and SGLang leave the pairing to the user.
+fn of_the_same_shape(
+    pins: &'static [PinnedDrafter],
+    model_id: &ModelId,
+    meta: &crate::inference::split::GgufTensorMeta,
+) -> Option<&'static PinnedDrafter> {
+    if meta.turned {
+        return None;
+    }
+    let said: std::collections::HashSet<String> = meta
+        .model_name
+        .iter()
+        .chain([&model_id.0])
+        .flat_map(|name| name.split(|c: char| !c.is_ascii_alphanumeric() && c != '.'))
+        .map(folded)
+        .collect();
+    let shared = |p: &PinnedDrafter| {
+        let words = p.target_name.split_whitespace();
+        let tells = |w: &&str| w.contains(|c: char| c.is_ascii_alphabetic());
+        words
+            .filter(tells)
+            .filter(|w| said.contains(&folded(w)))
+            .count()
+    };
+    pins.iter()
+        .filter(|p| {
+            p.target_architecture == meta.architecture
+                && p.target_width == meta.embedding_length
+                && p.target_blocks == meta.block_count
+                && p.target_rope as f32 == meta.rope_freq_base
+        })
+        // `max_by_key` answers the last of equals.
+        .rev()
+        .max_by_key(|p| shared(p))
+}
+
+/// The one of `pins` for the model whose header is `meta`: made for it, or for the model it was
+/// made from.
+fn pinned_for_header(
+    pins: &'static [PinnedDrafter],
+    model_id: &ModelId,
+    meta: &crate::inference::split::GgufTensorMeta,
+) -> Option<&'static PinnedDrafter> {
+    pinned_for_model(
+        pins,
+        model_id,
+        meta.model_name.as_deref(),
+        &meta.architecture,
+        meta.embedding_length,
+    )
+    .or_else(|| of_the_same_shape(pins, model_id, meta))
+}
+
 /// [`pinned_for`] by the header's name or, where that finds none, by the model's
 /// id, which is its file's name: the headers of the most downloaded uncensored
 /// Muse Glimmer and Qwen3.8 27B hold no name at all (4.1 and 6.1 million
@@ -608,16 +743,9 @@ fn one_is_pinned(
     model_id: &ModelId,
 ) -> bool {
     state.gguf_meta_for(model_id).is_some_and(|m| {
-        seats.iter().any(|pins| {
-            pinned_for_model(
-                pins,
-                model_id,
-                m.model_name.as_deref(),
-                &m.architecture,
-                m.embedding_length,
-            )
-            .is_some()
-        })
+        seats
+            .iter()
+            .any(|pins| pinned_for_header(pins, model_id, &m).is_some())
     })
 }
 
@@ -781,13 +909,7 @@ pub(crate) async fn fetch_for_models_held_end_to_end(state: &std::sync::Arc<Shar
                 .gguf_meta_for(model_id)
                 .map_or((None, true, false), |m| {
                     (
-                        pinned_for_model(
-                            guesser.pins(),
-                            model_id,
-                            m.model_name.as_deref(),
-                            &m.architecture,
-                            m.embedding_length,
-                        ),
+                        pinned_for_header(guesser.pins(), model_id, &m),
                         guesser.attaches(
                             crate::model::auto_manage::vram::models_go_to_the_card(state),
                             m.block_count,
@@ -1204,7 +1326,90 @@ mod tests {
         assert_eq!(q.repo, "Anbeeld/Qwen3.5-9B-DFlash-GGUF");
     }
 
-    /// Two uploads' spellings of one model find its drafter; a fine-tune, a
+    /// A fine-tune whose name says nothing, or something else, takes the drafter of the model it
+    /// kept the shape of; of several the one its name or file speaks of, then the one most are made
+    /// from. Another model of the same width, or one of turned weights, takes none.
+    #[test]
+    fn a_fine_tune_takes_the_drafter_of_the_model_it_kept_the_shape_of() {
+        let found = |pins, id: &str, name: Option<&str>, arch: &str, shape: (usize, usize, f32)| {
+            let (embedding_length, block_count, rope_freq_base) = shape;
+            let meta = crate::inference::split::GgufTensorMeta {
+                model_name: name.map(str::to_string),
+                architecture: arch.into(),
+                embedding_length,
+                block_count,
+                rope_freq_base,
+                ..crate::model::auto_manage::test_support::header()
+            };
+            let id = ModelId(id.into());
+            let turned = crate::inference::split::GgufTensorMeta {
+                turned: true,
+                ..meta.clone()
+            };
+            assert_eq!(of_the_same_shape(pins, &id, &turned), None, "{id:?}");
+            pinned_for_header(pins, &id, &meta).map(|p| p.target_name)
+        };
+        let (nine, big, moe) = ((4096, 32, 1e7), (5120, 64, 1e7), (2048, 40, 1e7));
+        // Names as the headers hold them (read 2027-01-02).
+        for (id, name, arch, shape, base) in [
+            ("nyx-rp-9b-v2", Some("Model"), "qwen35", nine, "Qwen3.5 9B"),
+            (
+                "deepseek-v4.1-flash-1017-distill-qwen-9b-q4-k-m",
+                Some("DeepSeek V4 Flash 1017 Distill Qwen 9B"),
+                "qwen35",
+                nine,
+                "Qwen3.5 9B",
+            ),
+            // A bare number is a version, not a sign of Ternary Bonsai 2 9B.
+            ("a-9b-2", Some("Writer 2 9B"), "qwen35", nine, "Qwen3.5 9B"),
+            (
+                "cyber",
+                Some("Cyber Ornith 1.5 9B OBLITERATED"),
+                "qwen35",
+                nine,
+                "Ornith 1.5 9B",
+            ),
+            ("x", Some("Merged_Bf16"), "qwen35", big, "Qwen3.8 27B"),
+            (
+                "coder-qwen3.6-27b-q4-k-m",
+                Some("Merged_Bf16"),
+                "qwen35",
+                big,
+                "Qwen3.6 27B",
+            ),
+            ("y", None, "qwen35moe", moe, "Qwen3.6 35B A3B"),
+        ] {
+            for pins in [PINNED, AT_THE_END] {
+                assert_eq!(found(pins, id, name, arch, shape), Some(base), "{id}");
+            }
+        }
+        let qwen4 = found(PINNED, "z", Some("Merged_Bf16"), "qwen4exp", moe);
+        assert_eq!(qwen4, Some("Qwen4 35B A3B"));
+        let gemma = ("gemma4", (3840, 48, 1e6));
+        for pins in [PINNED, HELPERS] {
+            let helped = found(pins, "mouse", Some("Out_V10_Final"), gemma.0, gemma.1);
+            assert_eq!(helped, Some("Gemma 4 12B It"));
+        }
+        // Mistral 7B is Llama 3.1 8B's width and layers, and another model.
+        let llama = |rope| found(PINNED, "m", Some("Merged"), "llama", (4096, 32, rope));
+        assert_eq!(llama(5e5), Some("Meta Llama 3.1 8B Instruct"));
+        assert_eq!(llama(1e6), None);
+        assert_eq!(llama(1e4), None);
+        for other in [(4096, 31, 1e7), (4096, 36, 1e7), (2560, 31, 1e7)] {
+            assert_eq!(found(PINNED, "o", Some("Merged"), "qwen35", other), None);
+        }
+        // Each pin finds itself by the shape written in it.
+        for pins in [PINNED, HELPERS, AT_THE_END] {
+            for p in pins {
+                let shape = (p.target_width, p.target_blocks, p.target_rope as f32);
+                let name = Some(p.target_name);
+                let it = found(pins, "its-own", name, p.target_architecture, shape);
+                assert_eq!(it, Some(p.target_name));
+            }
+        }
+    }
+
+    /// Two uploads' spellings of one model find its drafter; by NAME a fine-tune, a
     /// model of another width or architecture finds none.
     #[test]
     fn a_drafter_is_found_by_the_targets_name_and_shape() {

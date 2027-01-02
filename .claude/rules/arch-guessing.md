@@ -69,6 +69,13 @@ from what the last one's rounds wrote. Work on a prompt's rows runs in `cpu_pool
 
 → `docs/invariants/inference.md` § "In system memory beside a card with no room for it"
 
+## A fine-tune takes its base's drafter, by the shape it kept (2027-01-02)
+
+**`huggingface::block_drafter::pinned_for_header`** is the one way from a header to a pin: by name, then by `of_the_same_shape` (architecture, width, layers, `rope.freq_base`; of several the one
+whose words the name or file shares, then the first of the table). A new pin states its `target_blocks` and `target_rope` off a REAL header, and stands after the model most are made from. Turned weights never match.
+
+→ `docs/invariants/inference.md` § "A fine-tune takes its base's drafter"
+
 ## A block drafter sits where a split ENDS too, short of the near layers' rows (#772)
 
 **`SplitModel::attach_end_drafter`** (`split::end_drafter`), on a card or a processor, after Gemma's helper and before the reply learner: file `end_drafter.gguf`, never

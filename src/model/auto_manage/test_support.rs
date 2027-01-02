@@ -367,7 +367,7 @@ pub(super) fn fetched_with_pool_vram(
 }
 
 /// A file's header as the planners read it: a dense model of 32 layers.
-pub(super) fn header() -> crate::inference::split::GgufTensorMeta {
+pub(crate) fn header() -> crate::inference::split::GgufTensorMeta {
     crate::inference::split::GgufTensorMeta {
         tensors: Default::default(),
         tensor_data_offset: 0,
