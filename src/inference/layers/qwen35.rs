@@ -5886,10 +5886,12 @@ mod tests {
             // The matmuls round x to Q8_1 (32-value blocks at max|x| / 127: an
             // error of std ~0.006 an element), so a projection of std ~1 here
             // (weights 0.02 over 2,560) is off by std ~0.006, a gate by at most
-            // a quarter of that through the sigmoid; 0.003-0.006 measured over
-            // the eight widths (2026-11-23).
+            // a quarter of that through the sigmoid. The weights are drawn anew
+            // each run: over 340 runs of one build the worst of the eight widths
+            // was 0.0046 in the middle and 0.0111 at most, 2 of them over the
+            // 0.01 asked until 2027-01-02. Another row's gate is off by over 0.1.
             let off = max_abs_diff(&got.g, &matmuls.g).max(max_abs_diff(&got.beta, &matmuls.beta));
-            assert!(off < 1e-2, "{seq} rows: {off} from the matmuls' gates");
+            assert!(off < 2e-2, "{seq} rows: {off} from the matmuls' gates");
             worst_against_the_matmuls = worst_against_the_matmuls.max(off);
         }
         assert!(
