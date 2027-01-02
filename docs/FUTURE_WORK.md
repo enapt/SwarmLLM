@@ -47,7 +47,7 @@ and a model-independent speed lever every night that reaches processors and the 
 
 **0. Field checks owed — no build; read the live node's log and its peers' reports first in any session.** An open
 entry closes on a confirming read; a closed one is reopened only if the read contradicts it.
-- **Owed from v0.3.374, first**: #839 (is Australia's card offered again? `room.card_unread` in the fleet report says NVIDIA's reason).
+- **Owed from v0.3.374, first**: a split with Australia, its card offered again (#839): layers on the card? The packed rows there (#683).
 - **Owed from v0.3.373**: #836 (does Australia take Qwen4 35B-A3B, then the 27B?), the M4's long prompts in pieces of 512 (#1).
 - **Owed from v0.3.372**: what the reported virtual machine's host gives back now (#793: `host_asked`, tens of seconds); `expert_banks` of a split's part (#366 (5)).
 - **Owed from v0.3.370**: on somebody else's computer, a mixture beside a card (#366 (5): `a bank's step timed both ways`), a long question beside one (#829) and a chat's next turn (#830).
@@ -1098,7 +1098,7 @@ by its depth curve: 45-57% of that split's code rounds had kept all eight. Both 
 **Seen on the real link 2026-12-28**: the rows come packed (3,520 bytes each) and a position costs about 2 ms of link (median slope over 222 checks; resampled
 1.0-3.3, for few were wider than 5), 4.0 unpacked before. No arms in turn yet, so how much of that is theirs is not known.
 
-**Next:** the packed rows on the real link once Australia's card is offered again (#839): `SWARMLLM_PACKED_GUESSER_ROWS=0` against unset, ABBA
+**Next:** the packed rows on the real link, now that Australia's card is offered again (#839): `SWARMLLM_PACKED_GUESSER_ROWS=0` against unset, ABBA
 in one binary, the same asks (`real/run.sh`, `fit.py`: 4.0 ms of link a row unpacked). The deeper guesses are read there
 (12-22, with the head on the card and longer copies: code 11.6 → 15.9 tok/s, a copied passage 14.8 → 25.2).
 
@@ -3159,13 +3159,15 @@ written at the start already (`daemon/manifest.rs`), and `--shards` loads from t
 families this one does not read. Prior art: none needed, a routing change.
 
 #### #839 — The largest card of the swarm was offered as none: NVIDIA's library gave no reading, and nothing said so
-`P1` · placement / split speed · **BUILT — field read left** — 2027-01-02 · related: #490, #481, #836; evidence: `docs/invariants/memory.md` "A card that works and that the library does not read"
+`P1` · placement / split speed · **PARTIAL** (offered again; residual: a split read there) — 2027-01-02 · related: #490, #481, #836; evidence: `docs/invariants/memory.md` "A card that works and that the library does not read"
 
 **Seen** on v0.3.373, from its node's start: Australia (`aa3d1e66`, 12 GB) told its peers 0 MB free, so a split gave it processor layers only; asked alone it wrote at 91 tok/s on the card.
 **Built**: CUDA is asked where the library is silent, a worker by the context it has, and the library's own number crosses as `room.card_unread`.
 
-**Next:** once that computer runs a release carrying it: its number in `/api/admin/peers` (18 = its owner has to restart it), its `card_budget_mb` there again, and
-card layers in a split. Then: its temperatures come from the same library, so heat holds no work back there; is that worth a word to its owner?
+**Read on v0.3.374** (2027-01-02 13:59Z, 21 minutes after its start): `card_unread` 18 (its owner has to restart it), `card_budget_mb` 10,206, and it plans runs for
+eight models again.
+
+**Next:** card layers in a real split with it. Then: its temperatures come from the same library, so heat holds no work back there; is that worth a word to its owner?
 
 #### #836 — The two models people run most were refused while the largest card kept smaller ones
 `P1` · placement / the models between · **PARTIAL** (built 2027-01-01; residual: read it on the fleet) — 2027-01-01 · related: #669, #787, #788, #637
