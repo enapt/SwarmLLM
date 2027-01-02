@@ -1,0 +1,13 @@
+[package]
+name = "tern-kern"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+candle-core = { path = "../vendor/candle/candle-core", default-features = false }
+rayon = "1"
+
+[profile.release]
+debug = 1
+
+[workspace]

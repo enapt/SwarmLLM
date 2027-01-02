@@ -1,0 +1,25 @@
+# What a ternary model's products take on an Apple chip's processor (FUTURE_WORK #404): the file's base 3 against two bits a
+# weight, four rows interleaved. Arms in turn in one process, the best of each; three machines. On the bench branch only.
+name: Mac ternary products
+on:
+  push:
+    branches: [bench/mac-ternary]
+permissions:
+  contents: read
+env:
+  # as macos.yml: `.cargo/config.toml` asks for the build machine's own processor
+  RUSTFLAGS: ""
+jobs:
+  products:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sysctl -n machdep.cpu.brand_string hw.physicalcpu hw.memsize
+      - run: cargo build --release --manifest-path bench-tern/Cargo.toml
+      - run: bench-tern/target/release/tern-kern 4
+      - run: bench-tern/target/release/tern-kern 4
