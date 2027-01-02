@@ -128,7 +128,7 @@ Run `examples/flash_reference_check.rs` at every head width before claiming a ne
 
 ## A speculative check is captured too, and a layout is uploaded once
 
-A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no causal mask is read (`SplitModel::mask_is_read`), a dense model's to 16 (`wide_check_may_be_captured`). An idle worker records every shape ahead (`model_worker::warm_check_widths`); a reply makes no graph before (`DecodeGraph::may_make_graph`). A/B `…_CUDA_GRAPH_WARM=0`, `…_CHECK_GRAPH_WIDE=0`.
+A forward of up to `cuda_graph::MAX_POSITIONS` positions is captured when no causal mask is read (`SplitModel::mask_is_read`), a dense model's to 16 (`wide_check_may_be_captured`). An idle worker records every shape ahead (`warm_check_widths`; a mixture's while a question waits); a reply makes none (`may_make_graph`). A/B `…_CUDA_GRAPH_WARM=0`, `…_CHECK_GRAPH_WIDE=0`.
 
 → `docs/invariants/inference.md` § "A speculative check is captured too, and a layout is uploaded once", § "A dense check of 9-16 rows is captured"
 

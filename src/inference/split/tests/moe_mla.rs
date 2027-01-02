@@ -1953,12 +1953,14 @@ fn a_prompts_processor_experts_go_to_the_card_only_where_it_can_take_them() {
     // The loader's pass over a segment, experts only: the plain layer is given
     // the card, the Llama 4 one is not.
     let mut model = make_test_split_model(2, hidden);
+    assert!(!model.mixes_experts());
     for (layer, m) in model.layers.iter_mut().zip([plain.clone(), moe(llama4)]) {
         let LayerVariant::Dense(w) = layer else {
             panic!("make_test_split_model builds dense layers")
         };
         w.ffn = FfnVariant::MoE(m);
     }
+    assert!(model.mixes_experts());
     let layers = &mut model.layers;
     assert_eq!(
         let_processor_layers_read_prompts_on(layers, &device, false, true),

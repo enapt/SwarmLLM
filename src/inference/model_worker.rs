@@ -587,6 +587,8 @@ pub async fn run_worker(
     let mut far_runs = FarRuns::default();
     // Splits whose first segment this worker holds, drafting by block.
     let mut block_drafts = SplitBlockDrafts::default();
+    // How long a question right behind a reply may wait for the recording.
+    let mut kept_questions = KeptQuestions::here();
     // The card's clocks held up between a split's forwards (`clock_hold`).
     let mut clock_hold = crate::inference::clock_hold::ClockHold::default();
 
@@ -599,7 +601,8 @@ pub async fn run_worker(
             if ipc_rx.is_empty() && refit_stale_priors(&mut models, &|| ipc_rx.is_empty()) {
                 pool_may_hold_freed = true;
             }
-            // Then record the card's check widths before a reply needs one.
+            // Then record the card's check widths before a reply needs one. What a
+            // message cuts short goes on ahead of a question ([`KeptQuestions`]).
             if ipc_rx.is_empty() && warm_check_widths(&mut models, &kv_store, &|| ipc_rx.is_empty())
             {
                 pool_may_hold_freed = true;
@@ -704,6 +707,14 @@ pub async fn run_worker(
         if let Some((msg, payload)) = next_msg {
             pool_may_hold_freed = true;
             pack_due = true;
+            kept_questions.ahead_of(
+                &msg,
+                slot_table.is_empty(),
+                || ipc_rx.is_empty(),
+                |goes_on| {
+                    record_ahead_of_a_question(&mut models, &kv_store, goes_on);
+                },
+            );
             // A cancel that arrived before this message ends its request
             // before the message is weighed (`apply_cancels`).
             apply_cancels(
@@ -755,6 +766,14 @@ pub async fn run_worker(
             for _ in 0..16 {
                 match ipc_rx.try_recv() {
                     Ok((m2, p2)) => {
+                        kept_questions.ahead_of(
+                            &m2,
+                            slot_table.is_empty(),
+                            || ipc_rx.is_empty(),
+                            |goes_on| {
+                                record_ahead_of_a_question(&mut models, &kv_store, goes_on);
+                            },
+                        );
                         apply_cancels(
                             &cancelled,
                             &mut kv_released_for_cancel,
@@ -1747,6 +1766,121 @@ mod no_node_left_tests {
         let _ = worker.kill();
         let _ = worker.wait();
         panic!("still computing 20 s after its node was gone");
+    }
+}
+
+#[cfg(test)]
+mod a_question_behind_a_reply_tests {
+    use super::{DaemonMsg, KeptQuestions};
+    use std::time::{Duration, Instant};
+
+    fn a_whole_reply() -> DaemonMsg {
+        DaemonMsg::Generate(crate::inference::worker_ipc::IpcGenerate::new(
+            uuid::Uuid::nil(),
+            crate::types::ModelId("m".into()),
+            (0, 2),
+            "hi".into(),
+            crate::types::SamplingParams::default(),
+            None,
+            true,
+            false,
+            false,
+            crate::inference::worker_ipc::AfterTheReply::Rest,
+            None,
+        ))
+    }
+
+    fn a_piece() -> DaemonMsg {
+        DaemonMsg::BatchForward {
+            requests: Vec::new(),
+            activation_lens: Vec::new(),
+        }
+    }
+
+    /// Only a question waits, right behind a whole reply, with nothing decoding
+    /// and no split's reply going on here (#838).
+    #[test]
+    fn a_question_is_kept_only_behind_a_whole_reply() {
+        let (mut kept, now) = (KeptQuestions::here(), Instant::now());
+        let none = Duration::ZERO;
+        assert_eq!(
+            kept.may_wait(&a_whole_reply(), true, now),
+            none,
+            "the first"
+        );
+        kept.note(&a_whole_reply(), now);
+        // What the node says beside the work changes nothing, and waits for nothing.
+        let beside = DaemonMsg::ReleaseRequestKv {
+            request_id: uuid::Uuid::nil(),
+        };
+        kept.note(&beside, now);
+        assert_eq!(kept.may_wait(&beside, true, now), none);
+        assert_eq!(
+            kept.may_wait(&a_whole_reply(), true, now),
+            KeptQuestions::ONE
+        );
+        assert_eq!(
+            kept.may_wait(&a_whole_reply(), false, now),
+            none,
+            "others decode"
+        );
+        assert_eq!(
+            kept.may_wait(&a_piece(), true, now),
+            none,
+            "somebody reads the reply it belongs to"
+        );
+
+        kept.note(&a_piece(), now);
+        kept.note(&a_whole_reply(), now);
+        assert_eq!(
+            kept.may_wait(&a_whole_reply(), true, now),
+            none,
+            "a split's reply goes on here"
+        );
+        let later = now + KeptQuestions::A_PIECE_LATER;
+        assert_eq!(
+            kept.may_wait(&a_whole_reply(), true, later),
+            KeptQuestions::ONE,
+            "it is over"
+        );
+    }
+
+    /// The recording goes on ahead of a question for as long as it may, and what
+    /// the question waited is taken off what is left: nothing where there was
+    /// nothing to record, and no question waits once it is spent.
+    #[test]
+    fn a_recording_goes_ahead_of_a_question_until_the_time_is_spent() {
+        let alone = || true;
+        let mut kept = KeptQuestions::here();
+        let mut ran = 0;
+        kept.ahead_of(&a_whole_reply(), true, alone, |_| ran += 1);
+        assert_eq!(ran, 0, "the first question of all");
+        let all = kept.left;
+        kept.ahead_of(&a_whole_reply(), true, alone, |_| ran += 1);
+        assert_eq!(ran, 1);
+        assert!(all.saturating_sub(kept.left) < Duration::from_millis(100));
+        // A message behind it ends the recording: a split's reply may want it.
+        kept.ahead_of(
+            &a_whole_reply(),
+            true,
+            || false,
+            |goes_on| {
+                assert!(!goes_on());
+            },
+        );
+
+        kept.left = Duration::from_millis(30);
+        kept.ahead_of(&a_whole_reply(), true, alone, |goes_on| {
+            let began = Instant::now();
+            while goes_on() {
+                assert!(began.elapsed() < Duration::from_secs(10), "it never ends");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            ran += 1;
+        });
+        assert_eq!((ran, kept.left), (2, Duration::ZERO));
+        kept.ahead_of(&a_whole_reply(), true, alone, |_| ran += 1);
+        assert_eq!(ran, 2, "the time is spent");
     }
 }
 
@@ -10833,7 +10967,8 @@ fn most_sure_guesses() -> usize {
 /// `SplitModel::widest_captured_check` (16 rows where no layer mixes experts, #523; else
 /// [`MAX_POSITIONS`](crate::inference::cuda_graph::MAX_POSITIONS)) — on a
 /// throwaway request while the worker has nothing to do, stopping the moment a
-/// message comes (`keep_going`, as [`refit_stale_priors`]). Otherwise a width's
+/// message comes (`keep_going`, as [`refit_stale_priors`]) — but for a moment
+/// after a whole reply ([`KeptQuestions`]). Otherwise a width's
 /// graph is made inside the first reply that asks for it: an ordinary forward,
 /// then the recording, which took 0.3-8 s under WSL2 — every forward of 300 ms
 /// or more in eight card runs of Qwen3.5-4B was one, with the block drafter or
@@ -10872,6 +11007,121 @@ fn warm_check_widths(
         }
     }
     any
+}
+
+/// [`warm_check_widths`] while a question waits, for a model that mixes experts
+/// alone: its 14 shapes take 0.8 s and give 0.9 s back in every reply of 128
+/// words. A dense 7B's 32 take 1.0 s and give 0.06 s, so there each question
+/// waits for the one shape the worker had begun, as before (2027-01-02, #838).
+fn record_ahead_of_a_question(
+    models: &mut HashMap<(usize, usize, usize, usize), SplitModel>,
+    kv_store: &KvCacheStore,
+    goes_on: &dyn Fn() -> bool,
+) {
+    if models.values().any(SplitModel::mixes_experts) {
+        warm_check_widths(models, kv_store, goes_on);
+    }
+}
+
+/// For how long a question that came right behind a whole reply waits for
+/// [`warm_check_widths`] to go on ([`record_ahead_of_a_question`]).
+///
+/// A client that leaves no pause, an agent or a batch job, never gave the worker
+/// an idle moment: each message ended the recording after a shape, widest first,
+/// and the plain step came last. Qwen3 30B-A3B beside an 8 GB card wrote 45-54
+/// tok/s for it, 61-72 once asked with a pause (#838).
+///
+/// Weighed with the message in hand, and only while nothing waits behind it: a
+/// split's forward, whose reply somebody reads, goes ahead as it comes, and while
+/// such a reply goes on here no question waits either. Asked between two tries of
+/// a shape, so the one begun is finished, past the time if it must. And only for
+/// so long in all, for a card with no room for the widest shapes begins with them
+/// again each time. A/B `SWARMLLM_RECORD_BETWEEN_QUESTIONS=0`.
+struct KeptQuestions {
+    /// The last work here was a whole reply.
+    behind_a_reply: bool,
+    /// When a piece of a reply that goes on was last asked for.
+    last_piece: Option<std::time::Instant>,
+    /// For how long questions may still wait, all of them together.
+    left: std::time::Duration,
+}
+
+impl KeptQuestions {
+    /// The longest one question waits, and all of them while this worker lives.
+    const ONE: std::time::Duration = std::time::Duration::from_secs(1);
+    const ALL: std::time::Duration = std::time::Duration::from_secs(5);
+    /// A split's reply asks its next forward sooner than this, or is over.
+    const A_PIECE_LATER: std::time::Duration = std::time::Duration::from_secs(10);
+
+    fn here() -> Self {
+        let off = std::env::var("SWARMLLM_RECORD_BETWEEN_QUESTIONS").as_deref() == Ok("0");
+        Self {
+            behind_a_reply: false,
+            last_piece: None,
+            left: if off {
+                std::time::Duration::ZERO
+            } else {
+                Self::ALL
+            },
+        }
+    }
+
+    /// `msg` is what the worker does next, `at_rest` whether nothing decodes,
+    /// `alone` whether no message waits behind it. Where it is a question that may
+    /// wait, `record` goes first, for as long as it is told to; only what the
+    /// question waited is taken off.
+    fn ahead_of(
+        &mut self,
+        msg: &DaemonMsg,
+        at_rest: bool,
+        alone: impl Fn() -> bool,
+        record: impl FnOnce(&dyn Fn() -> bool),
+    ) {
+        let began = std::time::Instant::now();
+        let wait = self.may_wait(msg, at_rest, began);
+        self.note(msg, began);
+        if !wait.is_zero() {
+            record(&|| began.elapsed() < wait && alone());
+            self.left = self.left.saturating_sub(began.elapsed());
+        }
+    }
+
+    /// How long `msg` may wait: not at all unless it is a question right behind a
+    /// whole reply, with no split's reply going on here.
+    fn may_wait(
+        &self,
+        msg: &DaemonMsg,
+        at_rest: bool,
+        now: std::time::Instant,
+    ) -> std::time::Duration {
+        let another_goes_on = self
+            .last_piece
+            .is_some_and(|at| now.saturating_duration_since(at) < Self::A_PIECE_LATER);
+        let a_question = matches!(msg, DaemonMsg::Generate(_));
+        if a_question && at_rest && self.behind_a_reply && !another_goes_on {
+            self.left.min(Self::ONE)
+        } else {
+            std::time::Duration::ZERO
+        }
+    }
+
+    /// A whole reply, a piece of one (a split's forward, a drafter's turn), or
+    /// neither, which changes nothing.
+    fn note(&mut self, msg: &DaemonMsg, now: std::time::Instant) {
+        match msg {
+            DaemonMsg::Generate(_) => self.behind_a_reply = true,
+            DaemonMsg::Forward(_)
+            | DaemonMsg::BatchForward { .. }
+            | DaemonMsg::AdmitPrompt(_)
+            | DaemonMsg::Draft(_)
+            | DaemonMsg::HeadGuess(_)
+            | DaemonMsg::BlockDraft(_) => {
+                self.behind_a_reply = false;
+                self.last_piece = Some(now);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// [`warm_check_widths`] for one model: `false` where it has nothing to record.

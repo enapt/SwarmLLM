@@ -3114,6 +3114,7 @@ a question no earlier reply answers; read a copy rig's figures as a copy's.
 
 ### Asked back to back, a card times UNCAPTURED steps (2026-11-18)
 
+(A mixture of experts records ahead of the second question since 2027-01-02, #838, and needs no pause.)
 Since #357 (d) a reply makes no CUDA graph before the worker's idle recording has run, and a worker asked back to
 back is never idle — so a bench that sends each question as the last reply ends times every step the ordinary way
 (the 7B on the card 60-64 tok/s against 67-70 with graphs), and the old build's 3-8x slow replies (a graph made

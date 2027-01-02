@@ -8499,6 +8499,21 @@ From the rules file (moved 2026-11-29):
 
 A forward of up to `cuda_graph::MAX_POSITIONS` (8) positions is captured when no causal mask is read (`SplitModel::mask_is_read`). A first-of-its-shape, instantiating or refused forward is a ONE-OFF (`DecodeGraph::one_off_forwards`, `cuda_graph::one_off`) — a price never records one. **An idle worker records every shape ahead** (`model_worker::warm_check_widths` → `SplitModel::widths_to_record` → `cuda_graph::shapes_to_record`; stops at a message; #357, #428). A/B `SWARMLLM_CUDA_GRAPH_WARM=0`. **A reply makes no graph before that recording** (`DecodeGraph::may_make_graph`, asked at the one capture site; only `record_check_widths`'s forwards make one, `SplitModel::set_recording_widths`): where the recording will come (`widths_recorded_ahead`), a shape with no graph runs the ordinary way (#357 (d)). A/B `SWARMLLM_CUDA_GRAPH_MADE=in-replies`. **A program hosting a `SplitModel` without a worker records through `model_worker::record_step_shapes_ahead`** (`prefill_bench`, `test-split`) — or it times every card step uncaptured (10-25 % slow, 2026-11-25). Tests `a_reply_after_the_idle_recording_makes_no_graph`, `a_reply_before_the_idle_recording_makes_no_graph`, `a_first_segment_records_its_shapes_before_a_reply_needs_them`. `CudaDevice::layout_params` keeps a layout on the device and **never caches one while the stream is capturing**. Graph state and give-ups are per position count; the drafter reads catch-up via `draft_after`, the γ choice `RecentMedian`.
 
+**A mixture's shapes are recorded ahead of a question that waits (2027-01-02, #838).** A client that leaves no pause (an agent, a batch job) never gave the
+worker an idle moment: each message ended the recording after one shape, widest first, the plain step last. So a question that comes right behind a whole
+reply waits for the recording to go on (`model_worker::KeptQuestions`): one second at most, five in all while the worker lives, only while nothing waits
+behind it, and never while a split's reply goes on here. Only for a model that mixes experts (`record_ahead_of_a_question`, `SplitModel::mixes_experts`).
+Measured with no pause between questions, 128 words each, arms 0 / 1 / 1 / 0 (`~/swarmllm-gate/n0102d/b2b-moe2`, `b2b-dense`):
+
+| | words a second, off | on | the recording | the first question after the load's |
+|---|---|---|---|---|
+| Qwen3 30B-A3B Q2_K beside an 8 GB card | 40.8 / 48.9 | **70.2 / 71.9** | 14 shapes, 0.75-0.81 s | first word after 2.5-2.6 s, not 1.8 |
+| Qwen2.5 Coder 7B (an earlier build that recorded for every model) | 78.8 / 83.2 | 82.2 / 87.1 | 32 shapes, 1.0 s | 1.9 s, not 0.9 |
+
+The mixture has its second back within one reply, the 7B after about sixteen: there a question waits for no more than the shape the worker had begun, as
+before. A/B `SWARMLLM_RECORD_BETWEEN_QUESTIONS=0`. Tests `a_question_behind_a_reply_tests`. Prior art: vLLM and TensorRT-LLM record every shape at
+start-up, before the first request; a node loads a model because somebody asked, so here that would be their wait.
+
 ## A tree level on a card: one tree kernel, captured as a graph (2026-10-22, #134 (b))
 
 **What it replaced.** A tree's rows were read on standard attention on every node: the half

@@ -86,7 +86,7 @@ Left: a 9B at 1, 2, 4 and 8 chats on a 12 GB card.
 8. **#427** — re-read the tier table on this release; fix by the tier a fix makes usable (27-35B, then the 70B).
 
 **2. Agents' long conversations** (OpenClaw, Claude Code: 6-40K-token turns, served mostly by processors): #639's
-split room plan, **#838** (questions sent back to back write slower), #609 processor attention at depth, #606's ARM residual, #10, #337. A split's tail only ASKS for JSON (#336).
+split room plan, #609 processor attention at depth, #606's ARM residual, #10, #337. A split's tail only ASKS for JSON (#336).
 
 **3. Placement that lets the models between run:** #506 (rebalance a settled run), #540 (regional chains; waits on
 storage room), #638 (its residual: a card takes a quiet model's run back), #633.
@@ -6657,6 +6657,7 @@ archive's § "Closed entries to 2026-12-21" (grep `^- #NNN`); older history is i
 
 **Closed 2026-12-28** (#795, #801)
 
+- #838 — Questions sent back to back never got the card's recorded steps, and a mixture wrote a third slower for it — BUILT 2027-01-02 (the first question after the load's waits for the recording, 0.8 s, then 70-72 tok/s where it was 41-49; a dense model gains too little for the wait) → `docs/invariants/inference.md` "A mixture's shapes are recorded ahead of a question that waits"
 - #837 — The most downloaded low-bit models, prism-ml's Ternary Bonsai (2B, 4B, 9B, 27B; 9 million downloads a month), hold their weights in another basis, which only the header says: read as an ordinary file the 2B answered with word salad and no error — BUILT 2027-01-02 (llama.cpp's scores; the 27B whole on an 8 GB card at 31-59 tokens a second). A Mac's graphics chip leaves these products to its processor → `docs/invariants/inference.md` § "Weights stored turned"
 - #138 (1k) — A Qwen 3.5 or 3.8 model kept partly on the processor read a long question with its recurrence and norms on the processor, a layer's products crossing to the card one by one — BUILT 2027-01-01 (each such layer is read whole on the card; 1.6x) → `docs/invariants/inference.md` § "A split's processor-held layers read a prompt whole on the card"
 - #228 (6) — The delta rule read a prompt a row at a time where the card's tensor cores can take sixteen — BUILT 2027-01-01 (llama.cpp's chunked kernel) → same document § "Qwen 3.5's delta rule is ONE op per layer"

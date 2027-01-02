@@ -1702,6 +1702,11 @@ impl SplitModel {
         self.device.is_cpu()
     }
 
+    /// Does a layer here mix experts?
+    pub(crate) fn mixes_experts(&self) -> bool {
+        (self.layers.iter()).any(|l| matches!(l.ffn(), FfnVariant::MoE(_)))
+    }
+
     /// The most positions one captured check of this model may carry: 16 where
     /// a model's wide checks are captured
     /// ([`Self::wide_check_may_be_captured`]), else 8 — the widest the worker's
