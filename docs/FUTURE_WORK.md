@@ -3506,9 +3506,9 @@ reply; INFO `DIAG: the block drafter's guesses go as a tree only for a reply rea
 16.13 against the chain's 22.67 (and 15.77 / 19.63 before). Prior art: EAGLE-2's dynamic trees size the tree by the
 drafter's confidence; arXiv 2604.14682 finds acceptance differs by task — no system found chooses tree or chain by a
 predicted kind of reply. Left: (1) capture the tree check on the card (would let code take a tree; a whole model's is since
-2027-01-02, `layers::stage_a_tree_check`); then the field (here [0,8) ↔ AU, `~/swarmllm-gate/field428_1119/run.sh` pattern);
-(3) grow it by what held, as the end's is (17-26% more words a check): the ask carries the words since the last (`IpcBlockDraft::words`),
-`BlockGuesses::grown` and `BlockTree::taught_by` are there; `trunk` in `ngram_only_spec.rs` must become the tree's own line.
+2027-01-02, `layers::stage_a_tree_check`); then the field (here [0,8) ↔ AU, `~/swarmllm-gate/field428_1119/run.sh` pattern).
+**(3) BUILT 2027-01-02**: grown by what held, as the end's is: prose 4.7% faster on the card rig, 217 rounds against 230
+(`docs/invariants/inference.md`, "Beside a split's first segment too").
 
 **A block drafter set aside is asked again too rarely** (read in the code 2027-01-02, speed only, not measured):
 - On a processor a reply starts from the last one's record (`BlockDrafter::last_record`). Where that record is slower than plain steps and nothing else times a check, `priced` stays false, no probe is counted

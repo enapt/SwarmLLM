@@ -1451,7 +1451,7 @@ impl SplitBlockDrafter {
     /// level with the reply. An error ends the guesser asked for the reply.
     /// `prompt` and `generated` are the conversation's words so far; the
     /// worker is told those it has not been. `tree` asks the block for a
-    /// tree of at most that many guesses (#437), its `gamma` picks the trunk;
+    /// tree of at most that many guesses (#437), the likeliest first;
     /// 0 a chain. `noise` is what this reply's checks draw on, for the head to
     /// draw its guesses on too (#686).
     #[allow(clippy::too_many_arguments)]

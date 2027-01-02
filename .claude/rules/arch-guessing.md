@@ -38,7 +38,7 @@ threshold. On a card the best word and its share are found there (`mtp::best_on_
 (`SplitModel::rows_of_a_local_tree_check`; a recurrent model's parents are on the card before it, `layers::stage_a_tree_check`); a grammar and a shared pass read one line. After it
 **`KvCacheStore::keep_the_path`** brings the kept branch together and nothing is read again; the guessers are handed its rows alone (`rows_along`). A/B `SWARMLLM_LOCAL_TREES=0`, `SWARMLLM_CHECK_TREE_GRAPH=0`.
 A model whole on the processor reads a tree of any size (`tree_checks_of_any_size`) and its drafter is asked for no more places than the round may check. Where a split ends the same tree is grown,
-taught by the words of the next check it answers (`BlockTree::taught_by`; A/B `SWARMLLM_END_TREE=marginals`). Never grow a tree for the words a sampled reply's noise will pick: measured twice, no gain.
+taught by the words of the next check it answers (`BlockTree::taught_by`; A/B `SWARMLLM_END_TREE=marginals`), and so is the first segment's, for prose (`model_worker::taught_by_what_came`; judged by `TreeCheck::as_a_chain`). Never grow a tree for the words a sampled reply's noise will pick: measured twice, no gain.
 
 → `docs/invariants/inference.md` § "On one computer a block drafter's guesses are a tree"
 

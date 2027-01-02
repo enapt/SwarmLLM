@@ -353,6 +353,19 @@ pub(super) struct TreeCheck {
 }
 
 impl TreeCheck {
+    /// How many guesses a chain of at most `most` would have had `accepted` and how many it would
+    /// have sent: the guesses sent that follow one another from the first. A word the reply found
+    /// on a side branch is one a chain would have missed.
+    pub(super) fn as_a_chain(&self, accepted: &[u32], most: u32) -> (u32, u32) {
+        // In the wire's form a row that follows the one before it names its own number.
+        let parents = self.parents.iter().enumerate().skip(self.guessed_from);
+        let line = parents.take_while(|&(row, &p)| usize::from(p) == row);
+        let line = line.count().min(most as usize);
+        let along = self.guesses.iter().take(line).zip(accepted);
+        let kept = along.take_while(|(guess, word)| guess == word).count();
+        (kept as u32, line as u32)
+    }
+
     /// A check of guesses no drafter rated — another guesser's chain sent as
     /// a tree because kept tokens wait to be read again (#437): read back as
     /// any other, but it teaches the calibration nothing, since its ratings
@@ -809,6 +822,33 @@ mod tests {
             }
             assert_eq!(checks(ModelArch::Qwen35Moe, 0, price).0, 32);
             assert_eq!(checks(ModelArch::Llama, 3, price).0, 84);
+        }
+    }
+
+    /// What a tree is judged along is what was SENT of its line, not what was grown of it: 1, 2
+    /// and 3 in a line, 4 beside 2, and a price that leaves 3 out.
+    #[test]
+    fn a_tree_is_judged_along_the_line_that_was_sent() {
+        let grown = GrownTree {
+            tokens: vec![1, 2, 3, 4],
+            parents: vec![None, Some(0), Some(1), Some(0)],
+            path_logp: vec![-0.1, -0.3, -4.0, -0.9],
+        };
+        let mut t = TreeRounds::new(32);
+        for reread in [0, 2] {
+            t.reread = vec![5; reread];
+            let all = t.check(7, &grown, None, 1000).unwrap();
+            assert_eq!((all.guesses.len(), all.as_a_chain(&[1, 2], 9)), (4, (2, 3)));
+            assert_eq!(
+                all.as_a_chain(&[1, 2], 1),
+                (1, 1),
+                "no longer than was asked"
+            );
+            let worth = t.check(7, &grown, Some((20.0, 4.0)), 1000).unwrap();
+            assert_eq!(worth.guesses, [1, 2, 4]);
+            assert_eq!(worth.as_a_chain(&[1, 2], 9), (2, 2));
+            // The reply went along the branch beside 2: a chain would have kept one.
+            assert_eq!(worth.as_a_chain(&[1, 4], 9), (1, 2));
         }
     }
 

@@ -1191,8 +1191,9 @@ impl PipelineExecutor {
             // stay where they are.
             let mut from_block = false;
             let mut from_head = false;
-            // The block's guesses as a tree (#437), and the trunk it was
-            // asked for: a tree is judged as the chain it was grown on.
+            // The block's guesses as a tree (#437), and how long a chain was
+            // asked for: a tree is judged along the line of it that was sent
+            // (`TreeCheck::as_a_chain`), no further than that.
             let mut block_tree: Option<crate::inference::draft_tree::GrownTree> = None;
             let mut trunk = 0u32;
             let drafts = match block.as_mut().filter(|_| !rows_coming) {
@@ -1627,14 +1628,15 @@ impl PipelineExecutor {
                     block_kept += accepted.len() as u32;
                     By::Block
                 };
-                // A tree is judged as the chain it was grown on — how far
-                // along a trunk of that length the reply went — so the block's
+                // A tree is judged as a chain is — how far along a trunk of
+                // that length the reply went — so the block's
                 // choice of chain length reads what a chain would have read
                 // there, and the tree's own gain shows in what it wrote.
-                let (kept_of, guessed_of) = if settled.is_some() && by == By::Block {
-                    ((accepted.len() as u32).min(trunk), trunk)
-                } else {
-                    (accepted.len() as u32, sent)
+                let (kept_of, guessed_of) = match &tree_check {
+                    Some(c) if settled.is_some() && by == By::Block => {
+                        c.as_a_chain(&accepted, trunk)
+                    }
+                    _ => (accepted.len() as u32, sent),
                 };
                 if let Some(b) = block.as_mut() {
                     b.record_round(by, kept_of, guessed_of, emitted.len(), check_ms);

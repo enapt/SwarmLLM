@@ -247,8 +247,7 @@ the conversation a check), `SWARMLLM_SPLIT_COUPLING=0` (a split's guess head alw
 guesses the likeliest word), `SWARMLLM_BLOCK_DRAFTER=0` (no block drafter),
 `SWARMLLM_LOCAL_TREES=0` (its guesses on one computer are checked as one line, not
 as a tree), `SWARMLLM_BLOCK_KERNELS=0` (the drafter runs without its own graphics card code),
-`SWARMLLM_END_TREE=marginals` (where a split ends, the drafter's own odds are not
-corrected), `SWARMLLM_GEMMA_HELPER=0` (no Gemma 4 helper), `SWARMLLM_LEARNED_PAIRS=0` (no
+`SWARMLLM_END_TREE=marginals` (in a split, the drafter's own odds are not corrected), `SWARMLLM_GEMMA_HELPER=0` (no Gemma 4 helper), `SWARMLLM_LEARNED_PAIRS=0` (no
 guessing from what the reply has shown), `SWARMLLM_FAR_GUESSES=0` (no guesses from
 the computer that finishes each word),
 `SWARMLLM_FAR_GUESSES_WEIGHED=0` (always ask that computer for the full number of

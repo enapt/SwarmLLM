@@ -10450,8 +10450,15 @@ shared by several replies still checks lines.
 computer learns what was kept from the words of the next check it answers (`BlockTree::taught_by`): nothing new crosses the line.
 Measured on the card (Qwen3.5 4B, its DFlash, layers 16 on, trees of 16, greedy, 256 words; words a check, `~/swarmllm-gate/n0102/endtree/run10.out`,
 `a_far_drafters_guesses_by_what_reaches_it_of_the_near_layers`): a story 1.97 for the line alone, 2.14 by the drafter's shares, **2.51** by what held;
-code 3.97 / 4.12 / **5.21**; an explanation 2.79 / 2.93 / **3.53**. The guesser beside a split's FIRST segment still grows by the shares
-(`GrownTree::from_marginals`), in the trees FUTURE_WORK #437 leaves off.
+code 3.97 / 4.12 / **5.21**; an explanation 2.79 / 2.93 / **3.53**.
+
+**Beside a split's first segment too (2027-01-02).** The guesser there is asked with the words since its last tree, so the worker judges that
+tree by them before it grows the next (`model_worker::taught_by_what_came`: once, and only if they came right after it). The coordinator judges the
+check as a chain along the line of the tree that was sent (`TreeCheck::as_a_chain`), no longer along a trunk it assumes. Same A/B switch. Measured
+on one card, Qwen3.5 4B in two with 130 ms between the halves, 128 words a reply, nine questions, arms held / marginals / marginals / held
+(`~/swarmllm-gate/n0102d/near`, `card_batch2.log`): the five prose replies **26.6 and 27.0 tok/s against 25.4 and 25.8**, 217 rounds against 230. Three code replies
+get no tree (`block_draft::block_trees_for`) and are unchanged; a fourth, read as prose, was slower with it (30.0 against 31.5-33.0). Words a
+check grew less than at the far end (6% on prose against 17-26%); why was not looked into.
 
 **Tried and dropped: growing a sampled reply's tree for the words it will DRAW.** The noise each place is drawn with is known before the check,
 so a word half as likely whose noise is higher could go first. In a model of it the best guess was right 75% of the time against 50%. In nine

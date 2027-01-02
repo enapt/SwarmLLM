@@ -9173,9 +9173,32 @@ struct SplitGuessers {
     /// one set, so the conversation's own words are copied out of the output
     /// head once.
     words: Option<DraftWords>,
+    /// The block drafter's last tree and the position of the word it follows, until the words
+    /// that came after say which of its guesses held ([`taught_by_what_came`]).
+    sent: Option<(usize, crate::inference::draft_tree::BlockTree)>,
     used: std::time::Instant,
     /// The first segment's model, for the head's steps between messages.
     key: RangeKey,
+}
+
+/// The guesses of the tree last `sent` (the position of the word it follows, and the tree) judged
+/// by `words`, all the reply wrote since, up to position `upto`: into `chances`, and whether any
+/// was. It goes with the first words that come: no later message tells them again, and words that
+/// do not follow on from it say nothing about it.
+fn taught_by_what_came(
+    sent: &mut Option<(usize, crate::inference::draft_tree::BlockTree)>,
+    words: &[u32],
+    upto: usize,
+    chances: &mut crate::inference::guess_worth::TreeChances,
+) -> bool {
+    let Some((after, tree)) = sent.take_if(|_| !words.is_empty()) else {
+        return false;
+    };
+    let follows = after + words.len() == upto;
+    if follows {
+        tree.taught_by(words, chances);
+    }
+    follows
 }
 
 /// The guess head beside a split's first segment (#425 (a)): the trunk's last
@@ -9416,8 +9439,9 @@ fn who_guesses_here(
 /// where the block's chain alone kept 3.33 and 2.46 (gpt-oss-20b, 2026-12-26).
 const END_TREE_MOST: usize = 16;
 
-/// Is a tree at a split's end grown by what this drafter's guesses were worth so far, each after
-/// the word before it in the tree (`draft_tree::BlockTree`), as a whole model's is?
+/// Is a split's tree, at its end or beside its first segment, grown by what this drafter's guesses
+/// were worth so far, each after the word before it in the tree (`draft_tree::BlockTree`), as a
+/// whole model's is?
 /// `SWARMLLM_END_TREE=marginals`: the block's likeliest line whole and the rest by the drafter's
 /// own shares (`GrownTree::from_marginals`) — for A/B inside one binary. Read once.
 fn end_tree_by_what_held() -> bool {
@@ -10113,6 +10137,7 @@ async fn handle_block_draft(
                     block,
                     head,
                     words,
+                    sent: None,
                     used: std::time::Instant::now(),
                     key,
                 },
@@ -10122,8 +10147,16 @@ async fn handle_block_draft(
             return Ok(Vec::new());
         };
         g.used = std::time::Instant::now();
-        if let Some(words) = g.words.as_mut().filter(|_| !created) {
-            words.note(&d.words, DraftWords::one_in(model));
+        if !created {
+            // Whoever is asked now: the next tree and the next reply start from what held.
+            if let (Some(b), Some(drafter)) = (g.block.as_mut(), model.block_drafter()) {
+                if taught_by_what_came(&mut g.sent, &d.words, upto, &mut b.chances) {
+                    drafter.keep_the_chances(&b.chances);
+                }
+            }
+            if let Some(words) = g.words.as_mut() {
+                words.note(&d.words, DraftWords::one_in(model));
+            }
         }
         // A block the coordinator asks nothing more of goes before the rows:
         // they no longer carry its layers, and reading them was a failure.
@@ -10235,31 +10268,33 @@ async fn handle_block_draft(
             _ => crate::inference::split::GuessOver::Everything,
         };
         let guessed = if d.tree > 0 {
-            // A tree from the block's marginals over the positions it is worth
-            // drafting (`block_tree_positions`): its own picks for `gamma`
-            // kept whole, the rest best-first, within the rows one check may
-            // carry.
+            // A tree over the positions it is worth drafting (`block_tree_positions`), within the
+            // rows one check may carry: grown by what the reply's trees have shown, as where a
+            // split ends, or from the block's marginals, its own picks for `gamma` kept whole and
+            // the rest best-first.
             let nodes =
                 (d.tree as usize).min(crate::inference::layers::SsmState::MOST_ROWS_KEPT - 1);
-            b.ranked(
-                model,
-                d.token,
-                d.index_pos as usize,
-                block_tree_positions(gamma, b.most(model), block_tree_depth()),
-                over,
-                crate::inference::draft_tree::MARGINAL_WORDS,
-            )
-            .map(|ranked| {
-                let grown =
-                    crate::inference::draft_tree::GrownTree::from_marginals(&ranked, gamma, nodes);
-                tree = (
-                    grown
-                        .parents
-                        .iter()
-                        .map(|p| p.map_or(0, |p| p + 1))
-                        .collect(),
-                    grown.path_logp,
-                );
+            let at = d.index_pos as usize;
+            let positions = block_tree_positions(gamma, b.most(model), block_tree_depth());
+            let grown = if end_tree_by_what_held() {
+                b.grown(model, d.token, at, positions, over, nodes)
+                    .map(|tree| {
+                        let guesses = tree.guesses.clone();
+                        g.sent = Some((at, tree));
+                        guesses
+                    })
+            } else {
+                let most = crate::inference::draft_tree::MARGINAL_WORDS;
+                b.ranked(model, d.token, at, positions, over, most)
+                    .map(|ranked| {
+                        crate::inference::draft_tree::GrownTree::from_marginals(
+                            &ranked, gamma, nodes,
+                        )
+                    })
+            };
+            grown.map(|grown| {
+                let wire = |p: &Option<u16>| p.map_or(0, |p| p + 1);
+                tree = (grown.parents.iter().map(wire).collect(), grown.path_logp);
                 grown.tokens
             })
         } else {
@@ -22468,6 +22503,36 @@ mod local_speculation_tests {
                 spec.summary()
             );
         }
+    }
+
+    /// A tree sent from beside a first segment is judged once, by the words that came right after
+    /// it: a message without words leaves it waiting, and words from elsewhere say nothing.
+    #[test]
+    fn a_near_tree_is_judged_by_the_words_that_came_after_it() {
+        use crate::inference::draft_tree::{BlockTree, GrownTree};
+        use crate::inference::guess_worth::TreeChances;
+        let tree = || BlockTree {
+            guesses: GrownTree {
+                tokens: vec![7, 8],
+                parents: vec![None, Some(0)],
+                path_logp: vec![-0.5, -0.7],
+            },
+            shares: vec![0.6, 0.8],
+        };
+        let before = TreeChances::default();
+        // After the word at position 40, and the reply has gone on by 7 and 9.
+        let (mut sent, mut chances) = (Some((40, tree())), before.clone());
+        assert!(!taught_by_what_came(&mut sent, &[], 40, &mut chances));
+        assert!(sent.is_some(), "nothing came yet");
+        assert!(taught_by_what_came(&mut sent, &[7, 9], 42, &mut chances));
+        assert!(sent.is_none(), "once");
+        assert!(chances.chance(0, 0.6) > before.chance(0, 0.6));
+        assert!(chances.chance(1, 0.8) < before.chance(1, 0.8));
+        // Words that begin further on.
+        let (mut sent, mut chances) = (Some((40, tree())), before.clone());
+        assert!(!taught_by_what_came(&mut sent, &[7, 9], 45, &mut chances));
+        assert!(sent.is_none());
+        assert_eq!(chances.to_string(), before.to_string());
     }
 
     /// Where a split's guess head (#425 (a)) spends a guess, piece by piece,
