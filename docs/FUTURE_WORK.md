@@ -556,7 +556,9 @@ peer's room. (a) BUILT 2026-12-11: `replacement_keeps_the_card` counts a replace
 (A/B `SWARMLLM_REPLACEMENT_CARD_BY=held`). Contributor 3's stale-warm reading FIXED 2026-12-13
 (`SWARMLLM_WARM_BY_ITS_WORD=0`; the second 70B then kept the split, 2.20 tok/s against the hand-off's 1.15). Field
 reads 12-13 and 12-15 (v0.3.342 / .346): all asks served, "so it is kept" 0, but nothing was refused, so (a)'s path
-never ran.
+never ran. **12-28: three asks in a row refused within 80 ms, and not for any of the three reasons** (19:55:09, :12, :16Z; a 35B's reply on Australia
+had ended 6-8 s before). Its room was counted again from the second ask on. Layers 63-72 and 74-79 lay on two small processor computers alone, 16
+layers, which had room for 5 each then and 9 and 7 at most: parts held too thinly (#637), and a minute after a 27B had run on both.
 
 **Next:** Field check of (a): on a release carrying it with 5bfbd36e connected, run `~/swarmllm-gate/ab70_1211/run.sh`
 (the 27B, then the 70B), counting "so it is kept" by byte offset. Build (b) (a last re-plan that sends the forward
@@ -1075,16 +1077,14 @@ the release. Its price in the plan is still one figure wherever it runs.
 - Prior art: SmartSpec (arXiv 2406.14066) prices no speculation as plain decode; Fiddler (arXiv 2402.07033) prices an
   expert in system memory as the processor reading its weights once a token.
 
-#### #681 — A 27B's far card leaves its last layers to its processor, and every check waits for them
-`P1` · split speed · **BUILT — field check left** — 2026-12-22 · #481, #365, #628; evidence: `docs/invariants/memory.md` "A run wholly on the card keeps 1 GiB free"
+#### #681 — A run held PARTLY on a card still keeps 15% of it free, where one wholly on it keeps 1 GiB
+`P3` · split speed · **NARROWED** — 2027-01-02 (was: a 27B's far card left its last layers to its processor) · #481, #365, #628; evidence: `docs/invariants/memory.md` "A run wholly on the card keeps 1 GiB free"
 
-**Now:** on main since 12-22: a run wholly on a card keeps 1 GiB of it free, not 15% (`kv_budget::CardHolds`), so
-Australia's 12 GB card should hold all 43 layers it loads of Qwen3.8-27B; it left two to its processor, at 60-125 ms a
-check against 37-42 with every layer on the card, of a ~300 ms round. A loaded copy is priced by the layers it HAS on
-the card, range by range (`HeldRange::card_layers`, `ResidentLayerRange::card_layers`).
+**Now:** a run wholly on a card keeps 1 GiB of it free (`kv_budget::CardHolds`, 12-22). Seen on the real link 2026-12-28: Australia's 12 GB
+card held 43 of 43 layers of Qwen3.8-27B with 1,004 MB left, and answered a check in 43 ms (median 49-57 over that day's checks of 1-14
+rows) where it had taken 60-125 with two layers on the processor (`~/swarmllm-gate/n1229/sides/ab.jsonl`).
 
-**Next:** once that computer runs the release: its `card_layers` for `[21..64)` (43 of 43), `worker_ms` a check
-(~40-50 at 1-16 rows), no refusal for room at a prompt of a few thousand tokens. Then the same 1 GiB for a PART on the
+**Next:** not seen yet: a prompt of a few thousand tokens read by that copy without a refusal for room. Then the same 1 GiB for a PART on the
 card: measure a long prompt on a 12 GB card WITH processor layers first (`Mlp::copied_block_tokens` would have 410 MB
 for its copies against 683 on 8 GB).
 
@@ -1095,7 +1095,10 @@ for its copies against 683 on 8 GB).
 code round of the 27B between this laptop and Australia), and a split's guess head may guess 16 a round, not 8, priced
 by its depth curve: 45-57% of that split's code rounds had kept all eight. Both ends must run the release for the rows.
 
-**Next:** the packed rows on the real link once Australia runs them: `SWARMLLM_PACKED_GUESSER_ROWS=0` against unset, ABBA
+**Seen on the real link 2026-12-28**: the rows come packed (3,520 bytes each) and a position costs about 2 ms of link (median slope over 222 checks; resampled
+1.0-3.3, for few were wider than 5), 4.0 unpacked before. No arms in turn yet, so how much of that is theirs is not known.
+
+**Next:** the packed rows on the real link once Australia's card is offered again (#839): `SWARMLLM_PACKED_GUESSER_ROWS=0` against unset, ABBA
 in one binary, the same asks (`real/run.sh`, `fit.py`: 4.0 ms of link a row unpacked). The deeper guesses are read there
 (12-22, with the head on the card and longer copies: code 11.6 → 15.9 tok/s, a copied passage 14.8 → 25.2).
 
