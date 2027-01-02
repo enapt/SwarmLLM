@@ -5,6 +5,7 @@ paths:
   - "src/http.rs"
   - "src/inference/chat_template/**"
   - "src/inference/harmony.rs"
+  - "src/inference/answer_tags.rs"
   - "src/inference/reply_grammar.rs"
   - "src/inference/scratchpad_budget.rs"
   - "src/cli/**"
@@ -12,13 +13,13 @@ paths:
 
 # API surfaces, errors and streaming
 
-Each heading is the rule; read the linked section before changing code a rule names.
+Each heading is the rule; read the linked section before changing code it names.
 
 ## A reasoning model's scratchpad is not the reply
 
-`inference::take_leading_reasoning_block` (`finalize_reply_text`) and `tool_parse::StreamingToolText` strip a leading `<think>…</think>` on all four API paths — or any block in **`inference::REASONING_BLOCKS`**, the one list both read (Gemma 4's `<|channel>thought … <channel|>`, #282); a new family's block is added there. `tool_parse::ReasoningOut` is a REQUIRED constructor argument, no `Default`: OpenAI `Separate` (`delta.reasoning_content`), Anthropic `Withheld`. A closed scratchpad is not discarded: `finalize_reply_text` returns it (`FinishedReply`, `#[must_use]`) into the REQUIRED `InferenceOutput::reasoning`, which the non-streamed OpenAI reply writes as `message.reasoning_content` (#141). Search for tool calls only AFTER a closed scratchpad. `inference::REPLY_LEADING_WHITESPACE` is the one rule for what a reply may not open with. Guard: `streamed_and_unstreamed_replies_strip_the_same_scratchpad` (both `detect_tools` modes).
+`inference::take_leading_reasoning_block` (`finalize_reply_text`) and `tool_parse::StreamingToolText` strip a leading `<think>…</think>` on all four API paths — or any block in **`inference::REASONING_BLOCKS`**, the one list both read (Gemma 4's channel, #282); a new family's block is added there. `tool_parse::ReasoningOut` is REQUIRED, no `Default`: OpenAI `Separate` (`delta.reasoning_content`), Anthropic `Withheld`. A closed scratchpad is not discarded: `finalize_reply_text` returns it (`FinishedReply`, `#[must_use]`) into the REQUIRED `InferenceOutput::reasoning`, which the non-streamed OpenAI reply writes as `message.reasoning_content` (#141). Tool calls are searched only AFTER a closed scratchpad. `inference::REPLY_LEADING_WHITESPACE` is the one rule for what a reply may not open with. Guard: `streamed_and_unstreamed_replies_strip_the_same_scratchpad` (both `detect_tools` modes).
 
-**A prompt that ends INSIDE a scratchpad** (Qwen3.5-4B's template ends `<think>\n`, #392) is read as llama.cpp reads it — the opener put back in front of the reply: **`inference::PromptOpened::of(rendered prompt)`** is the one verdict, taken where the prompt is rendered and a REQUIRED argument of `finalize_reply_text`, `executor.generate` and the pool's `generate`; a stream gets it through `StreamingTokenTx`'s slot (`note_prompt_opened`, first wins), read by `StreamingToolText` at the first non-blank text. Only the FIRST finalise over raw text passes it — a second pass passes `Nothing`; a continuation passes the first attempt's. **A harmony turn** (gpt-oss: the prompt ends `<|start|>assistant`) is `PromptOpened::Harmony`: **`inference::harmony::Reply`** rewrites the channels into a leading `<think>` block, content and Hermes calls in `finalize_reply_text` (BEFORE the control-token scrub) and in `StreamingToolText` (`read_piece`, flushed by every end-of-stream method through `end_of_reply`) — never a reader of its own.
+**A prompt that ends INSIDE a scratchpad** (Qwen3.5-4B's template ends `<think>\n`, #392) is read with the opener put back in front: **`inference::PromptOpened::of(rendered prompt)`** is the one verdict, taken at the render and a REQUIRED argument of `finalize_reply_text`, `executor.generate` and the pool's `generate`; a stream gets it through `StreamingTokenTx`'s slot (`note_prompt_opened`, first wins), read by `StreamingToolText` at the first non-blank text. Only the FIRST finalise over raw text passes it (a second: `Nothing`); a continuation passes the first attempt's. **A harmony turn** (gpt-oss: the prompt ends `<|start|>assistant`) is `PromptOpened::Harmony`: **`inference::harmony::Reply`** rewrites the channels into a leading `<think>` block, content and Hermes calls in `finalize_reply_text` (BEFORE the control-token scrub) and in `StreamingToolText` (`read_piece`, flushed through `end_of_reply`) — never a reader of its own. Hunyuan's `<answer>` tags go the same way (`PromptOpened::Answer`; `inference::Rewriter` lists both).
 
 → `docs/invariants/api-surfaces.md` § "A reasoning model's scratchpad is not the reply"
 

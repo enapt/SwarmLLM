@@ -81,7 +81,7 @@ fn llama4_normalises_q_and_k_after_rope_where_rope_runs() {
     };
     let eps = 1e-5;
     let normed = LayerWeights {
-        qk_rms_norm_after_rope: Some(eps),
+        qk_rms_norm_after_rope: Some(crate::inference::layers::AfterRope::Plain(eps)),
         ..plain.clone()
     };
     let x = Tensor::randn(0f32, 3.0, (1, n_head, seq_len, head_dim), &device).unwrap();

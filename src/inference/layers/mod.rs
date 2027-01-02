@@ -6222,12 +6222,9 @@ pub(crate) struct LayerWeights {
     pub(crate) rope_dim: usize,
     /// If true, skip RoPE entirely for this layer (Llama 4 NoPE layers).
     pub(crate) skip_rope: bool,
-    /// Normalise Q and K over each head by their RMS, with NO weight, AFTER
-    /// RoPE, with this epsilon — Llama 4's `Llama4TextL2Norm` on its RoPE
-    /// layers (llama.cpp `use_kq_norm`, `ggml_rms_norm` after `ggml_rope_ext`;
-    /// off for the 128-expert Maverick). Not `attn_q_norm`/`attn_k_norm`, which
-    /// carry weights and run BEFORE RoPE (Qwen 3, Gemma 3).
-    pub(crate) qk_rms_norm_after_rope: Option<f64>,
+    /// Q and K are normalised over each head AFTER RoPE ([`AfterRope`]); `None` where
+    /// `attn_q_norm`/`attn_k_norm`, if any, run BEFORE it (Qwen 3, Gemma 3).
+    pub(crate) qk_rms_norm_after_rope: Option<AfterRope>,
     /// A sliding-window layer: a query at position `p` attends only the keys
     /// at `p - window < k <= p` (llama.cpp `LLAMA_SWA_TYPE_STANDARD`). Gemma 2
     /// windows every other layer at 4,096 positions; `None` attends the whole
@@ -9118,18 +9115,33 @@ pub(crate) enum QueryScale {
     ByPlace { by: f64, every: usize },
 }
 
-/// How [`LayerWeights::heads_first`] normalises each head before RoPE.
+/// What normalises Q and K over each head once they are rotated.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum AfterRope {
+    /// By their RMS with no weight and this epsilon: Llama 4's `Llama4TextL2Norm` on its RoPE
+    /// layers (llama.cpp `use_kq_norm`; off for the 128-expert Maverick).
+    Plain(f64),
+    /// By `attn_q_norm` / `attn_k_norm`: Hunyuan (llama.cpp `hunyuan-vl.cpp`). A head's RMS is the
+    /// same before and after a rotation; its weights, one a number, are not.
+    Weighted,
+}
+
+/// How [`LayerWeights::heads_first`] normalises each head.
 enum HeadNorm<'a> {
     None,
-    /// `attn_q_norm` / `attn_k_norm` (Qwen 3, Gemma 3).
+    /// `attn_q_norm` / `attn_k_norm`, before RoPE (Qwen 3, Gemma 3).
     Weighted(&'a RmsNorm),
+    /// The same, after it ([`AfterRope::Weighted`]).
+    WeightedLast(&'a RmsNorm),
     /// [`LayerWeights::normed_values`] (Gemma 4's V).
     Values,
 }
 
-impl<'a> HeadNorm<'a> {
-    fn of(norm: Option<&'a RmsNorm>) -> Self {
-        norm.map_or(HeadNorm::None, HeadNorm::Weighted)
+/// Rotated heads, by the norm that comes last, if it does.
+fn normed_last(heads: Tensor, norm: HeadNorm<'_>) -> CandleResult<Tensor> {
+    match norm {
+        HeadNorm::WeightedLast(n) => n.forward(&heads),
+        _ => Ok(heads),
     }
 }
 
@@ -9187,8 +9199,18 @@ impl LayerWeights {
     /// card's one launch) also normalises them.
     fn after_rope(&self, roped: Tensor) -> CandleResult<Tensor> {
         match self.qk_rms_norm_after_rope {
-            Some(eps) => rms_over_last_dim(&roped, eps),
-            None => Ok(roped),
+            Some(AfterRope::Plain(eps)) => rms_over_last_dim(&roped, eps),
+            // With a weight for Q and one for K: where each is laid out ([`Self::heads_first`]).
+            Some(AfterRope::Weighted) | None => Ok(roped),
+        }
+    }
+
+    /// Q's or K's own `norm`, where this layer's family has it.
+    fn head_norm<'a>(&self, norm: Option<&'a RmsNorm>) -> HeadNorm<'a> {
+        match (norm, self.qk_rms_norm_after_rope) {
+            (None, _) => HeadNorm::None,
+            (Some(norm), Some(AfterRope::Weighted)) => HeadNorm::WeightedLast(norm),
+            (Some(norm), _) => HeadNorm::Weighted(norm),
         }
     }
 
@@ -9286,7 +9308,7 @@ impl LayerWeights {
         // (`heads_first::fusable`); Gemma 4's V norm composes.
         #[cfg(feature = "candle-cuda")]
         if let Some(head_norm) = match norm {
-            HeadNorm::None => Some(None),
+            HeadNorm::None | HeadNorm::WeightedLast(_) => Some(None),
             HeadNorm::Weighted(n) => Some(Some(n.as_head_norm())),
             HeadNorm::Values => None,
         } {
@@ -9311,23 +9333,25 @@ impl LayerWeights {
                 heads,
                 self.head_dim,
             )? {
-                return match tables {
-                    Some(_) => self.after_rope(t),
-                    None => Ok(t),
+                let t = match tables {
+                    Some(_) => self.after_rope(t)?,
+                    None => t,
                 };
+                return normed_last(t, norm);
             }
         }
         let t = biased(lin, bias)?.reshape((b_sz, seq_len, heads, self.head_dim))?;
         let t = match norm {
-            HeadNorm::None => t,
+            HeadNorm::None | HeadNorm::WeightedLast(_) => t,
             HeadNorm::Weighted(n) => n.forward(&t)?,
             HeadNorm::Values => self.normed_values(t)?,
         };
         let t = t.transpose(1, 2)?.contiguous()?;
-        match rope_at {
-            Some(at) => self.apply_rotary_emb(&t, at),
-            None => Ok(t),
-        }
+        let t = match rope_at {
+            Some(at) => self.apply_rotary_emb(&t, at)?,
+            None => t,
+        };
+        normed_last(t, norm)
     }
 
     /// K and V straight into this layer's half cache on the card in ONE launch
@@ -9506,7 +9530,7 @@ impl LayerWeights {
                 q,
                 self.attention_bq.as_ref(),
                 self.n_head,
-                HeadNorm::of(self.attn_q_norm.as_ref()),
+                self.head_norm(self.attn_q_norm.as_ref()),
                 Some(index_pos),
                 b_sz,
                 seq_len,
@@ -9521,7 +9545,7 @@ impl LayerWeights {
                         k,
                         self.attention_bk.as_ref(),
                         self.n_kv_head,
-                        HeadNorm::of(self.attn_k_norm.as_ref()),
+                        self.head_norm(self.attn_k_norm.as_ref()),
                         Some(index_pos),
                         b_sz,
                         seq_len,
@@ -9896,6 +9920,60 @@ mod batched_attention_tests {
         layer.attention_wo = QMatMul::from_arc(shared.clone()).unwrap();
         let mut layers = vec![LayerVariant::Dense(layer)];
         assert_eq!(accumulate_output_projections_in_f32(&mut layers), (1, 1));
+    }
+
+    /// Hunyuan turns a head by its position and THEN norms and weighs it, where Qwen 3 norms and
+    /// weighs it first: queries and keys, for one conversation and for a batch.
+    #[test]
+    fn a_head_normed_after_it_is_turned_is_weighted_where_it_then_stands() {
+        let dev = Device::Cpu;
+        let (rows, width) = (5, 32);
+        let mut last = test_layer_weights(2, 1, width, &dev);
+        let angle = |at: usize, pair: usize| at as f32 / 50f32.powf(2.0 * pair as f32 / 32.0);
+        let angles = (0..128).flat_map(|at| (0..width / 2).map(move |pair| angle(at, pair)));
+        let angles = Tensor::from_iter(angles, &dev).unwrap();
+        let angles = angles.reshape((128, width / 2)).unwrap();
+        (last.cos, last.sin) = (angles.cos().unwrap(), angles.sin().unwrap());
+        let weights = Tensor::randn(1f32, 0.4, (width,), &dev).unwrap();
+        let norm = |w: &Tensor| {
+            let w = QTensor::quantize(w, GgmlDType::F32).unwrap();
+            RmsNorm::from_qtensor(w, 1e-5).unwrap()
+        };
+        last.attn_q_norm = Some(norm(&weights));
+        last.attn_k_norm = Some(norm(&weights));
+        last.qk_rms_norm_after_rope = Some(AfterRope::Weighted);
+        let mut first = last.clone();
+        first.qk_rms_norm_after_rope = None;
+        let furthest = |got: &Tensor, want: &Tensor| {
+            let off = (got - want).unwrap().abs().unwrap().max_all().unwrap();
+            off.to_scalar::<f32>().unwrap()
+        };
+
+        let lin = Tensor::randn(0f32, 2.0, (1, rows, 2 * width), &dev).unwrap();
+        let heads = |lw: &LayerWeights| {
+            let norm = lw.head_norm(lw.attn_q_norm.as_ref());
+            lw.heads_first(lin.clone(), None, 2, norm, Some(3), 1, rows)
+                .unwrap()
+        };
+        let split = lin.reshape((1, rows, 2, width)).unwrap();
+        let split = split.transpose(1, 2).unwrap().contiguous().unwrap();
+        let turned = last.apply_rotary_emb(&split, 3).unwrap();
+        let want = norm(&weights).forward(&turned).unwrap();
+        assert!(furthest(&heads(&last), &want) < 1e-5);
+        assert!(
+            furthest(&heads(&first), &want) > 0.05,
+            "the order is no matter"
+        );
+
+        // The same rows beside each other answer as the one conversation does.
+        let x = Tensor::randn(0f32, 1.0, (1, 1, 2 * width), &dev).unwrap();
+        let alone = |lw: &LayerWeights| {
+            lw.forward_attn(&x, None, 0, &mut None, 64, 0, None)
+                .unwrap()
+        };
+        let both = Tensor::cat(&[&x, &x], 0).unwrap();
+        let both = in_one_stack(&last, &both, &[0, 0], &mut [None, None], 64).unwrap();
+        assert!(furthest(&both.narrow(0, 1, 1).unwrap(), &alone(&last)) < 1e-5);
     }
 
     /// gpt-oss's `attn_output.bias` is added after the output projection on

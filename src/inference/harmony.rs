@@ -634,6 +634,7 @@ fn marker_prefix_len(text: &str, ends: &[&str]) -> usize {
 }
 
 /// A whole reply, rewritten.
+#[cfg(test)]
 pub(crate) fn rewrite(raw: &str) -> String {
     let mut reply = Reply::new();
     let mut out = reply.push(raw);

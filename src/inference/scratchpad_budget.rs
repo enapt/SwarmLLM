@@ -97,7 +97,7 @@ impl ScratchpadBudget {
                     tail: Vec::new(),
                 },
             ),
-            PromptOpened::Nothing => (
+            PromptOpened::Nothing | PromptOpened::Answer => (
                 REASONING_BLOCKS
                     .iter()
                     .map(|b| block(b.open, b.close, ""))

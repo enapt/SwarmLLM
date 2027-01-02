@@ -62,8 +62,7 @@
 use serde_json::Value;
 
 use crate::inference::{
-    harmony, opening_reasoning_block, PromptOpened, PromptOpenedSlot, ReasoningBlock,
-    REASONING_BLOCKS,
+    opening_reasoning_block, PromptOpenedSlot, ReasoningBlock, Rewriter, REASONING_BLOCKS,
 };
 
 /// Build the system-prompt text that tells a local model how to call a tool.
@@ -908,6 +907,7 @@ fn calls_in(text: &str, cut: CutShort, tools: &RequestTools) -> Option<Vec<Parse
     let read = |text: &str| {
         try_qwen_xml(text, tools)
             .or_else(|| try_function_element(text, tools))
+            .or_else(|| try_hunyuans(text))
             .or_else(|| try_generic(text, cut))
             .or_else(|| try_hermes(text))
             .or_else(|| try_mistral(text))
@@ -1277,11 +1277,11 @@ pub struct StreamingToolText {
     /// Whether the PROMPT left the reply inside a block (#392), until the
     /// reply's first non-blank character is read against it — then `None`.
     prompt_opened: Option<PromptOpenedSlot>,
-    /// A harmony reply's rewriter (gpt-oss, #390), settled at the reply's
-    /// first non-blank piece from the same verdict ([`PromptOpened::Harmony`]):
-    /// every later piece goes through it before anything here reads it, as
-    /// `finalize_reply_text` rewrites a whole reply.
-    harmony: HarmonyRead,
+    /// The rewriter of a family with a reply format of its own (gpt-oss, #390;
+    /// Hunyuan), settled at the reply's first non-blank piece from the same
+    /// verdict: every later piece goes through it before anything here reads
+    /// it, as `finalize_reply_text` rewrites a whole reply.
+    rewritten: Rewritten,
     /// The stops whose start is held back at the end of the text (#542): the
     /// caller's, and every stop a template can add
     /// (`chat_template::every_stop_a_template_adds`) — the template is often
@@ -1299,12 +1299,12 @@ pub struct StreamingToolText {
     marker_tail: String,
 }
 
-/// Whether a streamed reply is read through [`harmony::Reply`].
-enum HarmonyRead {
+/// Whether a streamed reply is read through a [`Rewriter`].
+enum Rewritten {
     /// No non-blank piece yet: the prompt's verdict is not read.
     Undecided,
-    Off,
-    On(harmony::Reply),
+    Not,
+    By(Rewriter),
 }
 
 /// A finalised reply that ended INSIDE its reasoning block, split for a
@@ -1404,7 +1404,7 @@ impl StreamingToolText {
             content_from: 0,
             block: REASONING_BLOCKS[0],
             prompt_opened: Some(prompt_opened),
-            harmony: HarmonyRead::Undecided,
+            rewritten: Rewritten::Undecided,
             stops,
             marker_tail: String::new(),
         }
@@ -1412,7 +1412,7 @@ impl StreamingToolText {
 
     /// A piece as the buffer keeps it (#623): scrubbed of other families'
     /// control markers as `finalize_reply_text` scrubs an unstreamed reply —
-    /// after the harmony rewrite, before anything here reads it — less a tail
+    /// after its family's [`Rewriter`], before anything here reads it — less a tail
     /// that could still become one, kept back for the next piece. A stream
     /// ends at its template's stops, so a marker they do not name (a model
     /// file whose template disagrees with its weights) streamed as text.
@@ -1428,30 +1428,29 @@ impl StreamingToolText {
         text
     }
 
-    /// A piece of the reply as everything here reads it: through the harmony
-    /// rewriter when the prompt handed the model a harmony turn. Decided at
+    /// A piece of the reply as everything here reads it: through its family's
+    /// rewriter when the prompt handed the model such a turn. Decided at
     /// the first non-blank piece — the prompt is rendered before the model
     /// writes anything, and before `withholding_reasoning` takes the verdict.
     fn read_piece<'t>(&mut self, token: &'t str) -> std::borrow::Cow<'t, str> {
-        if matches!(self.harmony, HarmonyRead::Undecided) {
+        if matches!(self.rewritten, Rewritten::Undecided) {
             if self.text.trim().is_empty() && token.trim().is_empty() {
                 return std::borrow::Cow::Borrowed(token);
             }
             let verdict = self.prompt_opened.as_ref().map(PromptOpenedSlot::get);
-            self.harmony = if verdict == Some(PromptOpened::Harmony) {
-                HarmonyRead::On(harmony::Reply::new())
-            } else {
-                HarmonyRead::Off
+            self.rewritten = match verdict.and_then(Rewriter::of) {
+                Some(reply) => Rewritten::By(reply),
+                None => Rewritten::Not,
             };
         }
-        match &mut self.harmony {
-            HarmonyRead::On(reply) => std::borrow::Cow::Owned(reply.push(token)),
+        match &mut self.rewritten {
+            Rewritten::By(reply) => std::borrow::Cow::Owned(reply.push(token)),
             _ => std::borrow::Cow::Borrowed(token),
         }
     }
 
     /// The reply has ended: what the entry still held — a tail that could
-    /// have become a control marker (#623), and what the harmony rewriter
+    /// have become a control marker (#623), and what its family's [`Rewriter`]
     /// kept (a call's closing, a closed scratchpad's `</think>`) — joins the
     /// text, scrubbed, and nothing more is held back for a stop — reached without [`Self::reply_ended`],
     /// that is the release `ReplyEnded::Otherwise` makes. Every end-of-stream
@@ -1459,7 +1458,7 @@ impl StreamingToolText {
     /// nothing.
     fn end_of_reply(&mut self) {
         let mut rest = std::mem::take(&mut self.marker_tail);
-        if let HarmonyRead::On(reply) = &mut self.harmony {
+        if let Rewritten::By(reply) = &mut self.rewritten {
             rest.push_str(&reply.finish());
         }
         crate::inference::strip_control_token_artifacts(&mut rest);
@@ -2393,6 +2392,26 @@ fn try_mistrals_named(text: &str) -> Option<Vec<ParsedToolCall>> {
         let arguments = objects.next()?.ok()?;
         let behind = &given[objects.byte_offset()..];
         Some((vec![(name.trim().to_string(), arguments)], behind))
+    })
+}
+
+/// Hunyuan's, as its template asks for them: the tool's name alone on the line of `<tool_call>`,
+/// its arguments in a fenced JSON block below, all of a reply's calls inside one `<tool_calls>`.
+/// Read before the JSON readers, as Qwen's XML is: an argument called `name` is no call's.
+fn try_hunyuans(text: &str) -> Option<Vec<ParsedToolCall>> {
+    calls_one_by_one(text, "<tool_call>", |call| {
+        let (name, given) = call.trim_start().split_once('\n')?;
+        let name = name.trim();
+        let named = |c: char| c.is_alphanumeric() || "_-.:/".contains(c);
+        if name.is_empty() || !name.chars().all(named) {
+            return None;
+        }
+        let given = given.trim_start().strip_prefix("```json")?;
+        let mut objects = serde_json::Deserializer::from_str(given).into_iter();
+        let arguments = objects.next()?.ok()?;
+        let behind = given[objects.byte_offset()..].trim_start();
+        let behind = behind.strip_prefix("```")?;
+        Some((vec![(name.to_string(), arguments)], behind))
     })
 }
 
@@ -5496,6 +5515,54 @@ mod streaming_reasoning_tests {
         )
     }
 
+    /// Hunyuan 1.8B's own reply to a tool it was given (llama.cpp, 2027-01-02): one call, no
+    /// tag of any kind beside it, streamed or not. Two of them, and an argument named as a
+    /// call's name is; a name with no fenced object under it is no call.
+    #[test]
+    fn hunyuans_calls_are_read_by_the_name_on_their_line() {
+        use super::{content_prefix_len, CutShort, RequestTools};
+        let call = |name: &str, given: &str| {
+            format!("<tool_call>{name}\n```json\n{given}\n```</tool_call>")
+        };
+        let weather = call("get_weather", r#"{"city": "Lisbon", "unit": "celsius"}"#);
+        let person = call("find", r#"{"name": "Ada", "arguments": {"deep": true}}"#);
+        let wrapped =
+            |calls: &str| format!("<answer>\n<tool_calls>\n{calls}\n</tool_calls>\n</answer>");
+        for (calls, want) in [
+            (weather.clone(), vec!["get_weather"]),
+            (format!("{weather}\n{person}"), vec!["get_weather", "find"]),
+        ] {
+            let reply = format!("<think>\nI call it.\n</think>\n{}", wrapped(&calls));
+            let mut whole = reply.clone();
+            let finished = crate::inference::finalize_reply_text(
+                &mut whole,
+                &[],
+                PromptOpened::Answer,
+                crate::inference::ReplyEnded::Otherwise,
+            );
+            assert_eq!(finished.reasoning.as_deref(), Some("I call it."));
+            let read = super::calls_in(&whole, CutShort::No, &RequestTools::untyped(true)).unwrap();
+            let names: Vec<&str> = read.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(names, want);
+            assert_eq!(
+                content_prefix_len(&whole),
+                0,
+                "no text beside the calls: {whole:?}"
+            );
+            if let Some(found) = read.get(1) {
+                let given: serde_json::Value = serde_json::from_str(&found.arguments).unwrap();
+                assert_eq!(given["name"], "Ada", "the argument, not the call");
+            }
+            let bits: Vec<String> = reply.chars().map(String::from).collect();
+            let bits: Vec<&str> = bits.iter().map(String::as_str).collect();
+            let (out, _, _) =
+                stream_opened(&bits, true, ReasoningOut::Withheld, PromptOpened::Answer);
+            assert_eq!(out, "", "nothing goes out in front of a call");
+        }
+        let prose = "<tool_call>get_weather</tool_call> is how a call would open.";
+        assert!(super::calls_in(prose, CutShort::No, &RequestTools::untyped(true)).is_none());
+    }
+
     /// Gemma 4 thinks in a channel (#282). After a tool's answer its template
     /// opens no turn, and the 12B opens an EMPTY thought channel itself — this
     /// is its reply, greedy under llama.cpp master, token by token. Streamed
@@ -5748,12 +5815,38 @@ mod streaming_reasoning_tests {
             &[" ", "\n"],
             &[],
         ];
+        // Hunyuan's: everything behind the scratchpad inside `<answer>` tags.
+        let answers: &[&[&str]] = &[
+            &[
+                "<think>",
+                "\nhm\n",
+                "</think>",
+                "\n",
+                "<answer>",
+                "\n",
+                "Hi",
+                ".",
+                "\n",
+                "</answer>",
+            ],
+            &[
+                "<think>\n\n</think>\n<ans",
+                "wer>\nIt is 1 <",
+                " 2.\n</ans",
+                "wer>",
+            ],
+            &["<answer>", "\nCut sho"],
+            &["<think>\nnever closed"],
+            &["Plain", " text, no tags."],
+            &["\n", "<answer>\n", "</answer>"],
+        ];
         let think = PromptOpened::Inside(REASONING_BLOCKS[0]);
         let cases = opened_by_the_reply
             .iter()
             .map(|c| (PromptOpened::Nothing, *c))
             .chain(opened_by_the_prompt.iter().map(|c| (think, *c)))
-            .chain(harmony.iter().map(|c| (PromptOpened::Harmony, *c)));
+            .chain(harmony.iter().map(|c| (PromptOpened::Harmony, *c)))
+            .chain(answers.iter().map(|c| (PromptOpened::Answer, *c)));
         for (opened, chunks) in cases {
             // The reference is the non-streamed finaliser itself, not one step
             // of it: comparing against the reasoning step alone let the opening

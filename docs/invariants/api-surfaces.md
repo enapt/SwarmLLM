@@ -961,6 +961,22 @@ same whitespace marks. Checked byte for byte against jinja2 with that tag added
 that reads `reasoning_effort` and has no `enable_thinking` is therefore told `low` where the caller asked for none or
 `minimal` (`vars::for_render`) — gpt-oss too, which was left at its own default there.
 
+### Hunyuan's reply stands inside `<answer>` tags (2027-01-02, #390)
+
+Hunyuan Instruct writes `<think>…</think>\n<answer>\n…\n</answer>`, a tool call inside the tags too, and its template takes them off an earlier
+turn. vLLM's `hunyuan_a13b` reasoning parser strips them; llama.cpp's server prints them. `inference::answer_tags::Reply` takes them off where a
+harmony reply is rewritten: once, at `finalize_reply_text` and in the streaming buffer (`inference::Rewriter` is the one list of such families).
+
+- **Keyed on the prompt's end** (`answer_tags::TURNS`, with or without the closed empty scratchpad the template adds when thinking is off): a caller
+  who asks any other model for `<answer>` tags gets them.
+- Only the tag that opens the answer and the one that ends the reply are taken; one inside the answer is the answer's own, a reply with neither is
+  passed as written, and a closing tag cut off in its name is dropped where one lone `<` is kept.
+- The same whole or a character at a time (`answer_tags::tests`, and the family's rows in
+  `streamed_and_unstreamed_replies_strip_the_same_scratchpad`).
+
+**Its calls** are `<tool_call>name`, a line break, the arguments in a fenced JSON block, `</tool_call>` (`tool_parse::try_hunyuans`), read before the
+JSON readers: an argument called `name` is no call's name.
+
 ### A harmony turn: gpt-oss's reply is channels (2026-11-02, #390 item 2 step 6)
 
 **gpt-oss writes no `<think>` block.** Its template (the real file's, fixture

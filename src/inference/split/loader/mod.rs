@@ -2662,6 +2662,9 @@ impl SplitModel {
         let output_norm_eps = model_arch.output_norm_eps().unwrap_or(rms_norm_eps);
 
         let use_rope_contiguous = model_arch.use_rope_contiguous();
+        let qk_rms_norm_after_rope = model_arch
+            .norms_heads_after_rope()
+            .then_some(crate::inference::layers::AfterRope::Weighted);
         let activation = model_arch.default_activation();
 
         // Long RoPE (SuRoPE) for Phi-3.5 and similar extended-context models
@@ -3406,7 +3409,8 @@ impl SplitModel {
                     skip_rope: is_nope,
                     // llama.cpp `use_kq_norm`: on for every Llama 4 but the
                     // 128-expert Maverick, and only where RoPE runs.
-                    qk_rms_norm_after_rope: (!is_nope && n_experts != 128).then_some(rms_norm_eps),
+                    qk_rms_norm_after_rope: (!is_nope && n_experts != 128)
+                        .then_some(crate::inference::layers::AfterRope::Plain(rms_norm_eps)),
                     sliding_window: None,
                     query_scale: None,
                     v_rms_norm: None,
@@ -4259,7 +4263,7 @@ impl SplitModel {
                                         attn_logit_softcap,
                                         rope_dim: shape.rope_dim,
                                         skip_rope,
-                                        qk_rms_norm_after_rope: None,
+                                        qk_rms_norm_after_rope,
                                         sliding_window: window,
                                         query_scale,
                                         v_rms_norm,
@@ -4426,7 +4430,7 @@ impl SplitModel {
                         attn_logit_softcap,
                         rope_dim: shape.rope_dim,
                         skip_rope: turns_nothing(layer_idx),
-                        qk_rms_norm_after_rope: None,
+                        qk_rms_norm_after_rope,
                         sliding_window: sliding_window
                             .as_ref()
                             .and_then(|w| w.for_layer(layer_idx)),
@@ -4467,14 +4471,7 @@ impl SplitModel {
         let vocabulary = (!tok_meta.vocab.is_empty()).then_some(tok_meta.vocab);
 
         // Resolve BOS/EOS token strings from their IDs + vocabulary
-        let bos_id = ct
-            .metadata
-            .get("tokenizer.ggml.bos_token_id")
-            .and_then(|v| v.to_u32().ok());
-        let eos_str_id = ct
-            .metadata
-            .get("tokenizer.ggml.eos_token_id")
-            .and_then(|v| v.to_u32().ok());
+        let (bos_id, eos_str_id) = (tok_meta.bos_token_id, tok_meta.eos_token_id);
         let vocab_ref = vocabulary.as_deref().unwrap_or(&[]);
         let bos_token = bos_id
             .and_then(|id| vocab_ref.get(id as usize).cloned())

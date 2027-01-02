@@ -95,6 +95,11 @@ pub enum ModelArch {
     /// (`layers::short_conv`) and attend nothing, the others plain attention with normed
     /// queries and keys.
     Lfm2,
+    /// Tencent's Hunyuan (`hunyuan-dense`: Hunyuan 0.5B-7B Instruct, and the translation models
+    /// Hunyuan-MT and Hy-MT; llama.cpp `hunyuan-dense.cpp`, which is `hunyuan-vl.cpp`'s graph):
+    /// Qwen 3's layers, except that a head's queries and keys are normed AFTER they are turned
+    /// (`layers::AfterRope::Weighted`).
+    Hunyuan,
     /// Architecture not recognized — falls back to Llama-like behavior
     Unknown(String),
 }
@@ -144,6 +149,7 @@ impl ModelArch {
             "qwen4exp" => ModelArch::Qwen4,
             "inkling2" | "inkling2_loop" => ModelArch::Inkling2,
             "lfm2" | "lfm2moe" => ModelArch::Lfm2,
+            "hunyuan-dense" => ModelArch::Hunyuan,
             "gpt-oss" => ModelArch::GptOss,
             "muse-glimmer" => ModelArch::MuseGlimmer,
             other => ModelArch::Unknown(other.to_string()),
@@ -187,6 +193,13 @@ impl ModelArch {
     /// `rope_pattern = is_swa_impl`).
     pub(crate) fn turns_windowed_layers_only(&self) -> bool {
         matches!(self, ModelArch::MuseGlimmer)
+    }
+
+    /// Whether the norms of a head's queries and keys run after RoPE, where Qwen 3's and
+    /// Gemma 3's run before it. The two differ by the norm's weights alone, which a rotation
+    /// does not pass through.
+    pub(crate) fn norms_heads_after_rope(&self) -> bool {
+        matches!(self, ModelArch::Hunyuan)
     }
 
     /// The epsilon of the norms on a layer's attention and feed-forward
@@ -315,6 +328,10 @@ impl ModelArch {
     /// **LFM2 passed its own** (2027-01-02): a real 1.2B's weights as plain half precision
     /// score on the card as llama.cpp's do, to six digits at 120 places of 120, and at
     /// Q4_K_M it stands as near that as llama.cpp's own Q4_K_M does.
+    ///
+    /// **Hunyuan passed its own** (2027-01-02): the real 1.8B and the translator Hy-MT2 1.8B, as
+    /// plain half precision, choose llama.cpp's next word at 600 places of 600 of a long text, and
+    /// at Q4_K_M both stand nearer that than llama.cpp's own Q4_K_M does.
     pub fn is_supported(&self) -> bool {
         !matches!(
             self,
@@ -331,7 +348,7 @@ impl ModelArch {
     /// Every architecture this build knows by name, `Unknown` aside — what
     /// [`Self::manifest_architecture_is_refused`] reads a manifest's coarse
     /// variant against.
-    const NAMED: [ModelArch; 21] = [
+    const NAMED: [ModelArch; 22] = [
         ModelArch::Llama,
         ModelArch::Qwen2,
         ModelArch::Gemma,
@@ -353,6 +370,7 @@ impl ModelArch {
         ModelArch::Qwen4,
         ModelArch::Inkling2,
         ModelArch::Lfm2,
+        ModelArch::Hunyuan,
     ];
 
     /// Does a manifest that says `arch` describe a model this build refuses?
@@ -414,6 +432,7 @@ impl ModelArch {
             "inkling2_loop",
             "lfm2",
             "lfm2moe",
+            "hunyuan-dense",
         ]
     }
 
@@ -563,6 +582,7 @@ impl ModelArch {
             | Self::MuseGlimmer
             | Self::Inkling2
             | Self::Lfm2
+            | Self::Hunyuan
             | Self::Unknown(_) => ModelArchitecture::Llama,
         }
     }
@@ -592,6 +612,7 @@ impl std::fmt::Display for ModelArch {
             ModelArch::Qwen4 => write!(f, "qwen4exp"),
             ModelArch::Inkling2 => write!(f, "inkling2"),
             ModelArch::Lfm2 => write!(f, "lfm2"),
+            ModelArch::Hunyuan => write!(f, "hunyuan-dense"),
             ModelArch::Unknown(s) => write!(f, "{s}"),
         }
     }
@@ -687,6 +708,17 @@ mod tests {
         assert_eq!(ModelArch::Qwen3Next.block_tree_features(), None);
     }
 
+    /// The families whose heads are normed after they are turned: Hunyuan's alone. Read the other
+    /// way the real 1.8B still loads and answers, its scores six times as far from llama.cpp's.
+    #[test]
+    fn hunyuans_heads_alone_are_normed_after_they_are_turned() {
+        assert!(ModelArch::from_gguf_arch("hunyuan-dense").norms_heads_after_rope());
+        let named = ModelArch::NAMED
+            .iter()
+            .filter(|a| a.norms_heads_after_rope());
+        assert_eq!(named.count(), 1);
+    }
+
     /// `NAMED` lists every variant: adding one breaks this match until it has
     /// a slot, and the slot must be its place in `NAMED`.
     #[test]
@@ -714,6 +746,7 @@ mod tests {
                 ModelArch::Qwen4 => Some(18),
                 ModelArch::Inkling2 => Some(19),
                 ModelArch::Lfm2 => Some(20),
+                ModelArch::Hunyuan => Some(21),
                 ModelArch::Unknown(_) => None,
             }
         }

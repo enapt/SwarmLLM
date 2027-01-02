@@ -16114,6 +16114,37 @@ processor is the whole difference (`SWARMLLM_KV_F16_PROCESSOR=0` takes it away).
 after it, a second turn, a translation with two prices, and a fact hidden in a log of 14,435 and of 18,498 pieces, past the real step at 16,384: all right, and the same
 with the recorded steps on and off. The long logs took 5.8 and 8.4 s.
 
+## Hunyuan: Qwen 3's layers, each head normed after it is turned (2027-01-02, FUTURE_WORK #390)
+
+**What it is.** `hunyuan-dense` is Tencent's Hunyuan Instruct (0.5B to 7B) and its translators Hy-MT 1.5, 2 and 3: a weighted norm over each head of Q and K, as Qwen 3
+has, but **after** the rotation (HuggingFace's `modeling_hunyuan_v1_dense.py` and llama.cpp's `hunyuan-vl.cpp` both: `layers::AfterRope::Weighted`,
+`ModelArch::norms_heads_after_rope`). A head's RMS is the same before and after; its weights are not. The two weights of a turned pair are nearly equal in the real
+files, so the other order answers almost as well, and **only a comparison with the cache in full precision sees it**. K and V take no one-launch path into the card's
+cache (`keys_and_values_into_the_cache` composes instead).
+
+**What is read beside the layers.** The converter writes the rope's base already raised by `alpha`; a file that names `rope.scaling.alpha` itself, or experts, is refused by
+name (`gguf_meta::unbuilt_hunyuan_part`). `eot_token_id` takes the place of an EOS that is an ordinary word (`gguf_meta::named_end_of_turn`): Hy-MT2 7B names `$` as its end,
+and every price it wrote would have ended the reply. The reply's `<answer>` tags and its calls: `docs/invariants/api-surfaces.md` § "Hunyuan's reply stands inside `<answer>` tags".
+
+**Against llama.cpp on the real files** (113 words' pieces, every place's scores; and 2,913, read 512 at a time, their last 600):
+
+| file | where | against | cosine, median / worst | same first word |
+|---|---|---|---|---|
+| Hunyuan 1.8B, half precision, 2,913 pieces | processor, full-precision cache | llama.cpp on the same | 1.0000000 / 0.9999995 | 600 of 600 |
+| the same, the norms in front of the rotation | the same | the same | 0.9999987 / 0.9999868 | 600 of 600 |
+| Hunyuan 1.8B, half precision | processor, the cache as it ships | the same | 0.999980 / 0.999870 | 113 of 113 |
+| Hy-MT2 1.8B, half precision | the same | the same | 0.999990 / 0.999948 | 111 of 113 |
+| Hunyuan 1.8B Q4_K_M | our card | our half precision | 0.999465 / 0.996684 | 109 of 113 |
+| the same | our processor | the same | 0.999161 / 0.997567 | 108 of 113 |
+| the same | llama.cpp's processor | the same | 0.999214 / 0.996464 | 106 of 113 |
+| Hy-MT2 1.8B Q4_K_M | our card | the same | 0.999622 / 0.998430 | 110 of 113 |
+| the same | llama.cpp's processor | the same | 0.999468 / 0.996300 | 108 of 113 |
+
+The furthest single score in the two orders: 0.0104 and 0.0643 over the long text, 0.0060 and 0.0297 over the short one.
+
+**Through a real node, the file's parts on an 8 GB card** (`tencent-hunyuan-1.8b-instruct-q4-k-m`): a call with its two arguments, a second turn, and a word hidden in a log of
+13,043 pieces found in 3.7 s; 400 tokens in 3.2 s; no tag of any kind in an answer. (It names Sydney as Australia's capital; so does llama.cpp from the same file.)
+
 ## The bundled llama.cpp: a prompt in pieces, and a context as long as the reply needs (2027-01-02, FUTURE_WORK #840)
 
 A card build answers a file opened with `--model` (and a full file fetched from the dashboard's API) with its bundled llama.cpp,

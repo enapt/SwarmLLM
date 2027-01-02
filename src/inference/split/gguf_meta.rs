@@ -929,6 +929,21 @@ fn unbuilt_mistral3_part(ct: &gguf_file::Content) -> Option<&'static str> {
         .then_some("another ramp of its rotation")
 }
 
+/// The part of a Hunyuan file this build does not run, or `None`. llama.cpp raises the
+/// rotation's base by `rope.scaling.alpha` where a file names one; its converter has done that
+/// already in the text models' files, and names it in the picture models' alone.
+fn unbuilt_hunyuan_part(ct: &gguf_file::Content) -> Option<&'static str> {
+    if gguf_arch_str(ct) != "hunyuan-dense" {
+        return None;
+    }
+    let value = |key: &str| ct.metadata.get(&format!("hunyuan-dense.{key}"));
+    let alpha = value("rope.scaling.alpha").and_then(|v| v.to_f32().ok());
+    if alpha.is_some_and(|a| a > 0.0) {
+        return Some("another base of its rotation");
+    }
+    (value("expert_count").and_then(count).unwrap_or(0) > 1).then_some("experts")
+}
+
 /// The part of a Qwen4 file this build does not run, or `None`: a table of word
 /// groups it does not read ([`super::word_groups::Described::read`]), or a sparse
 /// index the header does not describe (`layers::IndexShape::read`).
@@ -1945,6 +1960,7 @@ impl GgufTensorMeta {
                 .or_else(|| unbuilt_inkling_part(ct))
                 .or_else(|| unbuilt_lfm2_part(ct))
                 .or_else(|| unbuilt_mistral3_part(ct))
+                .or_else(|| unbuilt_hunyuan_part(ct))
                 .map(str::to_string),
             turned: candle_core::quantized::turn::is_said_in(&ct.metadata),
         };
@@ -2273,6 +2289,32 @@ const CONDITIONAL_END_TOKEN: &str = "<|end|>";
 const END_IS_MESSAGE_BOUNDARY_MARKERS: &[&str] =
     &["<|return|>", "<|call|>", "<|calls|>", "<|flush|>"];
 
+/// Whether `<|end|>` ends a reply in this vocabulary ([`END_IS_MESSAGE_BOUNDARY_MARKERS`]).
+fn end_ends_a_reply(vocab: &[String]) -> bool {
+    !vocab
+        .iter()
+        .any(|t| END_IS_MESSAGE_BOUNDARY_MARKERS.contains(&t.as_str()))
+}
+
+/// The token that ends a turn where the file names one beside its EOS
+/// (`tokenizer.ggml.eot_token_id`, which llama.cpp reads), and whether the EOS is then no
+/// marker at all but an ordinary word: Hy-MT2 7B's file calls `$` its EOS, so a translation
+/// with a price in it ended there, and names `<|eos|>` here. Both are read off the file's own
+/// kinds of token (1 an ordinary word, 3 a control token), never off their spelling.
+fn named_end_of_turn(
+    eot: Option<u32>,
+    eos: Option<u32>,
+    vocab: &[String],
+    kinds: &[i32],
+) -> Option<(u32, bool)> {
+    let is = |id: u32, kind: i32| kinds.get(id as usize) == Some(&kind);
+    let eot = eot.filter(|&id| is(id, 3))?;
+    let between_messages = vocab.get(eot as usize).map(String::as_str)
+        == Some(CONDITIONAL_END_TOKEN)
+        && !end_ends_a_reply(vocab);
+    (!between_messages).then(|| (eot, eos.is_some_and(|id| is(id, 1))))
+}
+
 /// Does this vocabulary entry look like an end-of-turn marker rather than an
 /// ordinary token?
 ///
@@ -2319,7 +2361,7 @@ impl GgufTokenizerMeta {
             .get("tokenizer.ggml.bos_token_id")
             .and_then(|v| v.to_u32().ok());
 
-        let eos_token_id = md
+        let mut eos_token_id = md
             .get("tokenizer.ggml.eos_token_id")
             .and_then(|v| v.to_u32().ok());
 
@@ -2338,6 +2380,26 @@ impl GgufTokenizerMeta {
                         eos_ids.push(id);
                     }
                 }
+            }
+        }
+
+        let token_types: Vec<i32> = md
+            .get("tokenizer.ggml.token_type")
+            .and_then(|v| v.to_vec().ok())
+            .map(|arr| arr.iter().filter_map(|v| v.to_i32().ok()).collect())
+            .unwrap_or_default();
+        let eot = md
+            .get("tokenizer.ggml.eot_token_id")
+            .and_then(|v| v.to_u32().ok());
+        if let Some((eot, in_place_of_eos)) =
+            named_end_of_turn(eot, eos_token_id, &vocab, &token_types)
+        {
+            if in_place_of_eos {
+                eos_ids.retain(|&id| Some(id) != eos_token_id);
+                eos_token_id = Some(eot);
+            }
+            if !eos_ids.contains(&eot) {
+                eos_ids.push(eot);
             }
         }
 
@@ -2389,12 +2451,6 @@ impl GgufTokenizerMeta {
             &pre_tokenizer,
         );
 
-        let token_types: Vec<i32> = md
-            .get("tokenizer.ggml.token_type")
-            .and_then(|v| v.to_vec().ok())
-            .map(|arr| arr.iter().filter_map(|v| v.to_i32().ok()).collect())
-            .unwrap_or_default();
-
         Self {
             vocab,
             bos_token_id,
@@ -2443,10 +2499,7 @@ impl GgufTokenizerMeta {
         }
         // `<|end|>` ends generation only when this vocabulary is not one of the
         // formats that use it as a message separator.
-        let end_is_terminal = !self
-            .vocab
-            .iter()
-            .any(|t| END_IS_MESSAGE_BOUNDARY_MARKERS.contains(&t.as_str()));
+        let end_is_terminal = end_ends_a_reply(&self.vocab);
 
         self.vocab
             .iter()
@@ -2822,6 +2875,58 @@ mod eos_fallback_tests {
         let ids = meta(qwen_like(), vec![151_645]).eos_tokens_with_arch_fallback("qwen2");
         assert!(ids.contains(&151_645));
         assert!(!ids.contains(&2));
+    }
+
+    /// Hy-MT2 7B's file calls `$` its EOS and names the real one beside it: a reply ends at the
+    /// second and writes the first. An EOS that is a marker stays beside the named one, and a
+    /// named one that is no marker, or parts a reply's messages, is not taken.
+    #[test]
+    fn an_end_of_turn_the_file_names_takes_the_place_of_an_ordinary_eos() {
+        use gguf_file::Value::{Array, String as Text, I32, U32};
+        let empty_header = || gguf_file::Content {
+            magic: gguf_file::VersionedMagic::GgufV3,
+            metadata: HashMap::new(),
+            tensor_infos: HashMap::new(),
+            tensor_data_offset: 0,
+        };
+        let ends = |eos: u32, eot: Option<u32>, fourth: &str| {
+            let words = ["a", "$", "<|eos|>", "<|im_x|>", fourth];
+            let mut ct = empty_header();
+            let mut say = |k: &str, v| ct.metadata.insert(format!("tokenizer.ggml.{k}"), v);
+            say("tokens", Array(words.map(|w| Text(w.into())).to_vec()));
+            say("token_type", Array([1, 1, 3, 3, 3].map(I32).to_vec()));
+            say("eos_token_id", U32(eos));
+            if let Some(eot) = eot {
+                say("eot_token_id", U32(eot));
+            }
+            let meta = GgufTokenizerMeta::from_content(&ct);
+            (meta.eos_token_id, meta.eos_token_ids)
+        };
+        assert_eq!(ends(1, Some(2), ""), (Some(2), vec![2]), "`$` ends nothing");
+        assert_eq!(
+            ends(3, Some(2), ""),
+            (Some(3), vec![3, 2]),
+            "both are markers"
+        );
+        assert_eq!(ends(2, Some(2), ""), (Some(2), vec![2]));
+        assert_eq!(
+            ends(1, None, ""),
+            (Some(1), vec![1]),
+            "nothing better is named"
+        );
+        assert_eq!(
+            ends(2, Some(0), ""),
+            (Some(2), vec![2]),
+            "a word ends no turn"
+        );
+        assert_eq!(ends(2, Some(4), "<|end|>"), (Some(2), vec![2, 4]));
+        let parted = named_end_of_turn(
+            Some(0),
+            Some(1),
+            &["<|end|>".to_string(), "<|return|>".to_string()],
+            &[3, 3],
+        );
+        assert_eq!(parted, None, "harmony parts a reply's messages with it");
     }
 
     /// An unreadable vocabulary is not evidence against an id the architecture
@@ -3875,6 +3980,13 @@ pub(super) mod sliding_window_tests {
                 "rows that read both ways",
             ),
             ("mistral3", "expert_count", U32(8), "experts"),
+            ("hunyuan-dense", "expert_count", U32(8), "experts"),
+            (
+                "hunyuan-dense",
+                "rope.scaling.alpha",
+                F32(1000.0),
+                "another base of its rotation",
+            ),
         ] {
             let mut ct = header(arch, vec![]);
             let mut say = |key: &str, value| ct.metadata.insert(format!("{arch}.{key}"), value);

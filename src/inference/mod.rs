@@ -1,6 +1,7 @@
 pub mod allreduce;
 pub mod attn_kernel;
 // A Mac's alone, but its decisions and checks are tested on every system.
+pub(crate) mod answer_tags;
 #[cfg(any(test, target_os = "macos"))]
 pub mod apple_graphics;
 pub(crate) mod attn_rows;
@@ -366,10 +367,12 @@ pub(crate) fn finalize_reply_text(
         String::new()
     };
 
-    // A harmony reply's channels, rewritten before the scrub — which removes
-    // `<|end|>`, the marker that ends each message.
-    if opened == PromptOpened::Harmony {
-        *text = harmony::rewrite(text);
+    // Before the scrub, which removes `<|end|>`, the marker that ends each of a harmony
+    // reply's messages.
+    if let Some(mut reply) = Rewriter::of(opened) {
+        let mut read = reply.push(text);
+        read.push_str(&reply.finish());
+        *text = read;
     }
     strip_control_token_artifacts(text);
     // After the scrub, which is for what the MODEL wrote; the opener is the
@@ -723,6 +726,41 @@ pub enum PromptOpened {
     /// else reads it (#390) — by [`finalize_reply_text`] and by
     /// `api::tool_parse::StreamingToolText` alike.
     Harmony,
+    /// The prompt handed the model one of Hunyuan's turns: what stands behind its scratchpad
+    /// comes inside `<answer>` tags, which [`answer_tags::Reply`] takes off on the same way.
+    Answer,
+}
+
+/// What reads a reply of a family with a format of its own before anything else does, whole
+/// ([`finalize_reply_text`]) or as it streams (`api::tool_parse::StreamingToolText`).
+pub(crate) enum Rewriter {
+    Harmony(Box<harmony::Reply>),
+    Answer(answer_tags::Reply),
+}
+
+impl Rewriter {
+    /// `None` where the reply is read as the model writes it.
+    pub(crate) fn of(opened: PromptOpened) -> Option<Self> {
+        match opened {
+            PromptOpened::Harmony => Some(Self::Harmony(Box::new(harmony::Reply::new()))),
+            PromptOpened::Answer => Some(Self::Answer(answer_tags::Reply::new())),
+            PromptOpened::Nothing | PromptOpened::Inside(_) => None,
+        }
+    }
+
+    pub(crate) fn push(&mut self, raw: &str) -> String {
+        match self {
+            Self::Harmony(reply) => reply.push(raw),
+            Self::Answer(reply) => reply.push(raw),
+        }
+    }
+
+    pub(crate) fn finish(&mut self) -> String {
+        match self {
+            Self::Harmony(reply) => reply.finish(),
+            Self::Answer(reply) => reply.finish(),
+        }
+    }
 }
 
 impl PromptOpened {
@@ -736,6 +774,11 @@ impl PromptOpened {
         let end = prompt.trim_end();
         if end.ends_with(harmony::TURN) || end.ends_with(harmony::INKLING_TURN) {
             return Self::Harmony;
+        }
+        // Thinking turned off, Hunyuan's template closes an empty scratchpad for the model.
+        let turn = end.strip_suffix("<think>\n\n</think>").unwrap_or(end);
+        if answer_tags::TURNS.iter().any(|t| turn.ends_with(t)) {
+            return Self::Answer;
         }
         REASONING_BLOCKS
             .into_iter()
