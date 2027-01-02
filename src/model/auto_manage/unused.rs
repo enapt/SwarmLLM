@@ -1015,6 +1015,7 @@ impl AutoShardManager {
             .map(|n| n.key().clone())
             .filter(|n| *n != me)
             .collect();
+        let never_tried = self.holders_that_never_tried(model_id);
         let mut words = Vec::with_capacity(connected.len());
         // The computers whose word on the model is heard now: the rest are
         // weighed by what they said earlier (`ServedHeard`, #631).
@@ -1047,7 +1048,8 @@ impl AutoShardManager {
                 speaking.insert(node.clone());
             }
             // The registry is read with no peer guard held.
-            let holds = state.model_registry.holds_part_of(&node, model_id);
+            let holds =
+                state.model_registry.holds_part_of(&node, model_id) && !never_tried.contains(&node);
             words.push(match heard {
                 Heard::Lists(entry) => Word::Says { entry, holds },
                 // A list cut at its cap (`models_served` lists held models

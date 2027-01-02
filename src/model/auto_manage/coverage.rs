@@ -903,9 +903,13 @@ impl AutoShardManager {
         let Some(curve) = self.carry_curve(&manifest.id) else {
             return false;
         };
-        self.carried_layers(manifest, None)
-            .is_some_and(|carried| carried < manifest.num_layers)
-            && self.swarm_could_carry(manifest, curve)
+        let short = if self.carried_only_for_a_runner(manifest) {
+            !self.a_holder_runs_it_whole(manifest, curve)
+        } else {
+            self.carried_layers(manifest, None)
+                .is_some_and(|carried| carried < manifest.num_layers)
+        };
+        short && self.swarm_could_carry(manifest, curve)
     }
 
     /// The machine that should fetch more of `manifest` now: in rendezvous
@@ -937,15 +941,16 @@ impl AutoShardManager {
             RoomTaken::FreeOnly
         };
         let holdings = self.holdings(manifest);
-        // Nobody was heard asking for it, somebody holds it whole and cannot run
-        // it: a computer that runs all of it, never a slow split nobody asked for.
-        let all_of_it = self.carried_only_for_a_runner(manifest);
+        let for_a_runner = self.carried_only_for_a_runner(manifest);
         let mut ranked: Vec<NodeId> = self
             .machines_in_scope()
             .into_iter()
-            .filter(|node| !all_of_it || self.runs_all_of(node, manifest, curve))
             .filter(|node| {
-                let plan = self.parts_to_carry(manifest, node, curve, &holdings, shortfall);
+                let plan = if for_a_runner {
+                    self.parts_of_its_runner(manifest, node, curve, &holdings)
+                } else {
+                    self.parts_to_carry(manifest, node, curve, &holdings, shortfall)
+                };
                 let bytes: u64 = plan.iter().map(|(_, size)| size).sum();
                 !plan.is_empty() && self.room_to_fetch_bytes(node, taken) > bytes
             })
@@ -1063,10 +1068,13 @@ impl AutoShardManager {
             return HashSet::new();
         };
         let shortfall = manifest.num_layers.saturating_sub(carried);
-        self.parts_to_carry(manifest, local, curve, &self.holdings(manifest), shortfall)
-            .into_iter()
-            .map(|(index, _)| index)
-            .collect()
+        let holdings = self.holdings(manifest);
+        let plan = if self.carried_only_for_a_runner(manifest) {
+            self.parts_of_its_runner(manifest, local, curve, &holdings)
+        } else {
+            self.parts_to_carry(manifest, local, curve, &holdings, shortfall)
+        };
+        plan.into_iter().map(|(index, _)| index).collect()
     }
 
     /// Does `node`'s copy of `shard_id` carry a model whose carrying is wanted

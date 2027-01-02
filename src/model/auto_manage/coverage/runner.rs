@@ -33,6 +33,8 @@
 //!
 //! A/B `SWARMLLM_GIVE_A_RUNNER=0`.
 
+use std::collections::{HashMap, HashSet};
+
 use super::{AutoShardManager, Counting};
 use crate::model::auto_manage::manager::ShardCandidate;
 use crate::types::{ModelId, ModelManifest, NodeId, MMPROJ_SHARD_INDEX};
@@ -83,15 +85,42 @@ impl AutoShardManager {
         if !runners_on() || manifest.num_layers == 0 || bytes == 0 || bytes > MOST_BYTES {
             return false;
         }
-        let parts = layer_parts(manifest).count();
         let state = &self.shared_state;
-        self.holdings(manifest)
-            .iter()
-            .any(|(node, held)| held.len() == parts && self.cannot_run(node, manifest, bytes))
+        !self.whole_where_it_cannot_run(manifest, bytes).is_empty()
             && state.models.hf_sources.contains_key(&manifest.id)
             && state
                 .canonical_build(&manifest.id)
                 .is_some_and(|upload| upload.describes(manifest))
+    }
+
+    /// The computers that hold every part of `manifest`, which weighs `bytes`, and
+    /// cannot run it.
+    fn whole_where_it_cannot_run(&self, manifest: &ModelManifest, bytes: u64) -> HashSet<NodeId> {
+        let parts = layer_parts(manifest).count();
+        self.holdings(manifest)
+            .into_iter()
+            .filter(|(node, held)| held.len() == parts && self.cannot_run(node, manifest, bytes))
+            .map(|(node, _)| node)
+            .collect()
+    }
+
+    /// The computers whose holding `model` unserved says nothing of whether
+    /// anybody wants it: they cannot run it. What the use rule leaves out of the
+    /// swarm's word (`swarm_use`), or a model waiting longer than the quiet
+    /// window would read as tried and wanted by nobody. Empty unless it waits for
+    /// a runner.
+    pub(in crate::model::auto_manage) fn holders_that_never_tried(
+        &self,
+        model: &ModelId,
+    ) -> HashSet<NodeId> {
+        let Some(manifest) = self.shared_state.model_registry.get_manifest(model) else {
+            return HashSet::new();
+        };
+        if !self.waits_for_a_runner(&manifest) {
+            return HashSet::new();
+        }
+        let bytes = layer_parts(&manifest).map(|s| s.size_bytes).sum();
+        self.whole_where_it_cannot_run(&manifest, bytes)
     }
 
     /// [`Self::waits_for_a_runner`] by id; `false` for a model with no manifest here.
@@ -123,13 +152,45 @@ impl AutoShardManager {
         }
     }
 
-    /// Would `node` run all of `manifest` in the room it has had lately?
-    pub(super) fn runs_all_of(
+    /// Does a holder of every part run all of `manifest`?
+    pub(super) fn a_holder_runs_it_whole(
         &self,
-        node: &NodeId,
         manifest: &ModelManifest,
         curve: (u64, u64),
     ) -> bool {
+        let parts = layer_parts(manifest).count();
+        self.holdings(manifest)
+            .iter()
+            .any(|(node, held)| held.len() == parts && self.runs_all_of(node, manifest, curve))
+    }
+
+    /// What `node` would fetch as `manifest`'s runner: EVERY part it lacks. By the
+    /// shortfall alone (`parts_to_carry`) it would stop where it and the computer
+    /// short of memory could split the model, which is slow and which nobody
+    /// asked for. Nothing where it could not run all of it, or the others carry
+    /// it without this computer.
+    pub(super) fn parts_of_its_runner(
+        &self,
+        manifest: &ModelManifest,
+        node: &NodeId,
+        curve: (u64, u64),
+        holdings: &HashMap<NodeId, HashSet<u32>>,
+    ) -> Vec<(u32, u64)> {
+        let carried_without_it = self
+            .carried_layers(manifest, Some(node))
+            .is_none_or(|carried| carried >= manifest.num_layers);
+        if carried_without_it || !self.runs_all_of(node, manifest, curve) {
+            return Vec::new();
+        }
+        let held = holdings.get(node);
+        layer_parts(manifest)
+            .filter(|s| held.is_none_or(|held| !held.contains(&s.index)))
+            .map(|s| (s.index, s.size_bytes))
+            .collect()
+    }
+
+    /// Would `node` run all of `manifest` in the room it has had lately?
+    fn runs_all_of(&self, node: &NodeId, manifest: &ModelManifest, curve: (u64, u64)) -> bool {
         self.carry_layers(node, manifest, curve, Counting::RoomLately)
             .is_some_and(|layers| layers >= manifest.num_layers)
     }
@@ -293,6 +354,51 @@ mod tests {
             index: 1,
         };
         assert!(s.manager.copy_carries_model(&part, &me));
+    }
+
+    /// A holder with room for some of it is no reason to stop there: the runner
+    /// fetches all of it, and goes on until it has.
+    #[test]
+    fn a_runner_fetches_the_whole_model_beside_a_holder_that_runs_some_of_it() {
+        let s = the_report();
+        s.the_holder_has_had(CURVE.0 + CURVE.1 * 8);
+        assert_eq!(s.manager.carried_layers(&s.manifest(), None), Some(8));
+        assert_eq!(offered(&s.manager, &s.state), vec![0, 1, 2, 3]);
+        let me = s.state.identity.node_id().clone();
+        holds(&s.state, &s.model, &me, &[1, 2, 3]);
+        assert_eq!(s.manager.carried_layers(&s.manifest(), None), Some(32));
+        assert_eq!(
+            s.manager.parts_this_node_carries(&s.manifest()),
+            HashSet::from([0])
+        );
+    }
+
+    /// A computer that cannot run it has held it for weeks and served it to
+    /// nobody: that is not the swarm trying it.
+    #[test]
+    fn a_model_that_has_waited_for_weeks_is_given_a_runner_still() {
+        let held_since_weeks_ago = |s: &Scene, node: &NodeId| {
+            let day = crate::types::ModelServed::day_of(chrono::Utc::now().timestamp());
+            let mut peer = s.state.peer_registry.get_mut(node).unwrap();
+            peer.capability.as_mut().unwrap().models_served =
+                Some(vec![crate::types::ModelServed {
+                    model_id: s.model.0.clone(),
+                    held_since: day - 21 * 86_400,
+                    served: 0,
+                    gave_back_unused: 0,
+                    served_since: 0,
+                }]);
+        };
+        let s = the_report();
+        held_since_weeks_ago(&s, &s.holder);
+        // `fetched`, not `offered`: the use rule is asked as a part is chosen.
+        assert!(!fetched(&s.manager, &s.state).is_empty());
+
+        // One that could run it and was asked by nobody is.
+        let able = peer_with_disk(&s.state, 3, Some(8_000), 100_000);
+        holds(&s.state, &s.model, &able, &[0, 1]);
+        held_since_weeks_ago(&s, &able);
+        assert!(fetched(&s.manager, &s.state).is_empty());
     }
 
     /// Nothing is fetched where any one reason is missing.

@@ -6587,6 +6587,12 @@ It is the one door in the trust gate, and it costs somebody else's disk and conn
 - at most 8 GiB, one such model a day a computer (`RunnersGiven`), into free room only (`asks_room` is `None`);
 - only an upload this computer checked on HuggingFace itself (`canonical_build`);
 - as a trial: `unused_verdict` reads it as worth trying, so where nobody runs it in the quiet window it is given back and not tried again.
+
+The runner fetches EVERY part it lacks (`parts_of_its_runner`), not the shortfall: beside a holder with room for 8 of 32 layers the shortfall is
+24, and a split of the two is what nobody asked for. And a holder that cannot run it is left out of the swarm's word on its use
+(`holders_that_never_tried`): "held for weeks and served to nobody" would else read as tried and wanted by nobody, and only a model fetched a day or
+two ago would ever have had a runner. Both found in review before any release; tests
+`a_runner_fetches_the_whole_model_beside_a_holder_that_runs_some_of_it`, `a_model_that_has_waited_for_weeks_is_given_a_runner_still`.
 Without the model's header here "cannot run it" is read from the weights alone, and the header is then learned with a near chain's
 (`models_a_near_chain_needs_a_header_for`). Prior art: HDFS, as above; Petals and exo place only what their operator names, so neither has the
 case. Tests `a_model_fetched_where_it_cannot_run_is_given_a_computer_that_can`, `no_runner_is_given_where_a_reason_for_it_is_missing`,
