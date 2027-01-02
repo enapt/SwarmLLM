@@ -2732,7 +2732,8 @@ mod tests {
 
         // A ternary model is priced as this build's processor holds it.
         let mut ternary = manifest(vec![shard(0, 3_287 * MIB, vec![])]);
-        ternary.id = crate::types::ModelId("ternary-bonsai-2-9b-ptq1-0".into());
+        // By the name of the file taken unasked, which has the model's guess head in it.
+        ternary.id = crate::types::ModelId("ternary-bonsai-2-9b-ptq1-0-mtp".into());
         let held = candle_core::quantized::repack::bytes_held(
             candle_core::quantized::GgmlDType::Ptq1_0,
             3_287 * MIB,

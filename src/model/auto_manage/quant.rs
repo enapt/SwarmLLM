@@ -476,6 +476,11 @@ fn parse_quant_from_identity(manifest: &ModelManifest) -> Quantization {
 /// three separator-delimited segments, longest first, and returns the first
 /// that parses to a real quantization — falling back to the final segment so
 /// existing single-part behaviour is unchanged.
+///
+/// A file that holds the model's guess head says so behind the weights' tag, at times
+/// with the head's own (`…-PTQ1_0-mtp`, `…-PQ2_0-mtp-Q8_0`): a tag ahead of `mtp` is the
+/// weights'. Unread, such a model was called Q4_K_M and priced without what its
+/// weights grow by here.
 fn trailing_tag(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     let core = lower.trim_end_matches(".gguf");
@@ -486,10 +491,13 @@ fn trailing_tag(name: &str) -> String {
     if parts.is_empty() {
         return core.to_string();
     }
-    for take in (1..=3.min(parts.len())).rev() {
-        let candidate = parts[parts.len() - take..].join("-");
-        if Quantization::parse(&candidate) != Quantization::Unknown {
-            return candidate;
+    let head = parts.iter().rposition(|part| *part == "mtp");
+    for parts in (head.map(|at| &parts[..at]).into_iter()).chain([&parts[..]]) {
+        for take in (1..=3.min(parts.len())).rev() {
+            let candidate = parts[parts.len() - take..].join("-");
+            if Quantization::parse(&candidate) != Quantization::Unknown {
+                return candidate;
+            }
         }
     }
     parts[parts.len() - 1].to_string()
@@ -587,6 +595,10 @@ mod tests {
             ("meta-llama-3.1-8b-instruct-q5-k-s", Quantization::Q5KS),
             ("some-model-q6-k", Quantization::Q6K),
             ("qwen2.5-0.5b-instruct-fp16", Quantization::FP16),
+            ("ternary-bonsai-2.5-27b-ptq1-0-mtp", Quantization::PTQ1_0),
+            ("ternary-bonsai-2-9b-pq2-0-mtp-q8-0", Quantization::PQ2_0),
+            ("qwen3.5-9b-mtp-q4-k-m", Quantization::Q4KM),
+            ("mtp-q8-0", Quantization::Q8_0),
         ] {
             let tag = trailing_tag(name);
             assert_eq!(
