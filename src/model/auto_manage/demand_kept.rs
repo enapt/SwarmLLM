@@ -27,7 +27,8 @@
 //! and kept. Read back, an entry decays at each tick like any other
 //! (`decay_request_counts` walks every entry filed under this node's region,
 //! not only those with a counter; what was filed before the region was known,
-//! as what is read back usually is, joins that region's entry once it is).
+//! as what is read back usually is, joins that region's entry once it is, or
+//! as it is written).
 //! A/B `SWARMLLM_DEMAND_KEPT=0`: start with no demand, as before.
 //!
 //! Prior art: Redis (since 4.0) writes each key's LFU counter and LRU idle
@@ -44,7 +45,7 @@ use serde::{Deserialize, Serialize};
 
 use super::manager::{
     AUTO_MANAGE_REQUEST_RESET_INTERVAL_SECS, DEMAND_FORGOTTEN_UNDER, EMA_DECAY_WEIGHT,
-    EMA_FRESH_WEIGHT,
+    EMA_FRESH_WEIGHT, NO_REGION,
 };
 use crate::daemon::state::SharedState;
 use crate::storage::db::Database;
@@ -91,12 +92,21 @@ impl<'a> DemandFigures<'a> {
     /// `region` for this node's own view), without that tick's decay: the
     /// time down decays them when they are read back.
     pub(super) fn keep(&self, db: &Database, region: &str, now: i64) {
-        let mut viewed: HashMap<(String, String), f64> = self
-            .viewed
-            .iter()
-            .filter(|e| e.value().is_finite() && *e.value() > 0.0)
-            .map(|e| ((e.key().0 .0.clone(), e.key().1.clone()), *e.value()))
-            .collect();
+        let mut viewed: HashMap<(String, String), f64> = HashMap::new();
+        for e in self.viewed.iter() {
+            let (model, filed_under) = e.key();
+            // Filed before the region was known: this node's own, and joined to that region's
+            // entry as the tick joins it (`decay_request_counts`).
+            let filed_under = match filed_under.as_str() {
+                NO_REGION => region,
+                known => known,
+            };
+            if e.value().is_finite() && *e.value() > 0.0 {
+                *viewed
+                    .entry((model.0.clone(), filed_under.to_string()))
+                    .or_insert(0.0) += *e.value();
+            }
+        }
         for e in self.routed.iter() {
             let count = e.value().load(Ordering::Relaxed);
             if count > 0 {
@@ -361,6 +371,22 @@ mod tests {
         assert_eq!(after.figures().restore(&db, "EU", 0), 1);
         assert_eq!(*after.viewed.get(&eu()).unwrap(), 1.0);
         assert!(after.viewed.get(&(model(), "US".to_string())).is_none());
+    }
+
+    /// Read back before the region is known, an entry is filed under none until the next
+    /// ten-minute tick. A node stopped again before that tick, its region known by then, wrote it
+    /// so and read nothing back: two restarts within ten minutes forgot every ask (2027-01-02).
+    #[test]
+    fn a_second_restart_before_the_region_is_joined_keeps_the_ask() {
+        let db = Database::open_temp().unwrap();
+        let before = Maps::new();
+        before.viewed.insert((model(), NO_REGION.into()), 1.0);
+        before.viewed.insert(eu(), 0.5);
+        before.figures().keep(&db, "EU", 0);
+
+        let after = Maps::new();
+        assert_eq!(after.figures().restore(&db, "EU", 0), 1);
+        assert_eq!(*after.viewed.get(&eu()).unwrap(), 1.5);
     }
 
     /// The whole loop on a manager (the #491 regression): a model asked for

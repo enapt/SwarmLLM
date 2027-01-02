@@ -1259,7 +1259,10 @@ never another region's demand it only heard. An entry gossip wrote first is kept
 tick: `decay_request_counts` walks every entry filed under this node's region, not only those with a counter (a
 review caught that a restored ask, with no counter, never decayed and held its model for good). What is read back is
 usually filed under `NO_REGION` ("??"), as the region is looked up after the manager is built; the first tick that
-knows the region re-files it there (a second review: filed under "??" it never faded). Only this node's own demand is
+knows the region re-files it there (a second review: filed under "??" it never faded), and so does `keep` as it writes
+(2027-01-02): a node stopped again before that tick, its region known by then, wrote the entry under "??" and the region's
+name on the record, and `restore` passes over an entry that is not of the record's region, so a second restart within ten
+minutes forgot every ask. Guard: `a_second_restart_before_the_region_is_joined_keeps_the_ask`. Only this node's own demand is
 ever under "??": a node with no region publishes none. Checked on a dev probe node: one ask, SIGTERM 7 s after the start
 (inside the manager's first-pass offset, whose stop now writes too), next start logs `read back the demand … restored=1`.
 The `target_hold` pattern (#286) and Redis's LFU counter in its snapshot (`RDB_OPCODE_FREQ`). Guard:
